@@ -1,0 +1,1657 @@
+//! The core extension target (WP-1206,
+//! [ADR 0006](../docs/adr/0006-core-extensions-load-in-process-as-so.md)):
+//! the in-process cdylib binding of the same [`pi`] API. The host (core)
+//! `dlopen`s the extension's `.so`, calls its `pi_ext_core_init_v1` entry
+//! with a [`PiCoreApi`] vtable, and drives it afterwards — JSON payloads
+//! across the boundary, extension state behind an opaque `user_data`
+//! pointer.
+//!
+//! A cdylib's entry is:
+//!
+//! ```ignore
+//! #[no_mangle]
+//! pub extern "C" fn pi_ext_core_init_v1(api: *const pi_ext::core::PiCoreApi) -> i32 {
+//!     pi_ext::core::init(api, MyExtension::default())
+//! }
+//! ```
+//!
+//! **Contract** (v1, [`PI_EXT_CORE_API_VERSION`]): the full payload
+//! shapes, the string-ownership convention and the error convention are
+//! documented in `docs/core-extension-abi.md` — the in-process
+//! counterpart of `docs/bridge-protocol.md`, over the same
+//! [`crate::wire`] types.
+//!
+//! - **Version negotiation**: the host fills `PiCoreApi.abi_version`;
+//!   a mismatch is a clean init failure (non-zero return), never a
+//!   crash.
+//! - **Fault boundary (ADR 0006)**: every core→extension call is
+//!   wrapped in `catch_unwind` on **both** sides. The trampoline catches
+//!   inside the cdylib (a cross-DSO panic is a foreign exception the
+//!   host's runtime cannot catch — it would abort), marks the
+//!   extension faulted (refused for the rest of the session, logged,
+//!   [`FAULT_MARKER`] error), and the host mirrors this with its own
+//!   `catch_unwind` + the marker.
+//! - **Shared runtime core**: the host→extension callbacks reuse the
+//!   same dispatch core as the stdio v6 process runtime
+//!   ([`crate::dispatch`]) — the `Extension` API is bound to either
+//!   transport, the semantics are one.
+
+use crate::dispatch;
+use crate::pi::{
+    AgentToolResult, ExecResult, Extension, ExtensionContext, ExtensionTransport, ExtensionUI,
+    NotifyKind, Pane, PaneDescriptor, PaneHost, Pi, SendUserMessageOptions, UiDialogOptions,
+};
+use crate::wire::{
+    AgentMessage, AssistantMessageEvent, ContentBlock, MessageContent, ModelRef, PaneBlocked,
+    PaneKeyInput, ProviderStreamOptions, ReadyTool, UiRequest,
+};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{c_void, CStr, CString};
+use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+
+/// The core extension ABI version (`PI_EXT_CORE_API_VERSION`). A host
+/// with any other `abi_version` is rejected at init (clean failure,
+/// never a crash).
+pub const PI_EXT_CORE_API_VERSION: u32 = 1;
+
+/// The entry symbol every core-extension cdylib must export.
+pub const ENTRY_SYMBOL: &str = "pi_ext_core_init_v1";
+
+/// The prefix of the error a faulted extension returns for every
+/// call (the host's fault marker: match this prefix to mark the
+/// extension faulted and skip it for the rest of the session).
+pub const FAULT_MARKER: &str = "extension faulted";
+
+/// The C ABI vtable the host (core) provides to the extension: fixed
+/// struct of function pointers mirroring the bridge command surface
+/// (docs/bridge-protocol.md). All payloads are NUL-terminated UTF-8
+/// JSON (the wire types); a returned string is valid until the next
+/// vtable call **on the same thread** — the caller copies it first
+/// (the provider-plugin-ABI convention). `user_data` is the
+/// extension's opaque state pointer: extension-owned, echoed back by
+/// the host, never freed by it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PiCoreApi {
+    /// The host's ABI version (checked against
+    /// [`PI_EXT_CORE_API_VERSION`]).
+    pub abi_version: u32,
+    /// The host's initial context seed (JSON: `{ mode, hasUi?, cwd?,
+    /// sessionName?, model?, thinkingLevel? }`) or NULL (defaults: the
+    /// host process's cwd, headless).
+    pub initial_ctx: *const u8,
+    /// `register_tool` — `ready.tools` entry JSON.
+    pub register_tool: extern "C" fn(*mut c_void, *const u8),
+    /// `on(event)` — subscribe to a v6 event name (F&F or decision);
+    /// the host only sends subscribed events.
+    pub on: extern "C" fn(*mut c_void, *const u8),
+    /// `register_command` — `{ name, description? }`.
+    pub register_command: extern "C" fn(*mut c_void, *const u8),
+    /// `register_shortcut` — `{ key, description? }`.
+    pub register_shortcut: extern "C" fn(*mut c_void, *const u8),
+    /// `register_flag` — `ready.flags` entry JSON (minus
+    /// `extensionPath`).
+    pub register_flag: extern "C" fn(*mut c_void, *const u8),
+    /// `register_provider` — `ready.providers` entry JSON
+    /// (`{ name, models: [{ provider, id, api?, name? }] }`).
+    pub register_provider: extern "C" fn(*mut c_void, *const u8),
+    /// `register_mcp_server` — name + `McpServerConfig` JSON; NULL =
+    /// hosted, non-NULL = the host's typed error string.
+    pub register_mcp_server: extern "C" fn(*mut c_void, *const u8, *const u8) -> *const u8,
+    /// Installs the host→extension callback table (once, during init).
+    pub install_callbacks: extern "C" fn(*mut c_void, *const PiCoreExtCallbacks),
+    /// `get_flag` — the host's CLI value for `--<name>` (JSON) or NULL
+    /// (no occurrence); the extension applies the kind coercion + the
+    /// registered default.
+    pub get_flag: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    /// `ui_request` — `extension_ui_request` JSON; a dialog method
+    /// (`select`/`confirm`/`input`/`editor`) → the
+    /// `extension_ui_response` JSON, a fire-and-forget method → NULL.
+    pub ui_request: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    /// `send_user_message` — `{ text, images? }`.
+    pub send_user_message: extern "C" fn(*mut c_void, *const u8),
+    /// `append_entry` — customType + data JSON (the core is the source
+    /// of truth and persists it).
+    pub append_entry: extern "C" fn(*mut c_void, *const u8, *const u8),
+    /// `set_session_name` — the new name.
+    pub set_session_name: extern "C" fn(*mut c_void, *const u8),
+    /// `set_model` — `ModelRef` JSON; 1 = switched, 0 = not (e.g. no
+    /// auth for the provider).
+    pub set_model: extern "C" fn(*mut c_void, *const u8) -> i32,
+    /// `set_thinking_level` — the level.
+    pub set_thinking_level: extern "C" fn(*mut c_void, *const u8),
+    /// `execute_tool` — `{ toolCallId, toolName, input }` →
+    /// `AgentToolResult` JSON or `{"error": …}`.
+    pub execute_tool: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    /// `exec` — `{ command, args }` → `ExecResult` JSON (`{ stdout,
+    /// stderr, code, killed, truncated }`).
+    pub exec: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    /// `set_active_tools` — JSON array of names (replaces the active
+    /// set — the in-process `tools_activated`).
+    pub set_active_tools: extern "C" fn(*mut c_void, *const u8),
+    /// `pane_update` — pane id + `PaneDescriptor` JSON (the pane opens
+    /// lazily on the first update, sidecar order — the host tracks
+    /// that).
+    pub pane_update: extern "C" fn(*mut c_void, *const u8, *const u8),
+    /// `pane_close` — pane id (the component called `done`; the result
+    /// resolves extension-side and does not cross).
+    pub pane_close: extern "C" fn(*mut c_void, *const u8),
+}
+
+/// The host→extension callback table the extension installs via
+/// [`PiCoreApi::install_callbacks`] (one per cdylib — one extension).
+///
+/// **Fault boundary (ADR 0006)**: the trampolines are plain `C`-ABI
+/// and **never unwind** — each wraps its dispatch in `catch_unwind`
+/// *inside the cdylib* (where the panic is native to the runtime).
+/// Why not let the raw panic cross into the host's `catch_unwind`? The
+/// host and the cdylib are separate Rust runtime instances: a panic
+/// unwinding across the DSO boundary is a *foreign exception* the
+/// host's `catch_unwind` cannot catch (it would abort). So: a panic
+/// marks the extension faulted ([`CoreState`] flag, logged) and the
+/// call returns the [`FAULT_MARKER`] error; a faulted extension
+/// refuses every further call. The host mirrors the boundary with its
+/// own `catch_unwind` (the ADR safety-net backstop) + the marker.
+///
+/// The trampolines do **name-based dispatch** through the shared
+/// dispatch core (the same logic as the stdio v6 process runtime): the
+/// registration identity is the name, like on the bridge.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PiCoreExtCallbacks {
+    /// A fire-and-forget or decision event. `payload` is the command
+    /// JSON (the bridge wire shape minus `id`). F&F → NULL; decision →
+    /// the `data` JSON (may be `"null"`).
+    pub on_event: extern "C" fn(*mut c_void, *const u8, *const u8) -> *const u8,
+    /// Execute a registered tool. → `AgentToolResult` JSON or
+    /// `{"error": …}` (unknown tool).
+    pub invoke_tool: extern "C" fn(*mut c_void, *const u8, *const u8) -> *const u8,
+    /// Execute a registered command. → the handler's result JSON
+    /// (`"null"` when it returned `None`) or `{"error": …}` (unknown
+    /// name).
+    pub invoke_command: extern "C" fn(*mut c_void, *const u8, *const u8) -> *const u8,
+    /// Dispatch a registered shortcut (case-insensitive key). → NULL on
+    /// success, `{"error": …}` when no shortcut owns the key.
+    pub invoke_shortcut: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    /// Start a provider stream (`{ streamId, model, messages, options }`
+    /// — the `provider_stream` shape). → `{"streamId": …}` or
+    /// `{"error": …}`.
+    pub provider_stream_open: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    /// The next stream event (`AssistantMessageEvent` JSON), blocking
+    /// per event (provider-plugin-ABI `stream_next`); NULL once the
+    /// stream has ended (after the terminal `done`/`error`).
+    pub provider_stream_next: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    /// Free the stream state (idempotent).
+    pub provider_stream_close: extern "C" fn(*mut c_void, *const u8),
+    /// A TUI key for an open pane (`PaneKeyInput` JSON). The host must
+    /// pump pane keys from a thread other than the one blocked in the
+    /// trampoline that opened the pane (the TUI event loop).
+    pub on_pane_key: extern "C" fn(*mut c_void, *const u8, *const u8),
+    /// Release the extension state (idempotent; the host calls it
+    /// best-effort before `dlclose`). After it, the host must not call
+    /// any callback.
+    pub shutdown: extern "C" fn(*mut c_void),
+}
+
+// =====================================================================
+// state behind user_data
+// =====================================================================
+
+/// An open custom pane (the core target's pane state).
+struct CorePaneState {
+    /// Key waiters (FIFO, one per pending `Pane::next_key`).
+    waiters: Mutex<VecDeque<oneshot::Sender<PaneKeyInput>>>,
+    /// The `done` waiter.
+    done: Mutex<Option<oneshot::Sender<Value>>>,
+    /// The first `pane_update` crossed (the host opens lazily); only an
+    /// opened pane gets a `pane_close`.
+    opened: AtomicBool,
+    /// The `pane_close` went out (idempotent close).
+    closed: AtomicBool,
+    /// The `done(result)` value (stored before resolving).
+    result: Mutex<Option<Value>>,
+}
+
+/// A live provider stream (the provider-plugin-ABI poll shape).
+struct CoreStreamState {
+    rx: mpsc::UnboundedReceiver<AssistantMessageEvent>,
+    terminal: bool,
+}
+
+/// The extension state behind the opaque `user_data` pointer
+/// (extension-owned; freed by [`PiCoreExtCallbacks::shutdown`]).
+struct CoreState {
+    /// The host vtable. The host contract (docs/core-extension-abi.md)
+    /// keeps it valid for the extension's whole lifetime, so the state
+    /// stores it as a `'static` reference (one documented
+    /// lifetime-extension, at `init_inner`).
+    api: &'static PiCoreApi,
+    /// The extension (the handlers the callbacks dispatch to).
+    ext: Arc<dyn Extension>,
+    /// The `pi` object (registrations + the vtable transport).
+    pi: Arc<Pi>,
+    /// The live context view (model / thinking level move on events).
+    ctx: Mutex<ExtensionContext>,
+    /// The `on(event)` subscriptions (the host sends only these).
+    events: Vec<String>,
+    /// The extension's runtime (handlers are async; the trampolines
+    /// block on it — provider-plugin-ABI style).
+    rt: tokio::runtime::Runtime,
+    /// Open custom panes: id → state.
+    panes: Mutex<HashMap<String, CorePaneState>>,
+    /// Open provider streams: streamId → state.
+    streams: Mutex<HashMap<String, CoreStreamState>>,
+    /// The ADR 0006 fault flag (set by the fault boundary; a faulted
+    /// extension refuses every further call).
+    faulted: AtomicBool,
+    /// Correlation ids (dialogs / panes / tool calls).
+    next_id: AtomicU64,
+}
+
+impl CoreState {
+    fn next(&self, prefix: &str) -> String {
+        format!("{prefix}-{}", self.next_id.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// The `done(result)` value if the component called `done` (stored
+    /// before resolving, readable even as the factory task finishes).
+    fn pane_result(&self, id: &str) -> Option<Value> {
+        self.panes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .and_then(|p| p.result.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// The single `pane_close` (idempotent; only for an opened pane —
+    /// the sidecar closes only panes it opened).
+    fn close_pane_once(&self, id: &str) {
+        let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = panes.get(id) else {
+            return;
+        };
+        if p.closed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        if !p.opened.load(Ordering::SeqCst) {
+            return;
+        }
+        let id_c = to_cstr(id);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (self.api.pane_close)(ud(self), id_c.as_ptr());
+    }
+}
+
+/// The user_data pointer for this state.
+fn ud(st: &CoreState) -> *mut c_void {
+    st as *const CoreState as *mut c_void
+}
+
+// One instance per cdylib (one extension per library). Null state =
+// not initialized or already shut down.
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static STATE: AtomicPtr<CoreState> = AtomicPtr::new(std::ptr::null_mut());
+/// The last panic message (the hook records it; readers log it).
+static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+/// The extension state behind `user_data` (`None` = not initialized
+/// or already shut down — the callback no-ops; a mismatched pointer is
+/// the post-shutdown case, also `None`).
+fn state(user_data: *mut c_void) -> Option<&'static CoreState> {
+    let installed = STATE.load(Ordering::Acquire);
+    if installed.is_null() || installed != user_data as *mut CoreState {
+        return None;
+    }
+    // SAFETY: `installed` is the Box pointer this library made and has
+    // not been freed (shutdown swaps it out of STATE first).
+    Some(unsafe { &*installed })
+}
+
+/// Remember the panic message (chain the previous hook; keep the
+/// default stderr output).
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "panic".into());
+        *LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        prev(info);
+    }));
+}
+
+fn take_last_panic() -> String {
+    LAST_PANIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(|| "extension handler panicked".into())
+}
+
+// =====================================================================
+// init
+// =====================================================================
+
+/// A no-op [`Extension`] holding the state's `ext` slot until
+/// `ext.init` finished (the host cannot call the callbacks before
+/// `install_callbacks`, so the placeholder is never dispatched to).
+struct UninitExt;
+
+impl Extension for UninitExt {}
+
+/// The cdylib entry helper: what `pi_ext_core_init_v1` calls. Runs
+/// `Extension::init` with a [`Pi`] bound to the vtable, registers the
+/// collected registrations with the host (the `ready` snapshot in one
+/// pass, incl. the load-time MCP forwards), and installs the callback
+/// table.
+///
+/// Returns 0 on success; non-zero = a clean init failure (NULL api,
+/// ABI version mismatch, already initialized, panicking `init`) — the
+/// host must skip the extension, never crash, and discard anything
+/// registered during the failed init.
+pub fn init<E: Extension + 'static>(api: *const PiCoreApi, ext: E) -> i32 {
+    if api.is_null() {
+        eprintln!("[pi-ext] core init: NULL PiCoreApi — init failed");
+        return 1;
+    }
+    // SAFETY: the host keeps the vtable valid for the init call; the
+    // extension copies what it needs.
+    let api = unsafe { &*api };
+    if api.abi_version != PI_EXT_CORE_API_VERSION {
+        eprintln!(
+            "[pi-ext] core init: ABI version mismatch (host {}, extension {PI_EXT_CORE_API_VERSION}) — init failed",
+            api.abi_version
+        );
+        return 1;
+    }
+    if INITIALIZED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        eprintln!("[pi-ext] core init: already initialized — init failed");
+        return 1;
+    }
+    // A panicking `init` is a clean failure (the state is not
+    // installed; the flag is released so a later init may succeed).
+    match catch_unwind(AssertUnwindSafe(|| init_inner::<E>(api, ext))) {
+        Ok(ptr) => {
+            STATE.store(ptr, Ordering::Release);
+            0
+        }
+        Err(_) => {
+            eprintln!(
+                "[pi-ext] core init: extension init panicked: {} — init failed",
+                take_last_panic()
+            );
+            INITIALIZED.store(false, Ordering::SeqCst);
+            1
+        }
+    }
+}
+
+/// The host's initial context seed (the `initial_ctx` JSON).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CoreInitContext {
+    mode: String,
+    has_ui: bool,
+    cwd: String,
+    session_name: Option<String>,
+    model: Option<ModelRef>,
+    thinking_level: Option<String>,
+}
+
+fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState {
+    install_panic_hook();
+    // The host contract keeps the vtable valid for the extension's
+    // lifetime — extend the borrow once, here, so the state can hold
+    // a plain reference (no per-call deref).
+    // SAFETY: documented host contract — the host owns the vtable and
+    // keeps it valid until after `shutdown`.
+    let api: &'static PiCoreApi = unsafe { std::mem::transmute(api) };
+    // 1. the context seed (NULL → defaults: the host process's cwd,
+    //    headless; a bad payload → logged defaults).
+    let seed = if api.initial_ctx.is_null() {
+        CoreInitContext {
+            cwd: std::env::current_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+            ..Default::default()
+        }
+    } else {
+        let s = read_cstr(api.initial_ctx);
+        serde_json::from_str::<CoreInitContext>(&s).unwrap_or_else(|e| {
+            eprintln!("[pi-ext] core init: bad initial_ctx ({e}) — defaults");
+            CoreInitContext::default()
+        })
+    };
+    let ctx = ExtensionContext {
+        mode: seed.mode,
+        has_ui: seed.has_ui,
+        cwd: seed.cwd,
+        session_name: seed.session_name,
+        model: seed.model,
+        thinking_level: seed.thinking_level,
+        ui: Arc::new(crate::pi::NullUi), // Pi::new re-wires it from the transport
+    };
+    // 2. the vtable transport + the pi object (the back-pointer is
+    //    patched in once the state exists).
+    let slot = Arc::new(AtomicPtr::new(std::ptr::null_mut::<CoreState>()));
+    let transport = CoreTransport {
+        slot: Arc::clone(&slot),
+    };
+    let pi = Pi::new(ctx, Box::new(transport));
+    // 3. the state (user_data from here on) — it must exist *before*
+    //    `ext.init` runs, because init-time `pi.*` calls cross the
+    //    vtable with the user_data pointer. The live context view is
+    //    cloned before the `pi` moves into the state; the extension
+    //    itself is swapped in after `ext.init` (a no-op placeholder
+    //    holds the slot until then — the host cannot call the
+    //    callbacks yet: they are not installed).
+    let live_ctx = pi.ctx().clone();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("core extension: building the tokio runtime");
+    let state = Box::new(CoreState {
+        api,
+        ext: Arc::new(UninitExt) as Arc<dyn Extension>,
+        pi: Arc::new(pi),
+        ctx: Mutex::new(live_ctx),
+        events: Vec::new(),
+        rt,
+        panes: Mutex::new(HashMap::new()),
+        streams: Mutex::new(HashMap::new()),
+        faulted: AtomicBool::new(false),
+        next_id: AtomicU64::new(0),
+    });
+    let state_ptr = Box::into_raw(state);
+    slot.store(state_ptr, Ordering::Release);
+    // 4. run the extension's init (a panic → caught in `init`). The
+    //    `&mut Pi` is derived from the state's Arc — sound here:
+    //    single-threaded window (the host is inside our init call),
+    //    no other reference to the `Pi` exists, and the callbacks are
+    //    not installed yet, so nothing can touch the `Pi` concurrently.
+    // SAFETY: unique-access window, documented above — the cast to a
+    // mutable pointer is valid because no other reference exists.
+    let pi_ptr = unsafe { std::sync::Arc::as_ptr(&(*state_ptr).pi) } as *mut Pi;
+    let pi_mut: &mut Pi = unsafe { &mut *pi_ptr };
+    let mut ext = ext;
+    ext.init(pi_mut);
+    // 4b. swap in the real extension + its event subscriptions.
+    let events: Vec<String> = ext.events().into_iter().map(str::to_string).collect();
+    // SAFETY: same unique window — the callbacks are not installed yet.
+    unsafe {
+        (*state_ptr).ext = Arc::new(ext) as Arc<dyn Extension>;
+        (*state_ptr).events = events;
+    }
+    // A fresh reference after the raw write (the previous one is dead).
+    // SAFETY: `state_ptr` is still unique and valid.
+    let state: &CoreState = unsafe { &*state_ptr };
+    // 5. the host registry (the `ready` snapshot, registration order).
+    for t in state.pi.tools() {
+        let entry = ReadyTool {
+            name: t.name.clone(),
+            label: t.label.clone(),
+            description: t.description.clone(),
+            prompt_snippet: t.prompt_snippet.clone(),
+            parameters: t.parameters.clone(),
+            exposure: t.exposure.clone(),
+            default_active: t.default_active,
+        };
+        let s = serde_json::to_string(&entry).unwrap();
+        let c = to_cstr(&s);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (api.register_tool)(ud(state), c.as_ptr());
+    }
+    for name in &state.events {
+        let c = to_cstr(name);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (api.on)(ud(state), c.as_ptr());
+    }
+    for c_ in state.pi.commands() {
+        let payload = json!({ "name": c_.name, "description": c_.description });
+        let s = serde_json::to_string(&payload).unwrap();
+        let c = to_cstr(&s);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (api.register_command)(ud(state), c.as_ptr());
+    }
+    for s_ in state.pi.shortcuts() {
+        let payload = json!({ "key": s_.key, "description": s_.description });
+        let s = serde_json::to_string(&payload).unwrap();
+        let c = to_cstr(&s);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (api.register_shortcut)(ud(state), c.as_ptr());
+    }
+    for f in state.pi.flags() {
+        let payload = json!({
+            "name": f.name,
+            "description": f.description,
+            "type": f.kind.as_str(),
+            "default": f.default,
+        });
+        let s = serde_json::to_string(&payload).unwrap();
+        let c = to_cstr(&s);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (api.register_flag)(ud(state), c.as_ptr());
+    }
+    for p in state.pi.providers() {
+        let payload = json!({
+            "name": p.name,
+            "models": p
+                .config
+                .models
+                .iter()
+                .map(|m| json!({ "provider": p.name, "id": m.id, "api": m.api, "name": m.name }))
+                .collect::<Vec<_>>(),
+        });
+        let s = serde_json::to_string(&payload).unwrap();
+        let c = to_cstr(&s);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (api.register_provider)(ud(state), c.as_ptr());
+    }
+    // The load-time MCP forwards (sidecar order: before the init
+    // answer); a rejected forward is a typed stderr line, never an
+    // init failure (the bridge's `extension_error` model).
+    for m in state.pi.mcp_servers() {
+        let name_c = to_cstr(&m.name);
+        let config = serde_json::to_string(&m.config).unwrap();
+        let config_c = to_cstr(&config);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        let err = (api.register_mcp_server)(ud(state), name_c.as_ptr(), config_c.as_ptr());
+        if !err.is_null() {
+            eprintln!(
+                "[pi-ext] register_mcp_server(\"{}\") was not hosted by the core: {}",
+                m.name,
+                read_cstr(err)
+            );
+        }
+    }
+    // 6. the callback table (the host→extension dispatch).
+    static CB: PiCoreExtCallbacks = PiCoreExtCallbacks {
+        on_event: cb_on_event,
+        invoke_tool: cb_invoke_tool,
+        invoke_command: cb_invoke_command,
+        invoke_shortcut: cb_invoke_shortcut,
+        provider_stream_open: cb_provider_stream_open,
+        provider_stream_next: cb_provider_stream_next,
+        provider_stream_close: cb_provider_stream_close,
+        on_pane_key: cb_on_pane_key,
+        shutdown: cb_shutdown,
+    };
+    (api.install_callbacks)(ud(state), &CB);
+    eprintln!(
+        "[pi-ext] core extension ready: {} tools, {} commands, {} providers (events: {})",
+        state.pi.tools().len(),
+        state.pi.commands().len(),
+        state.pi.providers().len(),
+        state.events.join(", ")
+    );
+    state_ptr
+}
+
+// =====================================================================
+// boundary helpers (provider-plugin-ABI string convention)
+// =====================================================================
+
+/// A NUL-terminated copy; the buffer lives to the end of the call —
+/// the host must copy during the call. (A JSON payload with an
+/// interior NUL — possible only inside a string — is stripped; host
+/// payloads never carry raw NULs.)
+fn to_cstr(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap())
+}
+
+/// A NUL-terminated UTF-8 string from the host into an owned `String`
+/// (the host copies before the next call — the ownership convention).
+fn read_cstr(p: *const u8) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: the vtable contract — every non-NULL return is a valid
+    // NUL-terminated UTF-8 string for the duration of the call.
+    unsafe { CStr::from_ptr(p as *const _) }
+        .to_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+// The extension's JSON return (thread-local buffer; valid until the
+// next callback on this thread — the host copies first).
+thread_local! {
+    static OUT_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn out(s: &str) -> *const u8 {
+    OUT_BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.clear();
+        b.extend_from_slice(s.as_bytes());
+        b.push(0);
+        b.as_ptr()
+    })
+}
+
+/// The ABI's error convention: `{"error": "…"}`.
+fn out_err(e: &str) -> *const u8 {
+    out(&format!("{{\"error\":{}}}", json!(e)))
+}
+
+/// The ADR 0006 fault boundary (the reliable half — see the
+/// [`PiCoreExtCallbacks`] docs for why it lives on the extension
+/// side): runs the trampoline body under `catch_unwind`. A panic
+/// marks the extension faulted (logged) and the call returns the
+/// [`FAULT_MARKER`] error; a faulted extension refuses every further
+/// call. The closure builds the final return (the string convention
+/// applies as usual).
+fn with_fault_boundary(st: &CoreState, what: &str, f: impl FnOnce() -> *const u8) -> *const u8 {
+    if st.faulted.load(Ordering::Acquire) {
+        return out_err(&format!(
+            "{FAULT_MARKER}: the extension is faulted — skipped"
+        ));
+    }
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(_) => {
+            st.faulted.store(true, Ordering::Release);
+            let msg = take_last_panic();
+            eprintln!(
+                "[pi-ext] extension_error {what}: extension faulted: {msg} — skipped for the rest of the session"
+            );
+            out_err(&format!("{FAULT_MARKER}: {msg}"))
+        }
+    }
+}
+
+// =====================================================================
+// the host→extension callbacks (the trampolines)
+// =====================================================================
+
+/// A fire-and-forget or decision event (the bridge's event/decision
+/// lines, minus `id`). The subscribed gate mirrors the wire (the host
+/// sends only subscribed events; the re-check is the protocol rule).
+extern "C" fn cb_on_event(
+    user_data: *mut c_void,
+    name: *const u8,
+    payload: *const u8,
+) -> *const u8 {
+    let Some(st) = state(user_data) else {
+        return std::ptr::null();
+    };
+    let name = read_cstr(name);
+    let payload_str = read_cstr(payload);
+    let v: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+    let subscribed = |e: &str| st.events.iter().any(|x| x == e);
+    if !subscribed(&name) {
+        return std::ptr::null();
+    }
+    let ctx = st.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    with_fault_boundary(st, "on_event", || {
+        let (outcome, updates) =
+            dispatch::dispatch_event(&name, &v, &*st.ext, &ctx, &subscribed, &|e, m| {
+                eprintln!("[pi-ext] extension_error: {e}: {m}")
+            });
+        // The live context view moves on the selection events.
+        if updates.model.is_some() || updates.thinking_level.is_some() {
+            let mut live = st.ctx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(model) = updates.model {
+                live.model = Some(model);
+            }
+            if let Some(level) = updates.thinking_level {
+                live.thinking_level = Some(level);
+            }
+        }
+        match outcome {
+            dispatch::EventOutcome::FireAndForget => std::ptr::null(),
+            dispatch::EventOutcome::Decision(data) => out(&data.to_string()),
+        }
+    })
+}
+
+/// Execute a registered tool (the bridge's `extension_tool_call`).
+extern "C" fn cb_invoke_tool(
+    user_data: *mut c_void,
+    tool_name: *const u8,
+    input: *const u8,
+) -> *const u8 {
+    let Some(st) = state(user_data) else {
+        return out_err("extension state gone");
+    };
+    let name = read_cstr(tool_name);
+    let input: Value = serde_json::from_str(&read_cstr(input)).unwrap_or_else(|_| json!({}));
+    let ctx = st.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    with_fault_boundary(st, "invoke_tool", || {
+        match st
+            .rt
+            .block_on(dispatch::run_registered_tool(&st.pi, &ctx, &name, input))
+        {
+            Ok(result) => out(&serde_json::to_string(&result).unwrap()),
+            Err(e) => out_err(&e),
+        }
+    })
+}
+
+/// Execute a registered command (the bridge's `command`).
+extern "C" fn cb_invoke_command(
+    user_data: *mut c_void,
+    name: *const u8,
+    args: *const u8,
+) -> *const u8 {
+    let Some(st) = state(user_data) else {
+        return out_err("extension state gone");
+    };
+    let name = read_cstr(name);
+    let args = read_cstr(args);
+    let ctx = st.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    with_fault_boundary(st, "invoke_command", || {
+        match st
+            .rt
+            .block_on(dispatch::run_registered_command(&st.pi, &ctx, &name, &args))
+        {
+            Ok(Some(v)) => out(&v.to_string()),
+            Ok(None) => out("null"),
+            Err(e) => out_err(&e),
+        }
+    })
+}
+
+/// Dispatch a registered shortcut (the bridge's `shortcut`).
+extern "C" fn cb_invoke_shortcut(user_data: *mut c_void, key: *const u8) -> *const u8 {
+    let Some(st) = state(user_data) else {
+        return out_err("extension state gone");
+    };
+    let key = read_cstr(key);
+    let ctx = st.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    with_fault_boundary(st, "invoke_shortcut", || {
+        match st
+            .rt
+            .block_on(dispatch::run_registered_shortcut(&st.pi, &ctx, &key))
+        {
+            Ok(()) => std::ptr::null(),
+            Err(e) => out_err(&e),
+        }
+    })
+}
+
+/// Start a provider stream (the bridge's `provider_stream` — ack shape
+/// in the return; the events follow via `provider_stream_next`).
+extern "C" fn cb_provider_stream_open(user_data: *mut c_void, request: *const u8) -> *const u8 {
+    let Some(st) = state(user_data) else {
+        return out_err("extension state gone");
+    };
+    with_fault_boundary(st, "provider_stream_open", || {
+        let req: Value = serde_json::from_str(&read_cstr(request)).unwrap_or(Value::Null);
+        let stream_id = req
+            .get("streamId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| st.next("stream"));
+        let model: ModelRef = req
+            .get("model")
+            .cloned()
+            .and_then(|m| serde_json::from_value(m).ok())
+            .unwrap_or_else(|| ModelRef {
+                provider: String::new(),
+                id: String::new(),
+                api: None,
+                name: None,
+            });
+        let provider = match dispatch::find_provider_model(&st.pi, &model) {
+            Ok(p) => p,
+            Err(e) => return out_err(&e),
+        };
+        let messages: Vec<AgentMessage> = req
+            .get("messages")
+            .cloned()
+            .and_then(|m| serde_json::from_value(m).ok())
+            .unwrap_or_default();
+        let options: ProviderStreamOptions = req
+            .get("options")
+            .cloned()
+            .and_then(|o| serde_json::from_value(o).ok())
+            .unwrap_or_default();
+        let stream = Arc::clone(&provider.config.stream);
+        let (tx, rx) = mpsc::unbounded_channel();
+        st.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            stream_id.clone(),
+            CoreStreamState {
+                rx,
+                terminal: false,
+            },
+        );
+        st.rt.spawn({
+            let tx_outer = tx.clone();
+            let model_outer = model.clone();
+            let inner = st.rt.spawn(async move {
+                let mut terminal = false;
+                let mut emit = |ev: AssistantMessageEvent| {
+                    if matches!(
+                        ev,
+                        AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
+                    ) {
+                        terminal = true;
+                    }
+                    let _ = tx.send(ev);
+                };
+                (stream)(model.clone(), messages, &options, &mut emit).await;
+                if !terminal {
+                    let _ = tx.send(dispatch::provider_error_event(
+                        &model,
+                        "provider stream ended without a terminal event",
+                    ));
+                }
+            });
+            async move {
+                // A panicking producer must not kill the stream silently
+                // (provider-plugin pattern): surface it as a typed error
+                // event (the ABI's error convention).
+                if let Err(e) = inner.await {
+                    let msg = if e.is_panic() {
+                        format!("the provider stream task panicked: {e}")
+                    } else {
+                        format!("the provider stream task failed: {e}")
+                    };
+                    let _ = tx_outer.send(dispatch::provider_error_event(&model_outer, &msg));
+                }
+            }
+        });
+        out(&json!({ "streamId": stream_id }).to_string())
+    })
+}
+
+/// The next stream event, blocking per event (provider-plugin-ABI
+/// `stream_next`); NULL once the stream has ended. A faulted
+/// extension's streams are dead: NULL.
+extern "C" fn cb_provider_stream_next(user_data: *mut c_void, stream_id: *const u8) -> *const u8 {
+    let Some(st) = state(user_data) else {
+        return std::ptr::null();
+    };
+    if st.faulted.load(Ordering::Acquire) {
+        return std::ptr::null();
+    }
+    let id = read_cstr(stream_id);
+    // Take the state out while the (blocking) recv runs: no other
+    // thread can steal a message from a second receiver, and the lock
+    // is never held across the block.
+    let Some(mut s) = st
+        .streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+    else {
+        return std::ptr::null();
+    };
+    if s.terminal {
+        st.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, s);
+        return std::ptr::null();
+    }
+    let ev = match st.rt.block_on(s.rx.recv()) {
+        Some(ev) => ev,
+        None => {
+            // The producer exited without a final event (a cancelled
+            // task).
+            s.terminal = true;
+            st.streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, s);
+            return std::ptr::null();
+        }
+    };
+    if matches!(
+        ev,
+        AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
+    ) {
+        s.terminal = true;
+    }
+    st.streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, s);
+    out(&serde_json::to_string(&ev).unwrap())
+}
+
+/// Free the stream state (idempotent; an aborted stream is dropped
+/// with it).
+extern "C" fn cb_provider_stream_close(user_data: *mut c_void, stream_id: *const u8) {
+    let Some(st) = state(user_data) else {
+        return;
+    };
+    let id = read_cstr(stream_id);
+    st.streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+}
+
+/// A TUI key for an open pane (the bridge's `pane_key`).
+extern "C" fn cb_on_pane_key(user_data: *mut c_void, pane_id: *const u8, key: *const u8) {
+    let Some(st) = state(user_data) else {
+        return;
+    };
+    let id = read_cstr(pane_id);
+    let Ok(k) = serde_json::from_str::<PaneKeyInput>(&read_cstr(key)) else {
+        eprintln!("[pi-ext] pane_key with a malformed key ignored");
+        return;
+    };
+    let waiter = st
+        .panes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .and_then(|p| {
+            p.waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+        });
+    match waiter {
+        Some(w) => {
+            let _ = w.send(k);
+        }
+        None => eprintln!("[pi-ext] pane_key for unknown pane {id} ignored"),
+    }
+}
+
+/// Release the extension state (idempotent — a second call is a
+/// no-op; the host may call it best-effort).
+extern "C" fn cb_shutdown(user_data: *mut c_void) {
+    let ptr = STATE.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if ptr.is_null() {
+        return;
+    }
+    if !user_data.is_null() && ptr != user_data as *mut CoreState {
+        eprintln!("[pi-ext] shutdown with a mismatched user_data — freeing the installed state");
+    }
+    // SAFETY: `ptr` is the Box pointer this library made; `swap()`
+    // made this the unique owner. Dropping the runtime waits for the
+    // worker threads; dropping the `pi` drops the transport.
+    unsafe { drop(Box::from_raw(ptr)) };
+    INITIALIZED.store(false, Ordering::SeqCst);
+}
+
+// =====================================================================
+// the vtable transport (pi actions + UI)
+// =====================================================================
+
+/// The state back-pointer the transport patches in after the state
+/// exists (`init_inner`). An `AtomicPtr` (Send + Sync) so transport
+/// futures can cross threads while holding the slot.
+fn state_of(slot: &AtomicPtr<CoreState>) -> Option<&'static CoreState> {
+    let p = slot.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: patched once in `init_inner` before any transport call;
+    // the state outlives the transport (the state owns the `pi` that
+    // owns the transport).
+    Some(unsafe { &*p })
+}
+
+/// The [`ExtensionTransport`] for the core target: the wire-
+/// expressible actions cross as vtable calls with the same payloads as
+/// the bridge lines they replace (`exec` crosses as a vtable call on
+/// this surface; `set_label` has no surface — v0, like the process
+/// target). Calls block (the host is in-process; dialog/pane timeouts
+/// are enforced by the host — it is the side that blocks).
+pub struct CoreTransport {
+    slot: Arc<AtomicPtr<CoreState>>,
+}
+
+impl ExtensionTransport for CoreTransport {
+    fn send_user_message(&self, content: MessageContent, _options: Option<SendUserMessageOptions>) {
+        let Some(st) = state_of(&self.slot) else {
+            return;
+        };
+        // `user_message { text, images? }` (F&F) — the core enqueues
+        // the turn (steers when one is active).
+        let (text, images) = match content {
+            MessageContent::Text(t) => (t, None),
+            MessageContent::Blocks(blocks) => {
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let images: Vec<ContentBlock> = blocks
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                    .cloned()
+                    .collect();
+                (text, (!images.is_empty()).then_some(images))
+            }
+        };
+        let payload = json!({ "text": text, "images": images });
+        let c = to_cstr(&serde_json::to_string(&payload).unwrap());
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (st.api.send_user_message)(ud(st), c.as_ptr());
+    }
+
+    fn append_entry(&self, custom_type: &str, data: Value) {
+        let Some(st) = state_of(&self.slot) else {
+            return;
+        };
+        // The core is the source of truth: it fills id/parentId/
+        // timestamp.
+        let t = to_cstr(custom_type);
+        let d = to_cstr(&data.to_string());
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (st.api.append_entry)(ud(st), t.as_ptr(), d.as_ptr());
+    }
+
+    fn set_session_name(&self, name: &str) {
+        let Some(st) = state_of(&self.slot) else {
+            return;
+        };
+        let c = to_cstr(name);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (st.api.set_session_name)(ud(st), c.as_ptr());
+    }
+
+    fn set_label(&self, _entry_id: &str, _label: Option<&str>) {
+        // No vtable surface for labels in v1 (the process target has
+        // no wire line either — v0).
+        eprintln!("[pi-ext] setLabel has no core vtable surface (v1)");
+    }
+
+    fn get_settings(&self) -> Value {
+        Value::Object(Default::default())
+    }
+
+    fn set_thinking_level(&self, level: &str) {
+        let Some(st) = state_of(&self.slot) else {
+            return;
+        };
+        let c = to_cstr(level);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (st.api.set_thinking_level)(ud(st), c.as_ptr());
+    }
+
+    fn set_model(&self, model: ModelRef) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            let Some(st) = state_of(&self.slot) else {
+                return false;
+            };
+            let c = to_cstr(&serde_json::to_string(&model).unwrap());
+            // The vtable contract for the call's duration (the host copies strings during the call).
+            (st.api.set_model)(ud(st), c.as_ptr()) == 1
+        })
+    }
+
+    fn exec(
+        &self,
+        command: &str,
+        args: &[String],
+    ) -> Pin<Box<dyn Future<Output = ExecResult> + Send + '_>> {
+        let c = to_cstr(&json!({ "command": command, "args": args }).to_string());
+        Box::pin(async move {
+            let Some(st) = state_of(&self.slot) else {
+                return ExecResult {
+                    stdout: String::new(),
+                    stderr: "extension state gone".into(),
+                    code: 1,
+                    killed: false,
+                    truncated: false,
+                };
+            };
+            // The vtable contract for the call's duration (the host copies strings during the call).
+            let resp = (st.api.exec)(ud(st), c.as_ptr());
+            let s = read_cstr(resp);
+            let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+            ExecResult {
+                stdout: v
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                stderr: v
+                    .get("stderr")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                code: v.get("code").and_then(Value::as_i64).unwrap_or(1) as i32,
+                killed: v.get("killed").and_then(Value::as_bool).unwrap_or(false),
+                truncated: v.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+            }
+        })
+    }
+
+    fn execute_tool(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<AgentToolResult, String>> + Send + '_>> {
+        let name = name.to_string();
+        Box::pin(async move {
+            let Some(st) = state_of(&self.slot) else {
+                return Err("extension state gone".into());
+            };
+            let req = json!({ "toolCallId": st.next("tc"), "toolName": name, "input": args });
+            let c = to_cstr(&serde_json::to_string(&req).unwrap());
+            // The vtable contract for the call's duration (the host copies strings during the call).
+            let resp = (st.api.execute_tool)(ud(st), c.as_ptr());
+            let v: Value = serde_json::from_str(&read_cstr(resp)).unwrap_or(Value::Null);
+            if let Some(e) = v.get("error").and_then(Value::as_str) {
+                return Err(e.to_string());
+            }
+            serde_json::from_value(v)
+                .map_err(|e| format!("execute_tool response is not an AgentToolResult: {e}"))
+        })
+    }
+
+    fn cli_flag(&self, name: &str) -> Option<Option<Value>> {
+        let st = state_of(&self.slot)?;
+        let c = to_cstr(name);
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        let resp = (st.api.get_flag)(ud(st), c.as_ptr());
+        let s = read_cstr(resp);
+        if s.is_empty() {
+            return Some(None); // NULL = no CLI occurrence
+        }
+        Some(serde_json::from_str(&s).ok())
+    }
+
+    fn ui(&self) -> Arc<dyn ExtensionUI> {
+        Arc::new(CoreUi {
+            slot: Arc::clone(&self.slot),
+        })
+    }
+}
+
+/// The [`ExtensionUI`] for the core target: the dialogs round-trip as
+/// `ui_request` calls (the host routes to the TUI or applies the
+/// headless default — it is the side that blocks); the fire-and-forget
+/// methods always call; the `custom` pane drives the host's
+/// `pane_update`/`pane_close` + `on_pane_key` (the pane's timeout is
+/// enforced by the host).
+struct CoreUi {
+    slot: Arc<AtomicPtr<CoreState>>,
+}
+
+impl CoreUi {
+    fn st(&self) -> Option<&'static CoreState> {
+        state_of(&self.slot)
+    }
+
+    /// A dialog round-trip (`None` = state gone / no answer — the
+    /// upstream no-UI default applies at the call site).
+    fn dialog(&self, st: &CoreState, req: &UiRequest) -> Option<Value> {
+        let c = to_cstr(&serde_json::to_string(req).unwrap());
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        let resp = (st.api.ui_request)(ud(st), c.as_ptr());
+        if resp.is_null() {
+            return None;
+        }
+        let s = read_cstr(resp);
+        serde_json::from_str(&s).ok()
+    }
+
+    /// A fire-and-forget `ui_request` (the host drops it when
+    /// unsupported — the bridge rule).
+    fn fff(&self, st: &CoreState, req: &UiRequest) {
+        let c = to_cstr(&serde_json::to_string(req).unwrap());
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        let _ = (st.api.ui_request)(ud(st), c.as_ptr());
+    }
+}
+
+impl ExtensionUI for CoreUi {
+    fn select(
+        &self,
+        title: &str,
+        options: &[String],
+        opts: &UiDialogOptions,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        let slot = Arc::clone(&self.slot);
+        let title = title.to_string();
+        let options = options.to_vec();
+        let timeout = opts.timeout_ms;
+        Box::pin(async move {
+            let Some(st) = state_of(&slot) else {
+                return None;
+            };
+            let req = UiRequest::Select {
+                id: st.next("d"),
+                title,
+                options,
+                timeout,
+            };
+            let Some(r) = CoreUi { slot }.dialog(st, &req) else {
+                return None;
+            };
+            if r.get("cancelled") == Some(&Value::Bool(true)) {
+                None
+            } else {
+                r.get("value").and_then(Value::as_str).map(str::to_string)
+            }
+        })
+    }
+
+    fn confirm(
+        &self,
+        title: &str,
+        message: &str,
+        opts: &UiDialogOptions,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let slot = Arc::clone(&self.slot);
+        let title = title.to_string();
+        let message = message.to_string();
+        let timeout = opts.timeout_ms;
+        Box::pin(async move {
+            let Some(st) = state_of(&slot) else {
+                return false;
+            };
+            let req = UiRequest::Confirm {
+                id: st.next("d"),
+                title,
+                message,
+                timeout,
+            };
+            let Some(r) = CoreUi { slot }.dialog(st, &req) else {
+                return false;
+            };
+            r.get("cancelled") != Some(&Value::Bool(true))
+                && r.get("confirmed") == Some(&Value::Bool(true))
+        })
+    }
+
+    fn input(
+        &self,
+        title: &str,
+        placeholder: Option<&str>,
+        opts: &UiDialogOptions,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        let slot = Arc::clone(&self.slot);
+        let title = title.to_string();
+        let placeholder = placeholder.map(str::to_string);
+        let timeout = opts.timeout_ms;
+        Box::pin(async move {
+            let Some(st) = state_of(&slot) else {
+                return None;
+            };
+            let req = UiRequest::Input {
+                id: st.next("d"),
+                title,
+                placeholder,
+                timeout,
+            };
+            let Some(r) = CoreUi { slot }.dialog(st, &req) else {
+                return None;
+            };
+            if r.get("cancelled") == Some(&Value::Bool(true)) {
+                None
+            } else {
+                r.get("value").and_then(Value::as_str).map(str::to_string)
+            }
+        })
+    }
+
+    fn editor(
+        &self,
+        title: &str,
+        prefill: Option<&str>,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        let slot = Arc::clone(&self.slot);
+        let title = title.to_string();
+        let prefill = prefill.map(str::to_string);
+        Box::pin(async move {
+            let Some(st) = state_of(&slot) else {
+                return None;
+            };
+            let req = UiRequest::Editor {
+                id: st.next("d"),
+                title,
+                prefill,
+            };
+            let Some(r) = CoreUi { slot }.dialog(st, &req) else {
+                return None;
+            };
+            if r.get("cancelled") == Some(&Value::Bool(true)) {
+                None
+            } else {
+                r.get("value").and_then(Value::as_str).map(str::to_string)
+            }
+        })
+    }
+
+    fn notify(&self, message: &str, kind: Option<NotifyKind>) {
+        let Some(st) = self.st() else {
+            return;
+        };
+        let req = UiRequest::Notify {
+            id: st.next("d"),
+            message: message.to_string(),
+            notify_type: kind.map(|k| k.as_str().to_string()),
+        };
+        self.fff(st, &req);
+    }
+
+    fn custom(
+        &self,
+        factory: crate::pi::PaneFactory,
+        _blocked: Option<PaneBlocked>,
+    ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>> {
+        let slot = Arc::clone(&self.slot);
+        Box::pin(async move {
+            // Set up the pane + spawn the component (synchronous — the
+            // state reference must not cross an await, so each section
+            // re-fetches it through the slot).
+            let (id, mut done_rx, abort, factory_task) = {
+                let Some(st) = state_of(&slot) else {
+                    return None;
+                };
+                let id = st.next("p");
+                let (done_tx, done_rx) = oneshot::channel::<Value>();
+                st.panes.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    id.clone(),
+                    CorePaneState {
+                        waiters: Mutex::new(VecDeque::new()),
+                        done: Mutex::new(Some(done_tx)),
+                        opened: AtomicBool::new(false),
+                        closed: AtomicBool::new(false),
+                        result: Mutex::new(None),
+                    },
+                );
+                let pane = Pane::new(
+                    Arc::new(CorePaneHost {
+                        slot: Arc::clone(&slot),
+                    }),
+                    id.clone(),
+                );
+                // The factory's future IS the component's lifetime
+                // (sidecar: the factory builds the component, the host
+                // drives it; here the component drives itself through
+                // the `Pane` handle). The pane opens lazily on the
+                // component's first host call; the pane's timeout is
+                // enforced by the host (it is the side that blocks).
+                let factory_task = st.rt.spawn(async move {
+                    let _ = factory(pane).await;
+                });
+                (id, done_rx, factory_task.abort_handle(), factory_task)
+            };
+            // The end: either the component called `done` (the result
+            // is stored extension-side) or the factory future finished
+            // (return / panic / cancellation).
+            let fin: Result<Option<Value>, tokio::task::JoinError> = tokio::select! {
+                _ = &mut done_rx => Ok(None), // done fired; the result is in the pane state
+                t = factory_task => t.map(|()| None),
+            };
+            let result = {
+                let Some(st) = state_of(&slot) else {
+                    return None;
+                };
+                match fin {
+                    Ok(_) => {
+                        // `done` fired, or the factory future finished
+                        // (a done result, if stored, wins).
+                        let r = st.pane_result(&id);
+                        st.close_pane_once(&id);
+                        r
+                    }
+                    Err(je) if je.is_panic() => {
+                        // done had already ended the pane (a post-done
+                        // panic): the done result wins — no error.
+                        let r = st.pane_result(&id);
+                        if r.is_none() {
+                            eprintln!(
+                                "[pi-ext] extension_error ui.custom: pane factory panicked: {}",
+                                take_last_panic()
+                            );
+                        }
+                        st.close_pane_once(&id);
+                        r
+                    }
+                    Err(_) => None, // cancelled: nothing left to close
+                }
+            };
+            // No-op when the task already finished (done / panic /
+            // return); kills a task lingering after done.
+            abort.abort();
+            state_of(&slot).map(|st| {
+                st.panes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            });
+            result
+        })
+    }
+
+    fn set_status(&self, key: &str, text: Option<&str>) {
+        let Some(st) = self.st() else {
+            return;
+        };
+        let req = UiRequest::SetStatus {
+            id: st.next("d"),
+            status_key: key.to_string(),
+            status_text: text.map(str::to_string),
+        };
+        self.fff(st, &req);
+    }
+
+    fn set_title(&self, title: &str) {
+        let Some(st) = self.st() else {
+            return;
+        };
+        let req = UiRequest::SetTitle {
+            id: st.next("d"),
+            title: title.to_string(),
+        };
+        self.fff(st, &req);
+    }
+
+    fn set_editor_text(&self, text: &str) {
+        let Some(st) = self.st() else {
+            return;
+        };
+        let req = UiRequest::SetEditorText {
+            id: st.next("d"),
+            text: text.to_string(),
+        };
+        self.fff(st, &req);
+    }
+}
+
+/// The [`PaneHost`] for the core target: `pane_update`/`pane_close`
+/// out (the pane opens lazily on the first update), `on_pane_key` in.
+struct CorePaneHost {
+    slot: Arc<AtomicPtr<CoreState>>,
+}
+
+impl PaneHost for CorePaneHost {
+    fn update(&self, id: &str, desc: &PaneDescriptor) {
+        let Some(st) = state_of(&self.slot) else {
+            return;
+        };
+        {
+            let panes = st.panes.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = panes.get(id) else {
+                return; // pane gone (done/cancelled): no-op
+            };
+            p.opened.store(true, Ordering::SeqCst);
+        }
+        let id_c = to_cstr(id);
+        let desc_c = to_cstr(&serde_json::to_string(desc).unwrap());
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (st.api.pane_update)(ud(st), id_c.as_ptr(), desc_c.as_ptr());
+    }
+
+    fn next_key(
+        &self,
+        id: &str,
+    ) -> Pin<Box<dyn Future<Output = Option<PaneKeyInput>> + Send + '_>> {
+        let slot = Arc::clone(&self.slot);
+        let id = id.to_string();
+        Box::pin(async move {
+            // Register the waiter (synchronous — the state reference
+            // must not cross the await).
+            let rx = {
+                let Some(st) = state_of(&slot) else {
+                    return None;
+                };
+                // A pane that never opened (a factory that failed before
+                // its first host call) has no host pane to receive keys.
+                let waiter = {
+                    let panes = st.panes.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(p) = panes.get(&id) else {
+                        return None;
+                    };
+                    if !p.opened.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let (tx, rx) = oneshot::channel::<PaneKeyInput>();
+                    p.waiters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(tx);
+                    Some(rx)
+                };
+                waiter
+            };
+            let Some(rx) = rx else {
+                return None;
+            };
+            rx.await.ok()
+        })
+    }
+
+    fn done(&self, id: &str, result: Value) {
+        let Some(st) = state_of(&self.slot) else {
+            return;
+        };
+        let tx = {
+            let panes = st.panes.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = panes.get(id) else {
+                return; // pane already ended (done/removed): no-op
+            };
+            let Some(tx) = p.done.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return; // second `done`: no-op
+            };
+            // Remember the result before resolving, so the select can
+            // read it even if the factory task finishes at the same
+            // instant.
+            *p.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+            tx
+        };
+        // The component ended the pane: `pane_close` (the host drops
+        // the pane) before resolving the local promise.
+        st.close_pane_once(id);
+        let _ = tx.send(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pi::{Tool, ToolCallEvent, ToolCallEventResult, ToolContext};
+
+    extern "C" fn void2(_a: *mut c_void, _b: *const u8) {}
+    extern "C" fn void3(_a: *mut c_void, _b: *const u8, _c: *const u8) {}
+    extern "C" fn nul(_a: *mut c_void, _b: *const u8) -> *const u8 {
+        std::ptr::null()
+    }
+    extern "C" fn nul3(_a: *mut c_void, _b: *const u8, _c: *const u8) -> *const u8 {
+        std::ptr::null()
+    }
+    extern "C" fn one(_a: *mut c_void, _b: *const u8) -> i32 {
+        1
+    }
+    extern "C" fn install_cb(_a: *mut c_void, _b: *const PiCoreExtCallbacks) {}
+
+    fn api(version: u32) -> PiCoreApi {
+        PiCoreApi {
+            abi_version: version,
+            initial_ctx: std::ptr::null(),
+            register_tool: void2,
+            on: void2,
+            register_command: void2,
+            register_shortcut: void2,
+            register_flag: void2,
+            register_provider: void2,
+            register_mcp_server: nul3,
+            install_callbacks: install_cb,
+            get_flag: nul,
+            ui_request: nul,
+            send_user_message: void2,
+            append_entry: void3,
+            set_session_name: void2,
+            set_model: one,
+            set_thinking_level: void2,
+            execute_tool: nul,
+            exec: nul,
+            set_active_tools: void2,
+            pane_update: void3,
+            pane_close: void2,
+        }
+    }
+
+    struct PanickingInit;
+    impl Extension for PanickingInit {
+        fn init(&mut self, _pi: &mut Pi) {
+            panic!("init panic")
+        }
+    }
+
+    struct Good;
+    impl Extension for Good {
+        fn events(&self) -> Vec<&'static str> {
+            vec!["tool_call"]
+        }
+        fn init(&mut self, pi: &mut Pi) {
+            pi.register_tool(Tool::new(
+                "t",
+                "d",
+                json!({"type": "object"}),
+                |_: Value, _ctx: &ToolContext| Box::pin(async { Ok(AgentToolResult::text("ok")) }),
+            ));
+        }
+        fn on_tool_call(
+            &self,
+            _e: &ToolCallEvent,
+            _c: &ExtensionContext,
+        ) -> Option<ToolCallEventResult> {
+            None
+        }
+    }
+
+    /// One successful init per test binary (the per-library statics
+    /// are process-wide) — this test owns the whole init lifecycle:
+    /// version mismatch → panic → success → already initialized.
+    #[test]
+    fn init_lifecycle_is_clean() {
+        // A version mismatch fails before touching any state.
+        assert_eq!(init::<PanickingInit>(&api(999), PanickingInit), 1);
+        assert_eq!(init::<Good>(&api(PI_EXT_CORE_API_VERSION + 1), Good), 1);
+        // A panicking `init`: caught, clean failure, no state
+        // installed (a later init can still succeed).
+        assert_eq!(
+            init::<PanickingInit>(&api(PI_EXT_CORE_API_VERSION), PanickingInit),
+            1
+        );
+        // A good init: success.
+        assert_eq!(init::<Good>(&api(PI_EXT_CORE_API_VERSION), Good), 0);
+        // A second init on the same library: a clean failure.
+        assert_eq!(init::<Good>(&api(PI_EXT_CORE_API_VERSION), Good), 1);
+        // NULL api: a clean failure (the version check is never
+        // reached).
+        assert_eq!(init::<Good>(std::ptr::null(), Good), 1);
+    }
+}

@@ -1511,6 +1511,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-ext-core-example"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "pi-ext",
+ "serde_json",
+]
+
+[[package]]
 name = "pi-rust"
 version = "1.3.2"
 dependencies = [

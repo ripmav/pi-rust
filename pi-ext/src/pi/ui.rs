@@ -140,8 +140,11 @@ impl ExtensionUI for NullUi {
 }
 
 /// A pane descriptor snapshot — a full replacement, not a patch (v6
-/// `pane_update`; the WP-707 production shapes).
-#[derive(Debug, Clone, Default, PartialEq)]
+/// `pane_update`; the WP-707 production shapes). Serializable to the
+/// wire `PaneUpdate` payload shape (the core vtable crosses it as the
+/// `pane_update` JSON argument).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PaneDescriptor {
     pub title: Option<String>,
     pub lines: Option<Vec<PaneLine>>,

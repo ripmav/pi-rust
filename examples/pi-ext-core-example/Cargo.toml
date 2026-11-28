@@ -1,0 +1,18 @@
+[package]
+name = "pi-ext-core-example"
+version = "0.1.0"
+edition = "2021"
+description = "Example core-extension cdylib for the pi-ext core target (WP-1206, ADR 0006) + the dlopen test host"
+publish = false
+
+[lib]
+# cdylib: what the core `dlopen`s; rlib: so the integration tests
+# (the dlopen host) can link against the same workspace.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pi-ext = { path = "../../pi-ext" }
+serde_json = "1"
+
+[dev-dependencies]
+libloading = "0.9"

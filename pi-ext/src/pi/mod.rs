@@ -233,6 +233,14 @@ pub trait ExtensionTransport: Send + Sync {
         name: &str,
         args: Value,
     ) -> Pin<Box<dyn Future<Output = Result<AgentToolResult, String>> + Send + '_>>;
+    /// The host's view of the CLI value of `--<name>` — the core target
+    /// queries the host's `get_flag` vtable call. `None` = the transport
+    /// has no host view — [`Pi::get_flag`] falls back to the process's
+    /// own argv (the user process target). `Some(None)` = the host says
+    /// no CLI occurrence (the registered default applies).
+    fn cli_flag(&self, _name: &str) -> Option<Option<Value>> {
+        None
+    }
     /// `ctx.ui` — the target's UI surface ([`NullUi`] headless).
     fn ui(&self) -> Arc<dyn ExtensionUI>;
 }
@@ -381,7 +389,14 @@ impl Pi {
     #[must_use]
     pub fn get_flag(&self, name: &str) -> Option<Value> {
         let flag = self.flags.iter().find(|f| f.name == name)?;
-        resolve_flag_value(flag.kind, cli_flag_value(name), flag.default.clone())
+        // The host's view wins when the transport provides one (the core
+        // target's `get_flag` vtable call); else the process argv (the
+        // user process target).
+        let cli = self
+            .transport
+            .cli_flag(name)
+            .unwrap_or_else(|| cli_flag_value(name));
+        resolve_flag_value(flag.kind, cli, flag.default.clone())
     }
 
     /// Register or override a model provider (upstream

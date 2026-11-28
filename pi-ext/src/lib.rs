@@ -13,8 +13,15 @@
 //! (`pi-ext/tests/parity.rs`) enforces the mirror against the bridge v6
 //! catalog; [`process`] is the v6 user process runtime (WP-1205) that
 //! turns an [`pi::Extension`] into a bridge-v6-speaking process on
-//! stdio — the core cdylib target follows in WP-1206.
+//! stdio — [`dispatch`] is the shared runtime core (event / command /
+//! shortcut / tool dispatch, one set of semantics for both
+//! transports) and [`core`] is the in-process core cdylib target
+//! (WP-1206, ADR 0006): the [`pi::Extension`] API bound to a host
+//! vtable ([`core::PiCoreApi`]) that the core `dlopen`s and drives,
+//! with the ADR 0006 fault boundary on the host side.
 
+pub mod core;
+pub mod dispatch;
 pub mod pi;
 pub mod process;
 pub mod wire;

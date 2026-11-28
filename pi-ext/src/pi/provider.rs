@@ -11,13 +11,17 @@ use crate::wire::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// A `streamSimple` stand-in: one `provider_stream` invocation. `model`
 /// is the selected model (`ready.providers` entry), `messages` the
 /// conversation, `options` the sampling options. Call `emit` once per
 /// upstream `AssistantMessageEvent`; the terminal `done`/`error` event
-/// ends the stream.
-pub type ProviderStreamFn = Box<
+/// ends the stream. The `Arc` (WP-1206): the core target shares the fn
+/// with a spawned stream task (an `Arc` clone); the process target is
+/// unchanged (0.x API policy, migration note in the WP-1206 release
+/// notes).
+pub type ProviderStreamFn = Arc<
     dyn for<'a> Fn(
             ModelRef,
             Vec<AgentMessage>,
@@ -91,7 +95,7 @@ impl ProviderConfig {
     {
         Self {
             models,
-            stream: Box::new(stream),
+            stream: Arc::new(stream),
         }
     }
 }
