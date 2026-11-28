@@ -1,6 +1,6 @@
 # WP-1206 — `pi-ext`: core target (C ABI + dlopen)
 
-**Milestone:** M12 · **Story:** E1S2 · **Size:** M · **Status:** done — PR #193 (stack #192, stacked on the WP-1205 branch), CI 7/7 green (run 46165122882) · **Depends on:** WP-1203, WP-1204
+**Milestone:** M12 · **Story:** E1S2 · **Size:** M · **Status:** done — PR #193 (stack #192, stacked on the WP-1205 branch), completeness + bug-review rounds fixed (L12/L13), CI 7/7 green (run 46196522239) · **Depends on:** WP-1203, WP-1204
 
 ## Goal
 The cdylib target for core extensions ([ADR 0006](../../adr/0006-core-extensions-load-in-process-as-so.md)):
