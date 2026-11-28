@@ -20,95 +20,174 @@ as it is bound to the stdio v6 transport (WP-1205, `pi-ext/src/dispatch`).
 int pi_ext_core_init_v1(const PiCoreApi* api);
 ```
 
-- **Returns `1`** on success, **`0`** on failure (NULL `api`, ABI version
-  mismatch, or a panicking `init` — all logged, none fatal to the host).
+- **Returns `0` on success, non-zero on failure** (NULL `api`, ABI version
+  mismatch, an already-initialized library, or a panicking `init` — all
+  logged, none fatal to the host; the host must skip the extension and
+  discard anything registered during the failed init).
 - **`PI_EXT_CORE_API_VERSION = 1`** (`pi_ext::core::PI_EXT_CORE_API_VERSION`).
   The extension checks `api->abi_version` before doing anything; a mismatch
-  is a **clean init failure**, never a crash. Bump the constant and the
-  entry suffix (`pi_ext_core_init_v2`) together — the ABI is
-  append-only: new vtable slots are added at the end, the host fills its
-  own struct, and older extensions ignore the extras.
+  is a **clean init failure** (log + non-zero return), never a crash. Bump
+  the constant and the entry suffix (`pi_ext_core_init_v2`) together — the
+  ABI is append-only: new vtable slots are added at the end, the host fills
+  its own struct, and older extensions ignore the extras.
 
 ## The `PiCoreApi` vtable
 
+> **Generated from the `#[repr(C)]` definition in
+> [`pi-ext/src/core.rs`](../pi-ext/src/core.rs)** — field names, types and
+> order are the ABI. Keep this listing in sync with the struct;
+> `pi-ext/tests/abi_doc.rs` pins the field names and order, and the dlopen
+> test host is the live layout check (it builds the struct by value
+> against the real cdylib).
+
 ```c
 struct PiCoreApi {
-  uint32_t abi_version;             // must be PI_EXT_CORE_API_VERSION
-  void*    user_data;               // opaque host pointer, passed back to every callback
-  // host → extension (installed by the extension via install_callbacks)
-  void  (*install_callbacks)(const PiCoreExtCallbacks*);
-  // extension → host (implemented by the host)
-  void  (*register_tool)(const char* descriptor_json);
-  void  (*on)(const char* event);
-  void  (*register_command)(const char* descriptor_json);
-  void  (*register_shortcut)(const char* descriptor_json);
-  void  (*register_flag)(const char* descriptor_json);
-  const char* (*get_flag)(const char* name);
-  const char* (*ui_request)(const char* request_json);
-  void  (*send_user_message)(const char* text_json);
-  void  (*append_entry)(const char* entry_json);
-  void  (*set_active_tools)(const char* tools_json);
-  void  (*execute_tool)(const char* request_json);
-  void  (*forward_mcp_server)(const char* server_json);
-  const char* (*pane_open)(const char* request_json);
-  void  (*pane_update)(const char* pane_id, const char* pane_json);
-  void  (*pane_close)(const char* pane_id);
+  uint32_t    abi_version;              // must be PI_EXT_CORE_API_VERSION
+  const char* initial_ctx;              // host context-seed JSON, or NULL (below)
+  // host-implemented; every call carries the extension's user_data first
+  void        (*register_tool)(void* user_data, const char* tool_json);
+  void        (*on)(void* user_data, const char* event_name);
+  void        (*register_command)(void* user_data, const char* command_json);
+  void        (*register_shortcut)(void* user_data, const char* shortcut_json);
+  void        (*register_flag)(void* user_data, const char* flag_json);
+  void        (*register_provider)(void* user_data, const char* provider_json);
+  const char* (*register_mcp_server)(void* user_data, const char* name, const char* config_json);
+  void        (*install_callbacks)(void* user_data, const PiCoreExtCallbacks* cbs);
+  const char* (*get_flag)(void* user_data, const char* name);
+  const char* (*ui_request)(void* user_data, const char* request_json);
+  void        (*send_user_message)(void* user_data, const char* message_json);
+  void        (*append_entry)(void* user_data, const char* custom_type, const char* data_json);
+  void        (*set_session_name)(void* user_data, const char* name);
+  int32_t     (*set_model)(void* user_data, const char* model_json);
+  void        (*set_thinking_level)(void* user_data, const char* level);
+  const char* (*execute_tool)(void* user_data, const char* request_json);
+  const char* (*exec)(void* user_data, const char* request_json);
+  void        (*set_active_tools)(void* user_data, const char* tools_json);
+  void        (*pane_update)(void* user_data, const char* pane_id, const char* pane_json);
+  void        (*pane_close)(void* user_data, const char* pane_id);
 };
 ```
 
-Extension→host calls happen **during `init`** (registrations, `get_flag`,
-`ui.*` dialogs from init-time handler code) and later from any thread.
-`user_data` is opaque: the host typically sets it to the per-extension
-state, and the extension's callbacks receive it as their first argument.
+The payload per field (the code's doc comments, verbatim):
+
+- `abi_version` — the host's ABI version (checked against
+  `PI_EXT_CORE_API_VERSION`).
+- `initial_ctx` — the host's initial context seed (JSON: `{ mode, hasUi?,
+  cwd?, sessionName?, model?, thinkingLevel? }`) or NULL (defaults: the
+  host process's cwd, headless); a malformed payload → logged defaults.
+- `register_tool` — `ready.tools` entry JSON.
+- `on` — subscribe to a v6 event name (fire-and-forget or decision); the
+  host only sends subscribed events.
+- `register_command` — `{ name, description? }`.
+- `register_shortcut` — `{ key, description? }`.
+- `register_flag` — `ready.flags` entry JSON (minus `extensionPath`).
+- `register_provider` — `ready.providers` entry JSON
+  (`{ name, models: [{ provider, id, api?, name? }] }`).
+- `register_mcp_server` — name + `McpServerConfig` JSON; NULL = hosted,
+  non-NULL = the host's typed error string (logged, never an init
+  failure).
+- `install_callbacks` — installs the host→extension callback table (once,
+  during init).
+- `get_flag` — the host's CLI value for `--<name>` (JSON) or NULL (no
+  occurrence); the extension applies the kind coercion + the registered
+  default.
+- `ui_request` — the wire `ui_request` request; a dialog method
+  (`select`/`confirm`/`input`/`editor`) → the `extension_ui_response`
+  JSON, a fire-and-forget method → NULL.
+- `send_user_message` — `{ text, images? }`.
+- `append_entry` — customType + data JSON (the core is the source of
+  truth and persists it).
+- `set_session_name` — the new name.
+- `set_model` — `ModelRef` JSON; 1 = switched, 0 = not (e.g. no auth for
+  the provider).
+- `set_thinking_level` — the level.
+- `execute_tool` — `{ toolCallId, toolName, input }` → the
+  `AgentToolResult` JSON or `{"error": …}`.
+- `exec` — `{ command, args }` → the `ExecResult` JSON (`{ stdout,
+  stderr, code, killed, truncated }`).
+- `set_active_tools` — a JSON array of names (replaces the active set —
+  the in-process `tools_activated`).
+- `pane_update` — pane id + `PaneDescriptor` JSON (the pane opens lazily
+  on the first update, sidecar order — the host tracks that).
+- `pane_close` — pane id (the component called `done`; the result
+  resolves extension-side and does not cross).
+
+Extension→host calls happen **during `init`** (the `ready` snapshot,
+`get_flag`, `ui.*` dialogs from init-time handler code) and later from any
+thread.
+
+`user_data` is **extension-owned**: the extension creates its state at
+init and passes the pointer in `install_callbacks`; the host stores it,
+echoes it back as the first argument of every callback, and never
+allocates, frees or mutates it. A callback invoked with a pointer the
+extension did not install (a stale pointer after `shutdown`) no-ops.
 
 ## The `PiCoreExtCallbacks` table
 
+> **Generated from the `#[repr(C)]` definition in
+> [`pi-ext/src/core.rs`](../pi-ext/src/core.rs)** — keep in sync
+> (`pi-ext/tests/abi_doc.rs` pins the field names and order).
+
 ```c
 struct PiCoreExtCallbacks {
-  void* user_data;                 // = PiCoreApi.user_data (the extension keeps its state behind it)
-  const char* (*on_event)(const char* name, const char* payload_json);
-  const char* (*invoke_tool)(const char* tool_name, const char* input_json);
-  const char* (*invoke_command)(const char* name, const char* args);
-  const char* (*invoke_shortcut)(const char* key);
-  const char* (*provider_stream_open)(const char* request_json);
-  const char* (*provider_stream_next)(const char* stream_id);
-  void  (*provider_stream_close)(const char* stream_id);
-  void  (*on_pane_key)(const char* pane_id, const char* key);
-  void  (*shutdown)(void);
+  // host→extension (installed by the extension during init; the host must
+  // not call any of these after shutdown)
+  const char* (*on_event)(void* user_data, const char* name, const char* payload_json);
+  const char* (*invoke_tool)(void* user_data, const char* tool_name, const char* input_json);
+  const char* (*invoke_command)(void* user_data, const char* name, const char* args);
+  const char* (*invoke_shortcut)(void* user_data, const char* key);
+  const char* (*provider_stream_open)(void* user_data, const char* request_json);
+  const char* (*provider_stream_next)(void* user_data, const char* stream_id);
+  const char* (*provider_stream_close)(void* user_data, const char* stream_id);
+  void        (*on_pane_key)(void* user_data, const char* pane_id, const char* key_json);
+  void        (*shutdown)(void* user_data);
 };
 ```
 
-One table per cdylib (one extension); the host keeps a `user_data` →
-extension map and calls one extension at a time (decision fan-out is
-serial, like the sidecar).
+One table per cdylib (one extension per library); the host stores the
+table (copied from the cdylib's static) and the `user_data` pointer, and
+calls one extension at a time (decision fan-out is serial, like the
+sidecar).
 
 ### Payload shapes (JSON, the wire types)
 
 | call | payload | return |
 |---|---|---|
-| `on_event` | `name`: event name (`tool_call`, `message_update`, …); `payload_json`: the wire event (minus `id`) | **NULL** (fire-and-forget) or **`result_json`** (the wire decision type, e.g. `{"block":true,"reason":…}`) |
-| `invoke_tool` | `tool_name`; `input_json` (the tool input) | `{"result":…}` or `{"error":…}` (wire `ExtensionToolResult`) |
-| `invoke_command` | `name`; `args`: the raw argument string | `null`, a bare value, or `{"error":…}` (the command's return) |
-| `invoke_shortcut` | `key`: the resolved key | NULL (handled) or `{"error":…}` (unknown key) |
-| `provider_stream_open` | the wire `provider_stream` request (minus `id`): `{streamId?, model:{provider,id,api?,name?}, messages[], options}` | `{"streamId":…}` (ack) or `{"error":…}` |
-| `provider_stream_next` | `stream_id` | the next wire `AssistantMessageEvent` JSON, or **NULL** once the stream ended (the extension emits a terminal `Done`/`Error` event before returning NULL) |
+| `on_event` | `name`: event name (`tool_call`, `message_update`, …); `payload_json`: the v6 command JSON minus `id` (`{"event": <wire event>}`) | **NULL** (the extension did not subscribe, or a fire-and-forget event) or, for a subscribed decision event, the **`data`** JSON: the handler's result per the bridge decision shapes (docs/bridge-protocol.md) — `null`/`{}` when the handler changes nothing (protocol default). E.g. `tool_call` → `{"result": <ToolCallEventResult> or null, "input": …}` — `input` is always echoed back unchanged (the Rust handler cannot mutate it) |
+| `invoke_tool` | `tool_name`; `input_json` (the tool input) | the wire `AgentToolResult` JSON (`{ content, details?, structuredContent?, usage?, isError?, terminate? }`) or `{"error":…}` (unknown tool) |
+| `invoke_command` | `name`; `args`: the raw argument string | the handler's result JSON (`null` when it returned `None`) or `{"error":…}` (unknown name) |
+| `invoke_shortcut` | `key`: the resolved key (dispatch is case-insensitive) | NULL (handled) or `{"error":…}` (no shortcut owns the key) |
+| `provider_stream_open` | `{ streamId?, model:{provider,id,api?,name?}, messages[], options }` (the wire `provider_stream` request) | `{"streamId":…}` (ack; an absent `streamId` is assigned by the extension) or `{"error":…}` (unknown provider / no such model) |
+| `provider_stream_next` | `stream_id` | the next wire `AssistantMessageEvent` JSON, blocking per event; **NULL** once the stream ended (the extension emits a terminal `Done`/`Error` event before returning NULL), for an unknown `stream_id`, or a faulted extension |
 | `provider_stream_close` | `stream_id` | — (frees the stream state; idempotent) |
-| `on_pane_key` | `pane_id`; `key` | — (the pane's `onKey`) |
-| `shutdown` | — | — (calls the extension's `session_shutdown`; must never panic) |
+| `on_pane_key` | `pane_id`; `key_json`: the wire `PaneKeyInput` JSON (`{ code, text? }`) | — (the pane's `onKey`; the host must pump pane keys from a thread other than the one blocked in the trampoline that opened the pane — the TUI event loop) |
+| `shutdown` | — (the `user_data` pointer only) | — (idempotent; frees the extension state and drops its runtime; the host must not call any callback afterwards). **Does not run the extension's `session_shutdown` handlers** — those run only if the host sends a `session_shutdown` event via `on_event` (the extension subscribed; fire-and-forget), which it must do *before* calling `shutdown` to get them |
 
 Extension→host payloads are the wire types too: `register_tool` /
-`register_command` / `register_shortcut` / `register_flag` take the
-descriptor JSON (the `ready` catalog shapes, minus the core-added
-`shortcutDiagnostics`); `ui_request` takes the wire `ui_request` request
-(the `action` + `actionId` + params) and returns the wire
-`extension_ui_response` JSON; `execute_tool` takes `{id?, tool, input}`
-and returns NULL (the result arrives via the `on_event` `tool_result`);
-`forward_mcp_server` takes the wire `McpServerConfig`.
+`register_command` / `register_shortcut` / `register_flag` /
+`register_provider` take the descriptor JSON (the `ready` catalog shapes,
+minus the core-added `shortcutDiagnostics`); `register_mcp_server` takes
+the server name + the wire `McpServerConfig`; `ui_request` takes the wire
+`ui_request` request (the `method` tag + id + params) and returns the
+wire `extension_ui_response` JSON (dialog methods) or NULL (fire-and-forget
+methods); `execute_tool` takes `{ toolCallId, toolName, input }` and
+**returns** the wire `AgentToolResult` JSON or `{"error": …}` — the result
+flows through the return value, not through an event (the `tool_result`
+decision event is a separate subscription); `exec` takes `{ command, args }`
+and returns the wire `ExecResult` JSON; `send_user_message` takes
+`{ text, images? }`; `append_entry` takes the customType + data (the core
+is the source of truth and persists it); `set_session_name` /
+`set_thinking_level` take the value; `set_model` takes the `ModelRef` JSON
+(1 = switched, 0 = not); `set_active_tools` takes a JSON array of names
+(replaces the active set); `pane_update` takes the pane id +
+`PaneDescriptor` JSON (the pane opens lazily on the first update — the
+host tracks that); `pane_close` takes the pane id (the component called
+`done`; the result resolves extension-side and does not cross).
 
 ### String ownership (both directions)
 
-- **Host → extension** (parameters): valid for the duration of the call;
-  the extension copies what it needs.
+- **Host → extension** (parameters *and* returns): valid for the duration
+  of the call; the extension copies what it needs.
 - **Extension → host** (returns): valid **until the next callback on the
   same thread** (a per-thread buffer); the host copies before the next
   call. Same convention as the provider-plugin ABI.
@@ -152,33 +231,58 @@ provider-plugin pattern), never a silent dead stream.
 ## Init sequence & lifecycle
 
 1. Host `dlopen`s the library, `dlsym`s `pi_ext_core_init_v1`.
-2. Host fills `PiCoreApi` (abi_version = 1, `user_data` = per-extension
-   state, vtable function pointers).
+2. Host fills `PiCoreApi` (`abi_version` = 1, `initial_ctx` = the
+   context-seed JSON or NULL, the vtable function pointers).
 3. `pi_ext_core_init_v1(api)`:
-   - checks `abi_version` (mismatch → log + return 0),
-   - builds the core state (`&'static` vtable reference, `user_data`, a
-     private single-thread tokio runtime) and registers it under
-     `user_data`,
+   - checks `api != NULL` (NULL → log + return 1),
+   - checks `abi_version` (mismatch → log + return 1),
+   - checks one-shot (a second init on an already-initialized library →
+     log + return 1),
+   - builds the extension state (the `'static` vtable reference, the
+     context from `initial_ctx`, a private multi-thread tokio runtime) —
+     from here on the state pointer is the `user_data`,
    - calls the extension's `init(pi)` (the shared API bound to the
-     vtable transport — init-time `pi.*` calls already cross the vtable),
-   - `install_callbacks` (the `PiCoreExtCallbacks` table),
-   - logs `core extension ready: N tools, M commands, K providers`.
+     vtable transport — init-time `pi.*` calls already cross the vtable
+     with the `user_data` pointer; a panicking `init` is caught → clean
+     failure, the state is not installed),
+   - registers the `ready` snapshot with the host in registration order:
+     `register_tool` (per tool), `on` (per subscribed event),
+     `register_command`, `register_shortcut`, `register_flag`,
+     `register_provider`, then the load-time MCP forwards
+     (`register_mcp_server` — a rejected forward is logged, never an
+     init failure),
+   - `install_callbacks` (the `PiCoreExtCallbacks` table, with the
+     `user_data` pointer),
+   - logs `core extension ready: N tools, M commands, K providers
+     (events: …)` and returns 0.
 4. The session runs: host → `on_event` / `invoke_*` / `provider_stream_*`
-   / `on_pane_key`; extension → `register_*` (late registration is
-   allowed), `ui_request`, `execute_tool`, …
-5. `shutdown()` — the host's final call; the extension's
-   `session_shutdown` handlers run (panics caught → logged, never
-   propagated). State teardown on `dlclose` is best-effort.
+   / `on_pane_key`; extension → vtable calls (late registration is
+   allowed, `ui_request`, `execute_tool`, …).
+5. `session_shutdown` (optional, host-triggered): the host sends a
+   `session_shutdown` event via `on_event` — **that** is what runs the
+   extension's `session_shutdown` handlers (only if the extension
+   subscribed; fire-and-forget). A panicking handler trips the fault
+   boundary (logged; the extension is marked faulted and refuses further
+   calls) — `shutdown` still works.
+6. `shutdown` — the host's final call (best-effort, idempotent): swaps
+   the state out of the per-library registry, drops the runtime and the
+   state, releases the one-shot flag. It only tears down state — it does
+   **not** run the `session_shutdown` handlers (step 5). After it, the
+   `user_data` pointer is dead (callbacks no-op). State teardown on
+   `dlclose` is best-effort.
 
-**Init is one-shot**: a second `init` on the same `user_data` fails
-cleanly (the host never re-inits an already-loaded cdylib; the test host
-re-inits with a *fresh* `user_data`).
+**Init is one-shot per library**: a second `init` on an
+already-initialized library fails cleanly (a per-library flag — the host
+never re-inits a loaded cdylib). After `shutdown`, a re-init on the same
+library works (the flag is released; a fresh state with a fresh
+`user_data` pointer — the test host exercises shutdown → re-init).
 
 ## Threading
 
 - The extension's handler code runs on the calling host thread inside the
   trampoline; blocking work runs on the extension's private tokio runtime
-  (`block_on`). One extension at a time (host serializes).
+  (multi-thread; the trampolines `block_on` it). One extension at a time
+  (host serializes).
 - The extension→host vtable calls are synchronous and must be
   re-entrant-safe on the host (they may happen while the host is inside a
   callback of the *same* extension).

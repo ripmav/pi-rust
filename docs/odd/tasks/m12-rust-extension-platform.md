@@ -221,9 +221,10 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `PiCoreApi` vtable mirroring the bridge command surface +
   `PiCoreExtCallbacks` (installed by the extension), JSON payloads
   across the boundary (the WP-1202 wire types), extension state
-  behind the opaque `user_data` pointer (a process-global
-  `user_data → CoreState` map — no singletons, re-init on a fresh
-  `user_data` is independent), a private single-thread tokio runtime
+  behind the opaque `user_data` pointer (one process-wide state per
+  cdylib — `user_data` is the state pointer itself, echoed by the host
+  and identity-checked on every callback; a second init fails until
+  `shutdown` releases the state), a private multi-thread tokio runtime
   for blocking handler work. The shared dispatch core
   (`pi_ext::dispatch` — events/commands/shortcuts/tools, provider
   lookup) is now bound to **both** transports (stdio v6 and vtable —
@@ -255,3 +256,49 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   (`docs/tests/pi-ext-core-host.md`). E1S2 at 6/6 — the `pi-ext`
   crate now supports **both** extension targets; E1S2 done, next:
   WP-1207 (Phase 2 — the N-peer runtime in the core).
+- **L12** (2026-11-28): PR #193 completeness-review gap fixes
+  (WP-1206, same branch — the completeness review: code delivered and
+  green, but `docs/core-extension-abi.md` misdescribed the shipped C
+  ABI in layout-critical ways; docs + test matrix only, no code
+  semantics touched): (1) inverted init return convention — the doc
+  said "returns 1 on success, 0 on failure" (and "mismatch → return
+  0"); the shipped `pi_ext_core_init_v1` returns **0 on success**,
+  non-zero on failure (NULL api / version mismatch / already
+  initialized / panicking init — all logged, none fatal; pinned by the
+  init-lifecycle test). (2)+(3) the documented `PiCoreApi` /
+  `PiCoreExtCallbacks` ≠ the shipped `#[repr(C)]` structs — the doc
+  showed a `void* user_data` member neither struct has (shipped:
+  `user_data` is extension-owned — the extension passes its state
+  pointer to `install_callbacks`, the host echoes it back as the first
+  argument of every callback and never allocates/frees/mutates it;
+  `PiCoreApi` carries `initial_ctx` instead — the host's JSON context
+  seed) — both listings regenerated verbatim from
+  `pi-ext/src/core.rs` (field names, types, order: 22 vtable fields
+  incl. `register_provider` / `register_mcp_server` / `set_session_name`
+  / `set_model` / `set_thinking_level` / `exec`, no `pane_open` — panes
+  open lazily on the first `pane_update`; all 9 callbacks take
+  `user_data` first). (4) `execute_tool` — the doc said
+  `{id?, tool, input}` → NULL (result via `on_event` `tool_result`);
+  shipped: `{ toolCallId, toolName, input }` → `AgentToolResult` JSON
+  or `{"error":…}` (the result flows through the return value; the
+  `tool_result` decision event is a separate subscription). (5)
+  lifecycle — `shutdown` only tears down state (idempotent; drops the
+  runtime; the `user_data` pointer dies); the `session_shutdown`
+  handlers run only when the host sends a `session_shutdown` event via
+  `on_event` (subscribed, fire-and-forget) — documented as its own
+  step *before* `shutdown`. (6) the `on_event` decision example showed
+  the handler-result shape (`{"block":true,…}`); the shipped
+  `tool_call` decision payload is `{"result":…,"input":…}` (`input`
+  echoed unchanged). The same wrong strings elsewhere: test matrix
+  T-01/T-02/T-10 (inverted init return), T-06 (stale `result_json`
+  term), T-09 ("fresh `user_data`" → re-init on the same library after
+  shutdown) + the L11 sentence ("a process-global `user_data →
+  CoreState` map — no singletons, re-init on a fresh `user_data` is
+  independent" → one process-wide state per cdylib, identity-checked
+  pointer; "single-thread tokio runtime" → multi-thread). Drift guard
+  added: `pi-ext/tests/abi_doc.rs` parses the two `#[repr(C)]` field
+  lists (names, order) out of `core.rs` and out of the doc's C
+  listings and asserts they match (lightweight variant of the WP-1204
+  parity-test pattern); the doc blocks are marked "generated from
+  core.rs — keep in sync"; the dlopen host test remains the live
+  layout check (both structs built by value, real `.so`).
