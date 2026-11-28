@@ -46,7 +46,7 @@ use crate::wire::{
     PaneKeyInput, ProviderStreamOptions, ReadyTool, UiRequest,
 };
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -83,8 +83,9 @@ pub struct PiCoreApi {
     /// [`PI_EXT_CORE_API_VERSION`]).
     pub abi_version: u32,
     /// The host's initial context seed (JSON: `{ mode, hasUi?, cwd?,
-    /// sessionName?, model?, thinkingLevel? }`) or NULL (defaults: the
-    /// host process's cwd, headless).
+    /// sessionName?, model?, thinkingLevel?, paneTimeoutMs? }`) or NULL
+    /// (defaults: the host process's cwd, headless, the 30 s pane
+    /// timeout).
     pub initial_ctx: *const u8,
     /// `register_tool` — `ready.tools` entry JSON.
     pub register_tool: extern "C" fn(*mut c_void, *const u8),
@@ -132,12 +133,18 @@ pub struct PiCoreApi {
     /// `exec` — `{ command, args }` → `ExecResult` JSON (`{ stdout,
     /// stderr, code, killed, truncated }`).
     pub exec: extern "C" fn(*mut c_void, *const u8) -> *const u8,
-    /// `set_active_tools` — JSON array of names (replaces the active
-    /// set — the in-process `tools_activated`).
+    /// `set_active_tools` — a JSON array of names. **Reserved in v1**
+    /// — no `pi` API reaches this slot yet (the framework has no
+    /// `setActiveTools` mirror; the host derives the active set from
+    /// the registered tools' `defaultActive`). The slot is kept for
+    /// ABI stability (the v1 layout is frozen); the v1 host may
+    /// implement it as a no-op.
     pub set_active_tools: extern "C" fn(*mut c_void, *const u8),
-    /// `pane_update` — pane id + `PaneDescriptor` JSON (the pane opens
-    /// lazily on the first update, sidecar order — the host tracks
-    /// that).
+    /// `pane_update` — pane id + `PaneDescriptor` JSON. The pane opens
+    /// on the component's first host call (`update` or `next_key` — the
+    /// shared lazy-open semantics in `dispatch::PaneState`); this first
+    /// update is the open signal the host tracks (the core vtable has
+    /// no `pane_open` slot).
     pub pane_update: extern "C" fn(*mut c_void, *const u8, *const u8),
     /// `pane_close` — pane id (the component called `done`; the result
     /// resolves extension-side and does not cross).
@@ -203,20 +210,14 @@ pub struct PiCoreExtCallbacks {
 // state behind user_data
 // =====================================================================
 
-/// An open custom pane (the core target's pane state).
-struct CorePaneState {
-    /// Key waiters (FIFO, one per pending `Pane::next_key`).
-    waiters: Mutex<VecDeque<oneshot::Sender<PaneKeyInput>>>,
-    /// The `done` waiter.
-    done: Mutex<Option<oneshot::Sender<Value>>>,
-    /// The first `pane_update` crossed (the host opens lazily); only an
-    /// opened pane gets a `pane_close`.
-    opened: AtomicBool,
-    /// The `pane_close` went out (idempotent close).
-    closed: AtomicBool,
-    /// The `done(result)` value (stored before resolving).
-    result: Mutex<Option<Value>>,
-}
+/// The core-target pane capability timeout (v1 default, ms). The stdio
+/// target negotiates the capability timeout in the init handshake; the
+/// core target has no handshake, so the host overrides it in the
+/// `initial_ctx` seed (`paneTimeoutMs`) when it wants another value.
+/// The extension enforces the timeout *itself* — the host thread
+/// blocked in the trampoline cannot time a pane out (the pane's
+/// lifetime is extension-side).
+const DEFAULT_PANE_TIMEOUT_MS: u64 = 30_000;
 
 /// A live provider stream (the provider-plugin-ABI poll shape).
 struct CoreStreamState {
@@ -243,8 +244,13 @@ struct CoreState {
     /// The extension's runtime (handlers are async; the trampolines
     /// block on it — provider-plugin-ABI style).
     rt: tokio::runtime::Runtime,
-    /// Open custom panes: id → state.
-    panes: Mutex<HashMap<String, CorePaneState>>,
+    /// The pane capability timeout (ms) — the `initial_ctx` seed's
+    /// `paneTimeoutMs`, or [`DEFAULT_PANE_TIMEOUT_MS`].
+    pane_timeout_ms: u64,
+    /// Open custom panes: id → state (the shared dispatch-core state —
+    /// the pane's open/close/end semantics live in `dispatch::PaneState`,
+    /// one for both transports).
+    panes: Mutex<HashMap<String, dispatch::PaneState>>,
     /// Open provider streams: streamId → state.
     streams: Mutex<HashMap<String, CoreStreamState>>,
     /// The ADR 0006 fault flag (set by the fault boundary; a faulted
@@ -266,28 +272,21 @@ impl CoreState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
-            .and_then(|p| p.result.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .and_then(|p| p.result())
     }
 
-    /// The single `pane_close` (idempotent; only for an opened pane —
-    /// the sidecar closes only panes it opened).
+    /// The single `pane_close` (the shared idempotent-close semantics;
+    /// only for an opened pane — the host closes only panes it opened).
     fn close_pane_once(&self, id: &str) {
-        let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(p) = panes.get(id) else {
-            return;
+        let fire = {
+            let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
+            panes.get(id).map(|p| p.close_once()).unwrap_or(false)
         };
-        if p.closed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
+        if fire {
+            let id_c = to_cstr(id);
+            // The vtable contract for the call's duration (the host copies strings during the call).
+            (self.api.pane_close)(ud(self), id_c.as_ptr());
         }
-        if !p.opened.load(Ordering::SeqCst) {
-            return;
-        }
-        let id_c = to_cstr(id);
-        // The vtable contract for the call's duration (the host copies strings during the call).
-        (self.api.pane_close)(ud(self), id_c.as_ptr());
     }
 }
 
@@ -300,8 +299,6 @@ fn ud(st: &CoreState) -> *mut c_void {
 // not initialized or already shut down.
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static STATE: AtomicPtr<CoreState> = AtomicPtr::new(std::ptr::null_mut());
-/// The last panic message (the hook records it; readers log it).
-static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 /// The extension state behind `user_data` (`None` = not initialized
 /// or already shut down — the callback no-ops; a mismatched pointer is
@@ -316,27 +313,19 @@ fn state(user_data: *mut c_void) -> Option<&'static CoreState> {
     Some(unsafe { &*installed })
 }
 
-/// Remember the panic message (chain the previous hook; keep the
-/// default stderr output).
-fn install_panic_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let msg = info
-            .payload()
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_else(|| "panic".into());
-        *LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-        prev(info);
-    }));
-}
-
-fn take_last_panic() -> String {
-    LAST_PANIC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
+/// The panic payload's message. The trampoline's `catch_unwind`
+/// carries the payload — there is deliberately **no process-global
+/// panic hook** on the core target: the cdylib shares the host's
+/// process, so a global "last panic" slot could carry a non-extension
+/// panic message into the fault report (the stdio target's hook is
+/// safe — the extension *is* its own process). A tokio task's
+/// `JoinError` carries no payload, so a panicking *factory task*
+/// surfaces with the generic fallback below.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_else(|| "extension handler panicked".into())
 }
 
@@ -350,6 +339,38 @@ fn take_last_panic() -> String {
 struct UninitExt;
 
 impl Extension for UninitExt {}
+
+/// Tears down a partially-created init state if `init_inner` unwinds
+/// before installing it (a panicking `init` must not leak the state —
+/// including the tokio runtime and its worker threads). A successful
+/// init takes the pointer out; the guard's `Drop` then no-ops.
+struct InitTakedown {
+    state: *mut CoreState,
+}
+
+impl InitTakedown {
+    /// The successful-init handoff: disarms the guard and returns the
+    /// pointer for `STATE`.
+    fn complete(mut self) -> *mut CoreState {
+        let p = self.state;
+        self.state = std::ptr::null_mut();
+        p
+    }
+}
+
+impl Drop for InitTakedown {
+    fn drop(&mut self) {
+        if self.state.is_null() {
+            return;
+        }
+        // SAFETY: this library made the Box and has not installed it
+        // (unwind before `complete`); the callbacks are not installed
+        // yet, so nothing else can reference the state. Dropping the
+        // state drops the runtime — `Runtime::drop` blocks until the
+        // worker threads have exited.
+        unsafe { drop(Box::from_raw(self.state)) };
+    }
+}
 
 /// The cdylib entry helper: what `pi_ext_core_init_v1` calls. Runs
 /// `Extension::init` with a [`Pi`] bound to the vtable, registers the
@@ -384,16 +405,17 @@ pub fn init<E: Extension + 'static>(api: *const PiCoreApi, ext: E) -> i32 {
         return 1;
     }
     // A panicking `init` is a clean failure (the state is not
-    // installed; the flag is released so a later init may succeed).
+    // installed, torn down, and the flag is released so a later init
+    // may succeed).
     match catch_unwind(AssertUnwindSafe(|| init_inner::<E>(api, ext))) {
         Ok(ptr) => {
             STATE.store(ptr, Ordering::Release);
             0
         }
-        Err(_) => {
+        Err(payload) => {
             eprintln!(
                 "[pi-ext] core init: extension init panicked: {} — init failed",
-                take_last_panic()
+                panic_message(&*payload)
             );
             INITIALIZED.store(false, Ordering::SeqCst);
             1
@@ -411,10 +433,13 @@ struct CoreInitContext {
     session_name: Option<String>,
     model: Option<ModelRef>,
     thinking_level: Option<String>,
+    /// The pane capability timeout override (ms) — the core target's
+    /// counterpart of the stdio handshake's negotiated `timeoutMs`
+    /// (the core target has no handshake).
+    pane_timeout_ms: Option<u64>,
 }
 
 fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState {
-    install_panic_hook();
     // The host contract keeps the vtable valid for the extension's
     // lifetime — extend the borrow once, here, so the state can hold
     // a plain reference (no per-call deref).
@@ -472,6 +497,7 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
         ctx: Mutex::new(live_ctx),
         events: Vec::new(),
         rt,
+        pane_timeout_ms: seed.pane_timeout_ms.unwrap_or(DEFAULT_PANE_TIMEOUT_MS),
         panes: Mutex::new(HashMap::new()),
         streams: Mutex::new(HashMap::new()),
         faulted: AtomicBool::new(false),
@@ -479,6 +505,11 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
     });
     let state_ptr = Box::into_raw(state);
     slot.store(state_ptr, Ordering::Release);
+    // A panic anywhere below (a panicking `init`, a host vtable call
+    // that unwinds) must not leak the state — the guard tears down the
+    // partially-created state (incl. the runtime) on unwind; the
+    // successful path completes it.
+    let takedown = InitTakedown { state: state_ptr };
     // 4. run the extension's init (a panic → caught in `init`). The
     //    `&mut Pi` is derived from the state's Arc — sound here:
     //    single-threaded window (the host is inside our init call),
@@ -599,7 +630,7 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
         state.pi.providers().len(),
         state.events.join(", ")
     );
-    state_ptr
+    takedown.complete()
 }
 
 // =====================================================================
@@ -664,9 +695,9 @@ fn with_fault_boundary(st: &CoreState, what: &str, f: impl FnOnce() -> *const u8
     }
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
-        Err(_) => {
+        Err(payload) => {
             st.faulted.store(true, Ordering::Release);
-            let msg = take_last_panic();
+            let msg = panic_message(&*payload);
             eprintln!(
                 "[pi-ext] extension_error {what}: extension faulted: {msg} — skipped for the rest of the session"
             );
@@ -1180,8 +1211,10 @@ impl ExtensionTransport for CoreTransport {
 /// `ui_request` calls (the host routes to the TUI or applies the
 /// headless default — it is the side that blocks); the fire-and-forget
 /// methods always call; the `custom` pane drives the host's
-/// `pane_update`/`pane_close` + `on_pane_key` (the pane's timeout is
-/// enforced by the host).
+/// `pane_update`/`pane_close` + `on_pane_key` (the pane's capability
+/// timeout is enforced **by the extension** — the host thread blocked
+/// in the trampoline cannot time the pane out; the pane opens on the
+/// component's first host call, the shared lazy-open semantics).
 struct CoreUi {
     slot: Arc<AtomicPtr<CoreState>>,
 }
@@ -1347,29 +1380,23 @@ impl ExtensionUI for CoreUi {
     fn custom(
         &self,
         factory: crate::pi::PaneFactory,
-        _blocked: Option<PaneBlocked>,
+        blocked: Option<PaneBlocked>,
     ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>> {
         let slot = Arc::clone(&self.slot);
         Box::pin(async move {
             // Set up the pane + spawn the component (synchronous — the
             // state reference must not cross an await, so each section
             // re-fetches it through the slot).
-            let (id, mut done_rx, abort, factory_task) = {
+            let (id, mut done_rx, abort, factory_task, timeout) = {
                 let Some(st) = state_of(&slot) else {
                     return None;
                 };
                 let id = st.next("p");
                 let (done_tx, done_rx) = oneshot::channel::<Value>();
-                st.panes.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                    id.clone(),
-                    CorePaneState {
-                        waiters: Mutex::new(VecDeque::new()),
-                        done: Mutex::new(Some(done_tx)),
-                        opened: AtomicBool::new(false),
-                        closed: AtomicBool::new(false),
-                        result: Mutex::new(None),
-                    },
-                );
+                st.panes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.clone(), dispatch::PaneState::new(blocked, done_tx));
                 let pane = Pane::new(
                     Arc::new(CorePaneHost {
                         slot: Arc::clone(&slot),
@@ -1380,46 +1407,80 @@ impl ExtensionUI for CoreUi {
                 // (sidecar: the factory builds the component, the host
                 // drives it; here the component drives itself through
                 // the `Pane` handle). The pane opens lazily on the
-                // component's first host call; the pane's timeout is
-                // enforced by the host (it is the side that blocks).
+                // component's first host call (the shared lazy-open
+                // semantics); the pane's capability timeout is
+                // enforced by the extension below (the host thread
+                // blocked in the trampoline cannot time the pane out —
+                // unlike the dialogs, the pane's lifetime is
+                // extension-side).
                 let factory_task = st.rt.spawn(async move {
                     let _ = factory(pane).await;
                 });
-                (id, done_rx, factory_task.abort_handle(), factory_task)
+                (
+                    id,
+                    done_rx,
+                    factory_task.abort_handle(),
+                    factory_task,
+                    st.pane_timeout_ms,
+                )
             };
-            // The end: either the component called `done` (the result
-            // is stored extension-side) or the factory future finished
-            // (return / panic / cancellation).
-            let fin: Result<Option<Value>, tokio::task::JoinError> = tokio::select! {
-                _ = &mut done_rx => Ok(None), // done fired; the result is in the pane state
-                t = factory_task => t.map(|()| None),
-            };
-            let result = {
-                let Some(st) = state_of(&slot) else {
-                    return None;
-                };
-                match fin {
-                    Ok(_) => {
-                        // `done` fired, or the factory future finished
-                        // (a done result, if stored, wins).
-                        let r = st.pane_result(&id);
-                        st.close_pane_once(&id);
-                        r
-                    }
-                    Err(je) if je.is_panic() => {
-                        // done had already ended the pane (a post-done
-                        // panic): the done result wins — no error.
-                        let r = st.pane_result(&id);
-                        if r.is_none() {
-                            eprintln!(
-                                "[pi-ext] extension_error ui.custom: pane factory panicked: {}",
-                                take_last_panic()
-                            );
+            // The pane ends with `done(result)` (the result is stored
+            // extension-side), a factory return/panic, or the
+            // capability timeout (the stdio target's fixed behavior:
+            // resolve to the upstream default + close an opened pane).
+            let result: Option<Value> = tokio::select! {
+                _ = &mut done_rx => {
+                    // done fired: `CorePaneHost::done` closed the pane
+                    // and stored the result before resolving.
+                    state_of(&slot).and_then(|st| st.pane_result(&id))
+                }
+                t = factory_task => {
+                    let Some(st) = state_of(&slot) else {
+                        return None;
+                    };
+                    match t {
+                        Ok(_) => {
+                            // The component's future completed: if
+                            // done fired a moment before the return,
+                            // its result wins (close already emitted
+                            // by done).
+                            let r = st.pane_result(&id);
+                            st.close_pane_once(&id);
+                            r
                         }
-                        st.close_pane_once(&id);
-                        r
+                        Err(je) if je.is_panic() => {
+                            // done had already ended the pane (a
+                            // post-done panic): the done result wins —
+                            // no error.
+                            let r = st.pane_result(&id);
+                            if r.is_none() {
+                                // A tokio `JoinError` carries no panic
+                                // payload (the task boundary swallows
+                                // it): the generic message — there is
+                                // no process-global panic hook on this
+                                // target by design.
+                                eprintln!(
+                                    "[pi-ext] extension_error ui.custom: pane factory panicked"
+                                );
+                            }
+                            st.close_pane_once(&id);
+                            r
+                        }
+                        Err(_) => None, // cancelled: nothing left to close
                     }
-                    Err(_) => None, // cancelled: nothing left to close
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(timeout)) => {
+                    // done may have won the same instant: its result
+                    // wins (no timeout log for it).
+                    let Some(st) = state_of(&slot) else {
+                        return None;
+                    };
+                    let r = st.pane_result(&id);
+                    if r.is_none() {
+                        eprintln!("[pi-ext] pane {id} resolved to the timeout default");
+                    }
+                    st.close_pane_once(&id);
+                    r
                 }
             };
             // No-op when the task already finished (done / panic /
@@ -1471,7 +1532,13 @@ impl ExtensionUI for CoreUi {
 }
 
 /// The [`PaneHost`] for the core target: `pane_update`/`pane_close`
-/// out (the pane opens lazily on the first update), `on_pane_key` in.
+/// out, `on_pane_key` in. The pane's open/close/end semantics are the
+/// shared dispatch-core ones ([`dispatch::PaneState`]): the pane opens
+/// on the component's **first host call** — `update` *or* `next_key`
+/// (stdio semantics). A fresh open is signaled with the first
+/// `pane_update` (the host opens lazily on the first update; the core
+/// vtable has no `pane_open` slot), carrying the `custom`-negotiated
+/// `blocked`.
 struct CorePaneHost {
     slot: Arc<AtomicPtr<CoreState>>,
 }
@@ -1481,15 +1548,29 @@ impl PaneHost for CorePaneHost {
         let Some(st) = state_of(&self.slot) else {
             return;
         };
-        {
+        // The shared lazy-open: a first host call opens the pane.
+        let fresh = {
             let panes = st.panes.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(p) = panes.get(id) else {
-                return; // pane gone (done/cancelled): no-op
-            };
-            p.opened.store(true, Ordering::SeqCst);
+            match panes.get(id) {
+                Some(p) => p.open(),
+                None => return, // pane gone (done/cancelled): no-op
+            }
+        };
+        // The fresh open's signal carries the `custom`-negotiated
+        // `blocked` (the core vtable has no `pane_open` slot — the
+        // first `pane_update` is the open the host tracks).
+        let mut out = desc.clone();
+        if fresh && out.blocked.is_none() {
+            let blocked = st
+                .panes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .and_then(|p| p.blocked.clone());
+            out.blocked = blocked;
         }
         let id_c = to_cstr(id);
-        let desc_c = to_cstr(&serde_json::to_string(desc).unwrap());
+        let desc_c = to_cstr(&serde_json::to_string(&out).unwrap());
         // The vtable contract for the call's duration (the host copies strings during the call).
         (st.api.pane_update)(ud(st), id_c.as_ptr(), desc_c.as_ptr());
     }
@@ -1501,33 +1582,45 @@ impl PaneHost for CorePaneHost {
         let slot = Arc::clone(&self.slot);
         let id = id.to_string();
         Box::pin(async move {
+            // The shared lazy-open: `next_key` is a host call — a first
+            // `next_key` opens the pane (stdio semantics; the old
+            // core-only "pane gone" no-op is the transport divergence
+            // the shared `PaneState` removes). The open is signaled
+            // with the first `pane_update` (the host opens lazily on
+            // the first update), so the host has a pane to pump keys
+            // into.
+            let Some(st) = state_of(&slot) else {
+                return None;
+            };
+            let open_signal = {
+                let panes = st.panes.lock().unwrap_or_else(|e| e.into_inner());
+                match panes.get(&id) {
+                    Some(p) => p.open().then(|| PaneDescriptor {
+                        blocked: p.blocked.clone(),
+                        ..Default::default()
+                    }),
+                    None => return None, // pane gone (done/cancelled)
+                }
+            };
+            if let Some(d) = open_signal {
+                let id_c = to_cstr(&id);
+                let desc_c = to_cstr(&serde_json::to_string(&d).unwrap());
+                // The vtable contract for the call's duration (the host copies strings during the call).
+                (st.api.pane_update)(ud(st), id_c.as_ptr(), desc_c.as_ptr());
+            }
             // Register the waiter (synchronous — the state reference
             // must not cross the await).
             let rx = {
-                let Some(st) = state_of(&slot) else {
+                let panes = st.panes.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(p) = panes.get(&id) else {
                     return None;
                 };
-                // A pane that never opened (a factory that failed before
-                // its first host call) has no host pane to receive keys.
-                let waiter = {
-                    let panes = st.panes.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(p) = panes.get(&id) else {
-                        return None;
-                    };
-                    if !p.opened.load(Ordering::SeqCst) {
-                        return None;
-                    }
-                    let (tx, rx) = oneshot::channel::<PaneKeyInput>();
-                    p.waiters
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push_back(tx);
-                    Some(rx)
-                };
-                waiter
-            };
-            let Some(rx) = rx else {
-                return None;
+                let (tx, rx) = oneshot::channel::<PaneKeyInput>();
+                p.waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(tx);
+                rx
             };
             rx.await.ok()
         })
@@ -1637,15 +1730,45 @@ mod tests {
     /// version mismatch → panic → success → already initialized.
     #[test]
     fn init_lifecycle_is_clean() {
+        // The OS thread count (Linux — the CI dlopen gate platform);
+        // `None` off-Linux disables the leak assertion.
+        fn thread_count() -> Option<usize> {
+            std::fs::read_dir("/proc/self/task").ok().map(|d| d.count())
+        }
+        // The minimum count over a short window: a leaked runtime is in
+        // **every** sample, a passing test thread (the other tests in
+        // this binary are fast microtests) is in none — the minimum is
+        // the noise-free baseline.
+        fn min_threads() -> Option<usize> {
+            let mut min: Option<usize> = None;
+            for _ in 0..20 {
+                if let Some(c) = thread_count() {
+                    min = Some(min.map_or(c, |m| m.min(c)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            min
+        }
         // A version mismatch fails before touching any state.
         assert_eq!(init::<PanickingInit>(&api(999), PanickingInit), 1);
         assert_eq!(init::<Good>(&api(PI_EXT_CORE_API_VERSION + 1), Good), 1);
         // A panicking `init`: caught, clean failure, no state
-        // installed (a later init can still succeed).
+        // installed (a later init can still succeed) — and no leaked
+        // runtime threads (the partially-created state, incl. its
+        // tokio runtime, is torn down before the failure propagates:
+        // `Runtime::drop` blocks until the worker threads exit).
+        let before = min_threads();
         assert_eq!(
             init::<PanickingInit>(&api(PI_EXT_CORE_API_VERSION), PanickingInit),
             1
         );
+        let after = min_threads();
+        if let (Some(before), Some(after)) = (before, after) {
+            assert!(
+                after <= before + 1,
+                "a panicking init leaked runtime threads (min {after}, baseline {before})"
+            );
+        }
         // A good init: success.
         assert_eq!(init::<Good>(&api(PI_EXT_CORE_API_VERSION), Good), 0);
         // A second init on the same library: a clean failure.

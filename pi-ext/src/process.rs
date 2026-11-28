@@ -78,7 +78,7 @@ use crate::wire::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -133,23 +133,6 @@ enum OutLine {
     Shutdown(i32),
 }
 
-/// An open custom pane: key waiters (FIFO, one per pending
-/// `Pane::next_key`) + the `done` waiter + the lazy `pane_open` /
-/// `pane_close` state.
-struct PaneState {
-    waiters: Mutex<VecDeque<oneshot::Sender<PaneKeyInput>>>,
-    done: Mutex<Option<oneshot::Sender<Value>>>,
-    /// The lazy `pane_open` has gone out (the component's first host
-    /// call fired it; a factory that fails before that opens nothing).
-    opened: AtomicBool,
-    /// The `pane_close` has gone out (idempotent close).
-    closed: AtomicBool,
-    /// The `custom`-negotiated `blocked` (carried by the lazy `pane_open`).
-    blocked: Option<PaneBlocked>,
-    /// The `done(result)` value (stored before the done waiter resolves).
-    result: Mutex<Option<Value>>,
-}
-
 /// Shared runtime state: the single stdout writer's channel, the
 /// extension→core request / dialog / pane waiters, the negotiated
 /// capabilities, the subscribed events and the live ctx view.
@@ -159,8 +142,8 @@ struct Bridge {
     pending: Mutex<std::collections::HashMap<String, oneshot::Sender<Value>>>,
     /// Open dialogs awaiting `extension_ui_response`: id → waiter.
     dialogs: Mutex<std::collections::HashMap<String, oneshot::Sender<Value>>>,
-    /// Open custom panes: id → state.
-    panes: Mutex<std::collections::HashMap<String, PaneState>>,
+    /// Open custom panes: id → state (the shared dispatch-core state).
+    panes: Mutex<std::collections::HashMap<String, dispatch::PaneState>>,
     /// The `init`-advertised `ui` methods (set at the handshake).
     ui_methods: Mutex<Vec<String>>,
     /// The `init`-negotiated `timeoutMs` (set at the handshake).
@@ -435,30 +418,26 @@ impl Bridge {
         }
     }
 
-    /// The lazy `pane_open` (sidecar order: `pane_open` goes out only
-    /// for a live component — the sidecar emits it after a successful
-    /// factory, before the first update; the Rust equivalent moment is
-    /// the component's first host call). Returns `false` when the pane
-    /// is already gone (ended / timed out): the caller no-ops.
+    /// The lazy `pane_open` (the shared lazy-open semantics, sidecar
+    /// order: `pane_open` goes out only for a live component — the
+    /// sidecar emits it after a successful factory, before the first
+    /// update; the Rust equivalent moment is the component's first
+    /// host call). Returns `false` when the pane is already gone
+    /// (ended / timed out): the caller no-ops.
     fn open_pane(&self, id: &str) -> bool {
-        let blocked = {
+        let (fresh, blocked) = {
             let panes = self.panes.lock().unwrap();
             let Some(st) = panes.get(id) else {
                 return false;
             };
-            if st
-                .opened
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                return true; // already open
-            }
-            st.blocked.clone()
+            (st.open(), st.blocked.clone())
         };
-        self.emit_typed(&SidecarEvent::PaneOpen {
-            id: id.to_string(),
-            blocked,
-        });
+        if fresh {
+            self.emit_typed(&SidecarEvent::PaneOpen {
+                id: id.to_string(),
+                blocked,
+            });
+        }
         true
     }
 
@@ -466,19 +445,13 @@ impl Bridge {
     /// timeout / panic / ended paths): only for a pane that opened
     /// (the sidecar closes only panes it opened) and only once.
     fn emit_pane_close_once(&self, id: &str) {
-        let panes = self.panes.lock().unwrap();
-        let Some(st) = panes.get(id) else {
-            return;
+        let fire = {
+            let panes = self.panes.lock().unwrap();
+            panes.get(id).map(|st| st.close_once()).unwrap_or(false)
         };
-        if !st.opened.load(Ordering::SeqCst)
-            || st
-                .closed
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-        {
-            return;
+        if fire {
+            self.emit_typed(&SidecarEvent::PaneClose { id: id.to_string() });
         }
-        self.emit_typed(&SidecarEvent::PaneClose { id: id.to_string() });
     }
 
     /// The `done(result)` value if the component called `done` (it is
@@ -489,7 +462,7 @@ impl Bridge {
             .lock()
             .unwrap()
             .get(id)
-            .and_then(|st| st.result.lock().unwrap().clone())
+            .and_then(|st| st.result())
     }
 
     /// A panic in the extension code (the dispatch task calls this):
@@ -1760,17 +1733,10 @@ impl ExtensionUI for BridgeUi {
             }
             let id = next_id("p");
             let (done_tx, mut done_rx) = oneshot::channel::<Value>();
-            b.panes.lock().unwrap().insert(
-                id.clone(),
-                PaneState {
-                    waiters: Mutex::new(VecDeque::new()),
-                    done: Mutex::new(Some(done_tx)),
-                    opened: AtomicBool::new(false),
-                    closed: AtomicBool::new(false),
-                    blocked,
-                    result: Mutex::new(None),
-                },
-            );
+            b.panes
+                .lock()
+                .unwrap()
+                .insert(id.clone(), dispatch::PaneState::new(blocked, done_tx));
             let timeout = *b.timeout_ms.lock().unwrap();
             let pane = Pane::new(Arc::new(BridgePaneHost(b.clone())), id.clone());
             // The factory's future IS the component's lifetime (sidecar:

@@ -26,10 +26,15 @@ int pi_ext_core_init_v1(const PiCoreApi* api);
   discard anything registered during the failed init).
 - **`PI_EXT_CORE_API_VERSION = 1`** (`pi_ext::core::PI_EXT_CORE_API_VERSION`).
   The extension checks `api->abi_version` before doing anything; a mismatch
-  is a **clean init failure** (log + non-zero return), never a crash. Bump
-  the constant and the entry suffix (`pi_ext_core_init_v2`) together — the
-  ABI is append-only: new vtable slots are added at the end, the host fills
-  its own struct, and older extensions ignore the extras.
+  is a **clean init failure** (log + non-zero return), never a crash.
+  **Evolution policy (v1)**: the version check is **strict** — there is no
+  append-only compatibility promise. Any change to a struct (a field added,
+  removed or moved — even at the end) requires a version bump (bump
+  `PI_EXT_CORE_API_VERSION` and the entry suffix `pi_ext_core_init_vN`
+  together); a v1 extension refuses a host with any other `abi_version`, and
+  a v1 host must only load extensions whose entry it was built for. A host
+  that wants to support several versions probes the entry symbols by version
+  suffix, highest first.
 
 ## The `PiCoreApi` vtable
 
@@ -73,8 +78,11 @@ The payload per field (the code's doc comments, verbatim):
 - `abi_version` — the host's ABI version (checked against
   `PI_EXT_CORE_API_VERSION`).
 - `initial_ctx` — the host's initial context seed (JSON: `{ mode, hasUi?,
-  cwd?, sessionName?, model?, thinkingLevel? }`) or NULL (defaults: the
-  host process's cwd, headless); a malformed payload → logged defaults.
+  cwd?, sessionName?, model?, thinkingLevel?, paneTimeoutMs? }`) or NULL
+  (defaults: the host process's cwd, headless, the 30 s pane timeout);
+  a malformed payload → logged defaults. `paneTimeoutMs` is the pane's
+  capability timeout override (ms) — the core target's counterpart of the
+  stdio handshake's negotiated `timeoutMs` (see Custom panes).
 - `register_tool` — `ready.tools` entry JSON.
 - `on` — subscribe to a v6 event name (fire-and-forget or decision); the
   host only sends subscribed events.
@@ -105,10 +113,22 @@ The payload per field (the code's doc comments, verbatim):
   `AgentToolResult` JSON or `{"error": …}`.
 - `exec` — `{ command, args }` → the `ExecResult` JSON (`{ stdout,
   stderr, code, killed, truncated }`).
-- `set_active_tools` — a JSON array of names (replaces the active set —
-  the in-process `tools_activated`).
-- `pane_update` — pane id + `PaneDescriptor` JSON (the pane opens lazily
-  on the first update, sidecar order — the host tracks that).
+- `set_active_tools` — a JSON array of names. **Reserved in v1** — no
+  `pi` API reaches this slot yet (the framework has no `setActiveTools`
+  mirror; the host derives the active set from the registered tools'
+  `defaultActive`). The slot is kept for ABI stability (the v1 layout is
+  frozen); the v1 host may implement it as a no-op.
+- `pane_update` — pane id + `PaneDescriptor` JSON. The pane opens on the
+  component's **first host call** — `update` *or* `next_key` (sidecar
+  order: `pane_open` after a successful factory, before the first update;
+  a factory that fails before that opens nothing). The core vtable has no
+  `pane_open` slot: the extension signals the open with the first
+  `pane_update` (an empty descriptor carrying the `custom`-negotiated
+  `blocked` when `next_key` was the first call), and the host opens lazily
+  on the first update (it tracks that). The open/close/end semantics live
+  in the shared dispatch core (`pi-ext/src/dispatch::PaneState`) — one for
+  both transports (the stdio target's open signal is the `pane_open`
+  line).
 - `pane_close` — pane id (the component called `done`; the result
   resolves extension-side and does not cross).
 
@@ -178,11 +198,13 @@ and returns the wire `ExecResult` JSON; `send_user_message` takes
 `{ text, images? }`; `append_entry` takes the customType + data (the core
 is the source of truth and persists it); `set_session_name` /
 `set_thinking_level` take the value; `set_model` takes the `ModelRef` JSON
-(1 = switched, 0 = not); `set_active_tools` takes a JSON array of names
-(replaces the active set); `pane_update` takes the pane id +
-`PaneDescriptor` JSON (the pane opens lazily on the first update — the
-host tracks that); `pane_close` takes the pane id (the component called
-`done`; the result resolves extension-side and does not cross).
+(1 = switched, 0 = not); the `set_active_tools` slot is reserved in v1
+(see above — a JSON array of names, no `pi` API reaches it yet);
+`pane_update` takes the pane id + `PaneDescriptor` JSON (the pane opens on
+the component's first host call — `update` or `next_key`; the first
+`pane_update` is the open signal the host tracks — see Custom panes);
+`pane_close` takes the pane id (the component called `done`; the result
+resolves extension-side and does not cross).
 
 ### String ownership (both directions)
 
@@ -199,6 +221,35 @@ Any fallible return that is not NULL/`null` may be `{"error": "…"}`.
 `provider_stream_next` returns NULL (not an error object) for
 "stream ended"; stream-level failures surface as a terminal
 `Error` event **before** the NULL.
+
+## Custom panes (v6)
+
+`ui.custom` drives the host's pane surface: `pane_update` (descriptor
+out), `pane_close` (close out), `on_pane_key` (key in). The pane
+lifecycle is the shared dispatch-core semantics
+(`pi-ext/src/dispatch::PaneState`) — **one for both transports** (the
+stdio target and this one cannot drift):
+
+- **Lazy open**: the pane opens on the component's **first host call** —
+  `update` *or* `next_key` (sidecar order: `pane_open` after a successful
+  factory, before the first update; a factory that fails before that opens
+  nothing). The core vtable has no `pane_open` slot — the open is the first
+  `pane_update` (an empty descriptor carrying the `custom`-negotiated
+  `blocked` when `next_key` was the first call); the host opens lazily on
+  the first update and tracks that. So a `next_key` before any `update`
+  opens the pane (the stdio target behaves the same — it emits
+  `pane_open`).
+- **End**: `done(result)` resolves the extension-side promise — the result
+  does not cross. The pane is closed **exactly once**, and only if it
+  opened (the host closes only panes it opened).
+- **Capability timeout**: a hung component must not wedge the host — the
+  host thread blocked in the trampoline cannot time the pane out, so the
+  **extension** enforces the pane's capability timeout (the stdio target's
+  negotiated `timeoutMs`; the core target's counterpart — default
+  `30_000` ms, overridable in the `initial_ctx` seed's `paneTimeoutMs`):
+  on timeout the pane resolves to the upstream default (`None`) and an
+  opened pane is closed. (Dialogs are the opposite: the host blocks in the
+  `ui_request` call, so the host enforces their timeout.)
 
 ## Fault boundary (ADR 0006)
 
@@ -227,6 +278,15 @@ Every core→extension call is wrapped in `catch_unwind` on **both** sides:
 The extension also guards its provider *streams*: a panicking stream
 producer task surfaces as a typed terminal `Error` event (the
 provider-plugin pattern), never a silent dead stream.
+
+**Panic attribution**: the trampoline's `catch_unwind` carries the panic
+payload — there is deliberately **no process-global panic hook** on the
+core target (the cdylib shares the host's process; a global "last panic"
+slot could carry a non-extension panic into the fault report — the stdio
+target's hook is safe, the extension *is* its own process). The one
+exception: a panicking *pane factory task* surfaces with a generic
+message — a tokio `JoinError` carries no payload (the task boundary
+swallows it).
 
 ## Init sequence & lifecycle
 
@@ -291,12 +351,15 @@ library works (the flag is released; a fresh state with a fresh
 
 The complete reference pair — an example cdylib
 ([`examples/pi-ext-core-example/src/lib.rs`](../examples/pi-ext-core-example/src/lib.rs):
-tools, commands, event decision, UI dialog + custom pane, flag, shortcut,
+tools, commands, event decision, UI dialog + `ui.custom` pane (first host
+call `next_key` before any `update`; a `hang` mode), flag, shortcut,
 provider, MCP forward, panicking command) and the test host that
 `dlopen`s it
 ([`tests/host.rs`](../examples/pi-ext-core-example/tests/host.rs): init,
-ready catalog, init-time vtable calls, tool/command round-trips, event
-decisions, provider streams, the fault boundary, shutdown + re-init,
-version mismatch) — is the CI dlopen gate
+ready catalog, init-time vtable calls, tool/command round-trips, the
+`ui.custom` pane (open on the first host call, the host-pumped key,
+`done` → `pane_close`; the hung component at the seed's `paneTimeoutMs`
+→ default + close), event decisions, provider streams, the fault
+boundary, shutdown + re-init, version mismatch) — is the CI dlopen gate
 (`cargo test -p pi-ext-core-example`, Linux; the cdylib must at minimum
 compile on all three targets).

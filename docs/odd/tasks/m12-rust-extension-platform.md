@@ -307,3 +307,95 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   shipped decision payload field is `result` → fixed (the only other
   occurrence of `result_json` is this entry's historical T-06
   quotation).
+- **L13** (2026-11-28): PR #193 bug-review fixes 1–8
+  (WP-1206, same branch — the bug review found 8 bugs; 3 substantive
+  pane/lifecycle, 2 robustness, 3 doc/contract; no vtable redesign —
+  the v1 layout is frozen):
+  (1) **med** the core-target `custom()` pane had no timeout — a hung
+  component wedged the host thread forever (the host thread blocked in
+  the trampoline cannot time the pane out; the stdio target enforces
+  the capability timeout). Fixed: `CoreUi::custom` now `select!`s on
+  done_rx / the factory task / the capability timeout (resolve to the
+  upstream default + `close_pane_once` on timeout, same as the stdio
+  target's fixed behavior). The core target has no init handshake, so
+  the timeout is a v1 default (`DEFAULT_PANE_TIMEOUT_MS` = 30 s),
+  overridable in the `initial_ctx` seed's `paneTimeoutMs` (the stdio
+  negotiated-`timeoutMs` counterpart). The wrong "the host enforces
+  it" comment is corrected. Pinned by the dlopen host T-12 (a `hang`
+  pane at seed `paneTimeoutMs=400` → `null` + close).
+  (2) **med** transport divergence: `next_key` before `update` opened
+  the pane on the process target but reported "pane gone" on the core
+  target (the WP-1205 `pane_open`-on-first-host-call design landed in
+  stdio, not the vtable path). Fixed: the shared dispatch core
+  (`pi-ext/src/dispatch.rs`) is now the **single source of the
+  pane-open semantics** — a `dispatch::PaneState` (waiters / done /
+  opened / closed / result / `blocked`) with the lazy `open()` (the
+  first host call — `update` *or* `next_key` — opens the pane),
+  `close_once()` (idempotent, only-if-opened) and `result()`; both
+  transports use it. Core's fresh open is signaled with the first
+  `pane_update` (an empty descriptor carrying the negotiated
+  `blocked` — the core vtable has no `pane_open` slot; the host opens
+  lazily on the first update), so `next_key`-first now opens the pane
+  on both transports. Pinned by the dlopen host T-11 (the example
+  pane's first host call is `next_key` before any `update`; the host
+  sees the open, pumps the key from another thread, `done` →
+  `pane_close`). The 27-scenario stdio harness stays green (the
+  regression net for the shared dispatch).
+  (3) **low** a panicking `init` leaked the whole extension state
+  incl. its tokio runtime (4 worker threads) — the `Box` was
+  `into_raw`'d before `ext.init` ran and never freed on the unwind.
+  Fixed: an `InitTakedown` RAII guard tears down the partially-created
+  state (drops the runtime — `Runtime::drop` blocks until the workers
+  exit) on any unwind before install; the success path `complete()`s
+  it. Pinned by `init_lifecycle_is_clean` (the thread count is
+  compared min-over-window against the baseline, Linux; verified to
+  FAIL when the teardown is disabled).
+  (4) **low** the doc's "append-only ABI" claim contradicted the
+  strict version check. Fixed: `docs/core-extension-abi.md` states the
+  actual policy — strict check, **no append-only compatibility
+  promise**; any struct change (even a field added at the end)
+  requires a version bump (`PI_EXT_CORE_API_VERSION` + the entry
+  suffix together); a v1 extension refuses a mismatched host, and a
+  host supporting several versions probes the entry symbols by version
+  suffix.
+  (5) **low** the cdylib installed a process-global panic hook and
+  `LAST_PANIC` could carry a non-extension panic message (the cdylib
+  shares the host's process). Fixed: no process-global hook on the
+  core target — the trampoline's `catch_unwind` carries the payload
+  (`panic_message(&payload)`), so a non-extension panic is never
+  misattributed. A panicking *pane factory task* surfaces with a
+  generic message (a tokio `JoinError` carries no payload — the task
+  boundary swallows it); documented as the one exception. The stdio
+  target keeps its hook (the extension *is* its own process — safe).
+  (6) **low** the doc claimed the example cdylib includes a "custom
+  pane" — it didn't, so the core pane path was uncovered by CI.
+  Fixed: the example gains a `pane` command (first host call
+  `next_key` before any `update`, then `update`, then `done` with the
+  pumped key; a `hang` mode) and the dlopen host drives it (T-11 +
+  T-12 — which also pins #2 and #1). The doc claim is now true.
+  (7) **low** `set_active_tools` was a dead vtable slot (no call site
+  anywhere in `pi-ext`; the framework has no `setActiveTools` mirror).
+  Chose the smaller correct option: the slot is **kept** (ABI
+  stability — the v1 layout is frozen) and explicitly marked **reserved
+  in v1** in the ABI doc (the host derives the active set from the
+  registered tools' `defaultActive`; the v1 host may implement it as a
+  no-op). Not removed.
+  (8) **low** the `ProviderStreamFn` `Box`→`Arc` breaking change (the
+  core target shares the fn with a spawned stream task) had no
+  recorded migration note. Fixed: recorded in
+  `docs/stability-contract.md`'s pi-ext 0.x section (the
+  0.x minor-breaks policy is the record) — closure callers are
+  unaffected (the boxing is internal); explicit `ProviderConfig` /
+  `ProviderStreamFn` constructors wrap in `Arc::new(…)` instead of
+  `Box::new(…)`, and the fn is now `Clone`.
+  Docs: `docs/core-extension-abi.md` (strict version policy, the
+  `Custom panes (v6)` section — lazy open on the first host call,
+  end/close, the extension-enforced capability timeout — the
+  panic-attribution note, the `initial_ctx` `paneTimeoutMs` seed field,
+  the `set_active_tools` reserved note, the example/host list now true),
+  `docs/stability-contract.md` (the `ProviderStreamFn` note), the test
+  matrix T-02/T-08 + T-11/T-12. Example cdylib + dlopen host updated
+  (the pane command, the seed `paneTimeoutMs`, the host's pane pump
+  from a separate thread — the ABI threading contract). `cargo fmt`
+  clean, clippy no new warnings, full workspace `cargo test` green
+  (24 lib + 27 stdio-harness + dlopen host).

@@ -8,6 +8,11 @@
 //! - command `info` — the init-time vtable report (`get_flag`,
 //!   `initial_ctx`),
 //! - command `ui` — `ui_request` dialogs + a fire-and-forget `notify`,
+//! - command `pane` — a `ui.custom` pane: the component's first host
+//!   call is `next_key` (before any `update` — the shared lazy-open
+//!   must open the pane on it), then one `update`, then `done` with
+//!   the key that drove it; `args: "hang"` = a hung component (the
+//!   pane's capability timeout must resolve it),
 //! - command `boom` — panics (the ADR 0006 fault boundary),
 //! - flag `who`, shortcut `Ctrl+X`, provider `faketest` (provider
 //!   streams), MCP forward `docs` (a load-time `register_mcp_server`).
@@ -17,12 +22,12 @@
 
 use pi_ext::core::{PiCoreApi, ENTRY_SYMBOL, PI_EXT_CORE_API_VERSION};
 use pi_ext::pi::{
-    Command, Extension, ExtensionContext, Flag, FlagKind, McpServer, NotifyKind, Pi, Provider,
-    ProviderConfig, ProviderModel, Shortcut, Tool, UiDialogOptions,
+    Command, Extension, ExtensionContext, Flag, FlagKind, McpServer, NotifyKind, Pane,
+    PaneDescriptor, Pi, Provider, ProviderConfig, ProviderModel, Shortcut, Tool, UiDialogOptions,
 };
 use pi_ext::wire::{
     AgentMessage, AgentToolResult, AssistantMessage, AssistantMessageEvent, ContentBlock,
-    McpServerConfig, MessageContent, PartialMessage, ToolCallEvent, ToolCallEventResult,
+    McpServerConfig, MessageContent, PaneLine, PartialMessage, ToolCallEvent, ToolCallEventResult,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -124,6 +129,54 @@ impl Extension for Example {
                 })
             },
         ));
+        // Command: pane — the `ui.custom` custom pane (v6). The
+        // component's first host call is `next_key` (before any
+        // `update`): the shared lazy-open (the same `dispatch::PaneState`
+        // the stdio target uses) must open the pane on it. `args: "hang"`
+        // = a hung component (never done — the pane's capability
+        // timeout resolves it; the seed's `paneTimeoutMs` keeps the
+        // dlopen test fast).
+        pi.register_command(
+            Command::new("pane", move |args: String, ctx: &ExtensionContext| {
+                Box::pin(async move {
+                    let hang = args.trim() == "hang";
+                    let result = ctx
+                        .ui
+                        .custom(
+                            Box::new(move |pane: Pane| {
+                                Box::pin(async move {
+                                    if hang {
+                                        // First host call is `next_key`
+                                        // (the open), then nothing:
+                                        // the capability timeout must
+                                        // close the pane + resolve the
+                                        // default.
+                                        let _ = pane.next_key().await;
+                                        return;
+                                    }
+                                    let key = pane.next_key().await;
+                                    let code = key.map(|k| k.code);
+                                    pane.update(&PaneDescriptor {
+                                        title: Some("Example pane".into()),
+                                        lines: Some(vec![PaneLine {
+                                            text: format!(
+                                                "key: {}",
+                                                code.as_deref().unwrap_or_default()
+                                            ),
+                                        }]),
+                                        ..Default::default()
+                                    });
+                                    pane.done(json!(code));
+                                })
+                            }),
+                            None,
+                        )
+                        .await;
+                    Some(result.unwrap_or(Value::Null))
+                })
+            })
+            .with_description("The `ui.custom` pane round-trip"),
+        );
         // Command: boom — panics (the ADR 0006 fault boundary check).
         pi.register_command(Command::new(
             "boom",

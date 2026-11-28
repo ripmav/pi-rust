@@ -8,6 +8,14 @@
 //! - the JSON round-trips: `invoke_tool` (echo + the host-side
 //!   `execute_tool`), `invoke_command` (init report incl. the
 //!   `get_flag` round-trip, the `ui_request` dialogs),
+//! - the `ui.custom` pane (v6): the component's first host call is
+//!   `next_key` (before any `update`) — the shared lazy-open opens
+//!   the pane on it (the host sees the first `pane_update`), the host
+//!   pumps the key from a thread other than the one blocked in the
+//!   trampoline, the pane ends with `done` → `pane_close`; a hung
+//!   component resolves to the default at the seed's `paneTimeoutMs`
+//!   and the opened pane is closed (the core target's capability
+//!   timeout),
 //! - the `tool_call` decision event (block) and its F&F twin,
 //! - the provider stream (`provider_stream_open`/`_next`/`_close`),
 //! - the ADR 0006 fault boundary: a panicking command is caught by
@@ -409,6 +417,11 @@ fn dlopen_host_drives_the_example_extension() {
         "mode": "json",
         "cwd": "/tmp/example",
         "model": { "provider": "faketest", "id": "echo-1" },
+        // The core target's pane capability timeout (the stdio
+        // target's negotiated `timeoutMs` counterpart — the core
+        // target has no handshake): 400 ms keeps the hang scenario
+        // fast.
+        "paneTimeoutMs": 400,
     })
     .to_string();
 
@@ -429,7 +442,10 @@ fn dlopen_host_drives_the_example_extension() {
 
     // The `ready` snapshot landed in the host registry.
     assert_eq!(*HOST.tools.lock().unwrap(), vec!["echo", "nested"]);
-    assert_eq!(*HOST.commands.lock().unwrap(), vec!["info", "ui", "boom"]);
+    assert_eq!(
+        *HOST.commands.lock().unwrap(),
+        vec!["info", "ui", "pane", "boom"]
+    );
     assert_eq!(*HOST.flags.lock().unwrap(), vec!["who"]);
     assert_eq!(*HOST.shortcuts.lock().unwrap(), vec!["Ctrl+X"]);
     assert_eq!(*HOST.providers.lock().unwrap(), vec!["faketest"]);
@@ -497,6 +513,87 @@ fn dlopen_host_drives_the_example_extension() {
     assert_eq!(v["select"], json!("a"));
     assert_eq!(v["confirm"], json!(true));
     assert_eq!(*HOST.ui_fires.lock().unwrap(), vec!["notify"]);
+
+    // The `ui.custom` pane (v6): the component's first host call is
+    // `next_key` (before any `update`) — the shared lazy-open (the
+    // same `dispatch::PaneState` the stdio target uses) must open the
+    // pane on it: the host sees the first `pane_update` (the open
+    // signal — the core vtable has no `pane_open` slot; the host opens
+    // lazily on the first update) and pumps the key from a thread
+    // other than the one blocked in the trampoline (the ABI threading
+    // contract). `done` ends the pane → `pane_close`.
+    let (pane_id_tx, pane_id_rx) = std::sync::mpsc::channel::<String>();
+    // Raw pointers are not `Send` — cross the thread as a `usize`.
+    let ud_num = ud as usize;
+    std::thread::spawn(move || {
+        let ud = ud_num as *mut c_void;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let id = loop {
+            {
+                let opened = HOST.panes_opened.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(id) = opened.first().cloned() {
+                    break id;
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("the pane never opened on the host");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        (cbs.on_pane_key)(
+            ud,
+            cstr(&id).as_ptr(),
+            cstr(&json!({ "code": "enter" }).to_string()).as_ptr(),
+        );
+        let _ = pane_id_tx.send(id);
+    });
+    let r = guarded(|| (cbs.invoke_command)(ud, cstr("pane").as_ptr(), cstr("").as_ptr()))
+        .expect("invoke_command pane");
+    let v: Value = serde_json::from_str(&read(r)).unwrap();
+    assert_eq!(v, json!("enter"), "the pane resolves with the pumped key");
+    let pane_id = pane_id_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the host thread pumped the pane key");
+    assert_eq!(
+        *HOST.panes_opened.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![pane_id.clone()],
+        "the pane opened on its first host call (next_key, before any real update)"
+    );
+    assert_eq!(
+        *HOST.panes_closed.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![pane_id],
+        "the pane closed on done"
+    );
+
+    // Bug-fix pin (1): a hung pane component must not wedge the host
+    // thread forever — the core target enforces the pane's capability
+    // timeout itself (the host thread blocked in the trampoline cannot
+    // time the pane out; the stdio target's fixed behavior): the seed
+    // `paneTimeoutMs` (400 ms) fires, the pane resolves to the
+    // upstream default (`null`) and the opened pane is closed.
+    let r = guarded(|| (cbs.invoke_command)(ud, cstr("pane").as_ptr(), cstr("hang").as_ptr()))
+        .expect("invoke_command pane (hang)");
+    assert_eq!(
+        read(r),
+        "null",
+        "the timeout resolves to the upstream default"
+    );
+    let opened = HOST
+        .panes_opened
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let closed = HOST
+        .panes_closed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(opened.len(), 2, "two panes opened (happy + hang)");
+    assert_eq!(
+        closed.last(),
+        opened.last(),
+        "the timed-out pane was closed"
+    );
 
     // on_event: the `tool_call` decision (block) and its F&F twin.
     let payload = json!({

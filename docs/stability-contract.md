@@ -56,6 +56,16 @@ upstream extension API ([ADR 0002](adr/0002-mirror-full-upstream-extension-api.m
   release notes; non-breaking additions ship any time. The crate's
   version number tracks the repo release for convenience — the
   stability *level* is 0.x, so the v1 freeze above does not apply to it.
+- **0.x migration notes** (the record): WP-1206 (the core target) —
+  `pi_ext::pi::ProviderStreamFn` is now `Arc<dyn …>` instead of
+  `Box<dyn …>` (the core target shares the provider's `streamSimple`
+  closure with a spawned stream task, so it must be cloneable). Passing
+  a closure to `Provider::new` is unaffected (the boxing is internal);
+  code that explicitly constructs a `ProviderConfig` / `ProviderStreamFn`
+  value must wrap the fn in `Arc::new(…)` instead of `Box::new(…)`, and
+  the fn is now `Clone`. Breaking under the 0.x minor-breaks policy
+  (the stability *level* is 0.x, even though the crate number tracks
+  the repo release).
 - **The mirror is the contract**: the surface is the 1:1 wire-expressible
   mirror of the upstream `pi` + `ctx` API. The catalog ↔ API parity test
   (`pi-ext/tests/parity.rs` against `pi-ext/tests/fixtures/v6-catalog.jsonl`)

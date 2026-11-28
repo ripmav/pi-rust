@@ -14,11 +14,15 @@ use crate::wire::{
     AgentEndEvent, AgentMessage, AgentStartEvent, AgentToolResult, AssistantMessage,
     AssistantMessageEvent, BeforeAgentStartEvent, ContextEvent, ContextWithSystemEvent, InputEvent,
     McpServersChangeEvent, MessageEndEvent, MessageStartEvent, MessageUpdateEvent, ModelRef,
-    ModelSelectEvent, SessionBeforeCompactEvent, SessionCompactEvent, SessionCompactFailedEvent,
-    SessionShutdownEvent, SessionStartEvent, ThinkingLevelSelectEvent, ToolCallEvent,
-    ToolResultEvent, TurnEndEvent, TurnStartEvent, UserBashEvent,
+    ModelSelectEvent, PaneBlocked, PaneKeyInput, SessionBeforeCompactEvent, SessionCompactEvent,
+    SessionCompactFailedEvent, SessionShutdownEvent, SessionStartEvent, ThinkingLevelSelectEvent,
+    ToolCallEvent, ToolResultEvent, TurnEndEvent, TurnStartEvent, UserBashEvent,
 };
 use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use tokio::sync::oneshot;
 
 /// The dispatch result of one core→extension command.
 pub(crate) enum EventOutcome {
@@ -37,6 +41,85 @@ pub(crate) enum EventOutcome {
 pub(crate) struct LiveUpdates {
     pub model: Option<ModelRef>,
     pub thinking_level: Option<String>,
+}
+
+/// The shared custom-pane state — the single source of the pane's
+/// open/close/end semantics for **both** transports (the stdio v6
+/// process runtime and the core vtable transport cannot drift). The
+/// transports keep only the wire actions: what a fresh open emits
+/// (stdio: the `pane_open` line; core: the first `pane_update` — the
+/// host opens lazily on the first update, the core vtable has no
+/// `pane_open` slot) and what the close emits.
+///
+/// **The pane opens on the component's first host call** — `update`
+/// *or* `next_key` (sidecar order: the sidecar emits `pane_open` after
+/// a successful factory, before the first update — a factory that
+/// fails before that opens nothing; the Rust moment is the first host
+/// call). A pane whose state is gone from the transport's map (ended /
+/// removed) is no-op territory: no open, no keys, no close.
+pub(crate) struct PaneState {
+    /// Key waiters (FIFO, one per pending `Pane::next_key`).
+    pub waiters: Mutex<VecDeque<oneshot::Sender<PaneKeyInput>>>,
+    /// The `done` waiter (taken by the second `done`: no-op).
+    pub done: Mutex<Option<oneshot::Sender<Value>>>,
+    /// The pane opened (the first host call fired it).
+    pub opened: AtomicBool,
+    /// The `pane_close` went out (idempotent close).
+    pub closed: AtomicBool,
+    /// The `done(result)` value (stored before resolving).
+    pub result: Mutex<Option<Value>>,
+    /// The `custom`-negotiated `blocked` (carried by the fresh open's
+    /// signal — the stdio `pane_open` line, the core first
+    /// `pane_update`).
+    pub blocked: Option<PaneBlocked>,
+}
+
+impl PaneState {
+    #[must_use]
+    pub fn new(blocked: Option<PaneBlocked>, done_tx: oneshot::Sender<Value>) -> Self {
+        Self {
+            waiters: Mutex::new(VecDeque::new()),
+            done: Mutex::new(Some(done_tx)),
+            opened: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            result: Mutex::new(None),
+            blocked,
+        }
+    }
+
+    /// The lazy open (the shared open semantics): `true` when *this*
+    /// call opened the pane (the transport sends its open signal),
+    /// `false` when the pane was already open (proceed, no signal).
+    /// The caller looked the pane up in its live map first — a missing
+    /// state means the pane is gone (ended / removed): no-op there.
+    pub fn open(&self) -> bool {
+        self.opened
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// The single `pane_close` (idempotent; only a pane that opened is
+    /// closed — the sidecar closes only panes it opened): `true` once,
+    /// on the call that fires the close (the transport emits its close
+    /// signal then).
+    pub fn close_once(&self) -> bool {
+        if !self.opened.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.closed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// The `done(result)` value (stored before the done waiter
+    /// resolves, so the end-of-pane `select` can read it even when the
+    /// factory task finishes at the same instant).
+    pub fn result(&self) -> Option<Value> {
+        self.result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// The `event` field of a command line, typed (the wire shape both
