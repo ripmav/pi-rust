@@ -301,4 +301,9 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   listings and asserts they match (lightweight variant of the WP-1204
   parity-test pattern); the doc blocks are marked "generated from
   core.rs — keep in sync"; the dlopen host test remains the live
-  layout check (both structs built by value, real `.so`).
+  layout check (both structs built by value, real `.so`). Round-2
+  re-review: one remaining stale term — `docs/architecture.md`
+  (C-ABI section) said decision handlers return `result_json`; the
+  shipped decision payload field is `result` → fixed (the only other
+  occurrence of `result_json` is this entry's historical T-06
+  quotation).
