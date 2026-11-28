@@ -213,3 +213,45 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   (`resolve_shortcuts_dedupes_lowercased_keys`,
   `dialog_timeout_releases_its_entry`); `init_kb` now pins the
   MCP-forward-before-init-response wire order.
+- **L11** (2026-11-28): WP-1206 delivered — PR #193
+  (`feat/wp-1206-pi-ext-core-target`, stack #192 on #191): the
+  cdylib target for core extensions (ADR 0006) — `pi_ext::core` with
+  the `pi_ext_core_init_v1` entry, `PI_EXT_CORE_API_VERSION = 1`
+  (mismatch → clean init failure, never a crash), the fixed C
+  `PiCoreApi` vtable mirroring the bridge command surface +
+  `PiCoreExtCallbacks` (installed by the extension), JSON payloads
+  across the boundary (the WP-1202 wire types), extension state
+  behind the opaque `user_data` pointer (a process-global
+  `user_data → CoreState` map — no singletons, re-init on a fresh
+  `user_data` is independent), a private single-thread tokio runtime
+  for blocking handler work. The shared dispatch core
+  (`pi_ext::dispatch` — events/commands/shortcuts/tools, provider
+  lookup) is now bound to **both** transports (stdio v6 and vtable —
+  one set of dispatch semantics, no drift); small additive changes:
+  `ProviderStreamFn` is `Arc<dyn …>`, `ExtensionTransport` gains a
+  `cli_flag` hook (the core transport answers flags from the vtable
+  `get_flag`, the process transport from argv), `PaneDescriptor`
+  serializes (the `pane_update` payload). **Fault boundary (ADR
+  0006), both sides:** the trampolines are plain `C`-ABI and catch
+  `catch_unwind` *inside the cdylib* — a panic unwinding across the
+  DSO boundary is a *foreign exception* the host's Rust runtime
+  cannot catch (it would abort), so the extension side is the
+  reliable half: a caught panic marks the extension faulted (state
+  flag + `extension_error` log), the call returns the
+  `extension faulted` error (`pi_ext::core::FAULT_MARKER`), and a
+  faulted extension refuses every further call; the host mirrors it
+  with its own `catch_unwind` backstop + the marker (skipped for the
+  rest of the session); panicking provider stream producers surface
+  as a typed terminal `Error` event (provider-plugin pattern).
+  Example cdylib `pi-ext-core-example` (tools, commands, decision
+  event, dialogs, flag, shortcut, provider, MCP forward, panicking
+  command) + the `dlopen` test host (the ADR 0006 CI gate): ready
+  catalog, init-time vtable calls, tool/command round-trips,
+  decision + F&F events, provider streams, the fault boundary, host
+  skip, shutdown + re-init, version mismatch. Contract doc
+  `docs/core-extension-abi.md` (structs, payload shapes, ownership,
+  error/fault conventions, lifecycle) + `docs/architecture.md`
+  fault-boundary section corrected + test matrix
+  (`docs/tests/pi-ext-core-host.md`). E1S2 at 6/6 — the `pi-ext`
+  crate now supports **both** extension targets; E1S2 done, next:
+  WP-1207 (Phase 2 — the N-peer runtime in the core).
