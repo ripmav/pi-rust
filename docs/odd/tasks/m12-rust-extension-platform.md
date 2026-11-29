@@ -748,4 +748,5 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `manifest_empty_bin_table_names_the_section`. 20 discovery unit tests
   green; e2e `rust_project_extension_trust_gate` +
   `rust_extension_missing_bin_clean_error_others_load` still green (no
-  behavior change beyond the new rejections).
+  behavior change beyond the new rejections). CI 7/7 green
+  (run 46253428708).
