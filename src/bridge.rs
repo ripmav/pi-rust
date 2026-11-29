@@ -1879,10 +1879,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// Bug fix 2: SIGKILL the sidecar mid-session, then shut down. No panic
-    /// (the old `Ok(None) => unreachable!` / 10 s hang path), and the run
-    /// keeps the crashed-sidecar (degraded) exit-code semantics: exit 3 via
-    /// `degraded_seen`, NOT a "did not exit" shutdown failure (exit 2).
+    /// Bug fix 2: kill the sidecar mid-session, then shut down. No panic
+    /// (the old `Ok(None) => unreachable!` / 10 s hang path) and the wait
+    /// RESOLVES instead of hanging on a code-less exit. The run keeps the
+    /// crashed-sidecar exit-code semantics, recorded per platform: unix
+    /// kill = signal death (`status.code()` None) → exit 3 via
+    /// `degraded_seen`, NOT a "did not exit" shutdown failure (exit 2);
+    /// windows kill = non-zero exit (no signals) → the non-zero-shutdown-
+    /// exit arm records the failure (the pre-existing rule).
     #[tokio::test]
     async fn sidecar_sigkill_mid_session_shutdown_no_panic() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1930,8 +1934,9 @@ mod tests {
 
         // SIGKILL mid-session, then shut down IMMEDIATELY (the state may
         // still be Running when the shutdown's wait starts — the exact
-        // window the old code got wrong: signal death made `wait_exited`
-        // hang the full 10 s and record a "did not exit" failure).
+        // window the old code got wrong: a code-less exit made
+        // `wait_exited` hang the full 10 s and record a "did not exit"
+        // failure).
         rt.sidecar_client()
             .child_kill()
             .await
@@ -1939,18 +1944,37 @@ mod tests {
         let fail: Mutex<Option<String>> = Mutex::new(None);
         rt.shutdown(&fail).await; // must return promptly, no panic
 
-        // THE PINS: crashed-sidecar semantics (the old 1:1 cli's rule — a
-        // sidecar that dies without a clean exit is a degrade: run exits
-        // 3), and NO shutdown failure recorded.
+        // THE PINS (cross-platform): the abrupt death is NOT treated as a
+        // clean exit — it is recorded — and the wait RESOLVED instead of
+        // hanging 10 s (the pre-fix symptom for a code-less exit).
+        //   unix: a kill is a signal death (`status.code()` None) → the
+        //         old 1:1 cli's crashed-sidecar rule (degraded → run exits
+        //         3, no shutdown failure).
+        //   windows: a kill is a non-zero exit (no signals) → the
+        //         non-zero-shutdown-exit arm records a failure.
+        let fail = fail.lock().unwrap().clone();
         assert!(
-            rt.sidecar_degraded_seen(),
-            "a signal-killed sidecar is a degrade (run exit code 3)"
+            rt.sidecar_degraded_seen() || fail.is_some(),
+            "a killed sidecar must not be treated as a clean exit: degraded={} fail={fail:?}",
+            rt.sidecar_degraded_seen()
         );
         assert!(
-            fail.lock().unwrap().is_none(),
-            "a signal death is not a 'did not exit' shutdown failure: {:?}",
-            fail.lock().unwrap()
+            fail.as_deref() != Some("sidecar did not exit after session_shutdown"),
+            "the wait must resolve on a code-less exit, not hang 10 s: {fail:?}"
         );
+        #[cfg(unix)]
+        {
+            // unix: kill = signal death → the old 1:1 cli's crashed-
+            // sidecar rule (degraded → run exit 3), and no shutdown failure.
+            assert!(
+                rt.sidecar_degraded_seen(),
+                "unix signal death is a degrade (run exit code 3)"
+            );
+            assert!(
+                fail.is_none(),
+                "a signal death is not a 'did not exit' shutdown failure: {fail:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

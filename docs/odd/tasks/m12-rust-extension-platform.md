@@ -550,10 +550,13 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
      (sets `degraded_seen` → run exits 3), NO shutdown failure. The user-
      peer arm logs a signal death the same way a non-zero exit is logged
      (crash isolation: the run's outcome is untouched). Pinned by
-     `sidecar_sigkill_mid_session_shutdown_no_panic` (SIGKILL the sidecar
-     mid-session, shut down immediately — no panic, no 10 s hang,
-     `degraded_seen` true, no failure recorded). `--die-after-init` test
-     updated to the new signature (`Some(Some(7))`).
+     `sidecar_sigkill_mid_session_shutdown_no_panic` (kill the sidecar
+     mid-session, shut down immediately — no panic, no 10 s hang, the
+     death is recorded; platform-portable: a unix kill is a signal death →
+     degraded (exit 3), no failure; a windows kill is a non-zero exit →
+     the pre-existing non-zero-shutdown-exit rule records the failure).
+     `--die-after-init` test updated to the new signature
+     (`Some(Some(7))`).
   3. **LOW — late `ready` activated a peer mid-run without `session_start`**
      (`src/bridge.rs` `on_ready` + `src/cli.rs`): a peer whose `ready`
      arrived after the session started was activated having missed the
