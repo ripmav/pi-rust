@@ -415,8 +415,11 @@ fn trusted_project_settings_invalid_nonfatal() {
 /// The pi-ext demo binary — the stand-in Rust extension peer (WP-1208 uses
 /// it for the trust e2e). Built into the shared workspace target dir; build
 /// it if absent (a full `cargo test` already builds it via pi-ext's tests).
+/// On Windows cargo names the binary `pi-ext-demo.exe`.
 fn pi_ext_demo_bin() -> PathBuf {
-    let bin = repo().join("target/debug/pi-ext-demo");
+    let mut bin = repo().join("target/debug/pi-ext-demo");
+    #[cfg(windows)]
+    bin.set_extension("exe");
     if !bin.exists() {
         let out = Command::new("cargo")
             .args(["build", "-p", "pi-ext", "--bin", "pi-ext-demo"])
