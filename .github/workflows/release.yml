@@ -251,8 +251,11 @@ jobs:
                 *darwin*) ext="dylib" ;;
                 *) ext="so" ;;
               esac
+              # cargo cdylib name: libhello.<ext> on unix, hello.<ext> on
+              # Windows (no lib prefix).
               hellosrc="target/${t}/release/libhello.${ext}"
-              [ -f "$hellosrc" ] || { echo "FATAL: missing core-extension artifact ${hellosrc} (Build core extensions step)"; exit 1; }
+              [ -f "$hellosrc" ] || hellosrc="target/${t}/release/hello.${ext}"
+              [ -f "$hellosrc" ] || { echo "FATAL: missing core-extension artifact (Build core extensions step)"; exit 1; }
               strip "$hellosrc" || echo "WARN: strip failed for libhello.${ext}, packaging unstripped"
               install -m 0644 "$hellosrc" "dist/${name}/core-ext/libpi-ext-hello.${ext}"
               if command -v sha256sum >/dev/null 2>&1; then

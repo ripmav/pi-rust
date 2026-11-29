@@ -65,10 +65,17 @@ fn packed_hello(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
         "cargo build hello: {}",
         String::from_utf8_lossy(&st.stderr)
     );
-    let built = repo()
-        .join("target/debug")
-        .join(format!("libhello.{}", lib_ext()));
-    assert!(built.exists(), "hello cdylib missing: {}", built.display());
+    // The cargo cdylib name: `libhello.<ext>` on unix, `hello.<ext>` on
+    // Windows (no lib prefix).
+    let built = ["libhello", "hello"]
+        .iter()
+        .map(|stem| {
+            repo()
+                .join("target/debug")
+                .join(format!("{stem}.{}", lib_ext()))
+        })
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("hello cdylib missing in target/debug (libhello|hello)"));
     let dir = tmp.join("core-ext");
     std::fs::create_dir_all(&dir).unwrap();
     let packed = dir.join(format!("libpi-ext-hello.{}", lib_ext()));
