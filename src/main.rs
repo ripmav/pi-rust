@@ -1,6 +1,7 @@
 mod agent;
 mod auth;
 mod auth_login;
+mod bridge;
 mod cli;
 mod client;
 mod config;

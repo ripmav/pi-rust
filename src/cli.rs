@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::agent::{Core, EventLog, Item, QueuedUser};
-use crate::client::{BridgeClient, Decision, State, INIT_TIMEOUT_MS};
+use crate::client::{BridgeClient, Decision, INIT_TIMEOUT_MS};
 use crate::model::FakeDriver;
 use crate::provider::{build_provider, ProviderDriver};
 use crate::session::Session;
@@ -771,7 +771,6 @@ pub async fn run() -> Result<i32> {
             && out_mode != Some(crate::agent::OutputMode::Rpc),
     );
     let fail: Arc<Mutex<Option<String>>> = Arc::default();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     // WP-604: blocking ui dialog requests for the TUI (headless: unused,
@@ -801,6 +800,17 @@ pub async fn run() -> Result<i32> {
             }
         };
     let client = Arc::new(client);
+
+    // WP-1207: the N-peer bridge runtime. The sidecar is peer #0 (its
+    // `events_rx` from connect/dead); Rust extension peers join as further
+    // peers (explicit (client, events_rx, path) specs for now — discovery
+    // is WP-1208; the cli spawns the sidecar only today). The event loop
+    // and the agent loop talk to the runtime (fan-out, decision combination,
+    // per-peer state), never to a single client. The per-peer pumps are
+    // started here and feed the ONE tagged event stream.
+    let (rt, events_rx, sidecar_ready_rx) =
+        crate::bridge::BridgeRuntime::new(client, events_rx, "sidecar".into(), Vec::new());
+    let rt = Arc::new(rt);
 
     // Handshake: init → success response → ready event → state Running.
     // WP-505: a headless core advertises no UI methods — the sidecar then
@@ -846,7 +856,7 @@ pub async fn run() -> Result<i32> {
     // handshake) is not fatal either — the core continues `stopped`:
     // built-ins + core-native providers only, extension providers
     // unavailable (every write drops to its protocol default).
-    match client.request_init("init", init).await {
+    match rt.sidecar_client().request_init("init", init).await {
         Decision::Response(r) if r.get("success") == Some(&json!(true)) => {}
         Decision::Response(r) => crate::corelog::line(&format!(
             "[core] sidecar init failed: {} — continuing without extensions (bridge stopped)",
@@ -867,17 +877,12 @@ pub async fn run() -> Result<i32> {
         extra
     };
     let ctx = Arc::new(Core {
-        client: client.clone(),
+        rt: rt.clone(),
         session: session.clone(),
-        events: Arc::default(),
-        ext_tools: Arc::default(),
-        ext_active_tools: Arc::default(),
-        ext_models: Arc::default(),
         models_json: models_json.clone(),
         plugins: plugins.clone(),
         registry_slot: Arc::default(),
         skills: Arc::new(skills.clone()),
-        ready: Mutex::new(Some(ready_tx)),
         log: log.clone(),
         fail: fail.clone(),
         model: Arc::new(Mutex::new((
@@ -942,6 +947,8 @@ pub async fn run() -> Result<i32> {
                 .ok();
         }
     }
+    // WP-1207: one event task for all peers; the runtime's per-peer pumps
+    // feed it tagged (peer, line) events.
     tokio::spawn(crate::agent::event_task(
         events_rx,
         tools_sync_rx,
@@ -955,7 +962,7 @@ pub async fn run() -> Result<i32> {
     // providers are simply unavailable. A spawn that failed outright never
     // handshakes — no waiting.
     let ready = if sidecar_spawned {
-        match tokio::time::timeout(Duration::from_millis(INIT_TIMEOUT_MS), ready_rx).await {
+        match tokio::time::timeout(Duration::from_millis(INIT_TIMEOUT_MS), sidecar_ready_rx).await {
             Ok(Ok(r)) => r,
             _ => {
                 crate::corelog::line(
@@ -1006,11 +1013,12 @@ pub async fn run() -> Result<i32> {
         // sidecar died mid-handshake) — writes drop to protocol defaults.
         crate::corelog::line("[core] sidecar unavailable — built-ins + core-native providers only");
     } else {
-        client.set_running();
-        let ev = ctx.events.lock().unwrap().clone();
+        // WP-1207: state is runtime-managed (on_ready set the sidecar
+        // Running; nothing to set here).
+        let ev = rt.sidecar_events();
         crate::corelog::line(&format!("[core] running: subscribed events {ev:?}"));
-        if ev.contains("session_start") {
-            client.fire(
+        if ev.iter().any(|e| e == "session_start") {
+            rt.fan_out(
                 json!({"type":"session_start","event":{"type":"session_start","reason":"startup"}}),
             );
         }
@@ -1021,7 +1029,7 @@ pub async fn run() -> Result<i32> {
         // registered (the `mcp_server_register` forward) — for observable
         // parity.
         if !mcp_host.is_empty() {
-            client.fire(
+            rt.fan_out(
                 json!({"type":"mcp_servers_change","event":{"type":"mcp_servers_change","servers":mcp_host.server_entries()}}),
             );
         }
@@ -1043,7 +1051,7 @@ pub async fn run() -> Result<i32> {
         for _ in 0..cycles {
             let req = json!({"event":{"type":"before_agent_start","messageType":"user","prompt":"bench"},
                 "systemPrompt":"","systemPromptOptions":{"cwd":"","selectedTools":[],"sections":{}}});
-            let _ = client.request("before_agent_start", req).await;
+            let _ = rt.decision("before_agent_start", req).await;
         }
         let eps = cycles as f64 / bt.elapsed().as_secs_f64().max(1e-9);
         println!(
@@ -1092,12 +1100,13 @@ pub async fn run() -> Result<i32> {
     // block its own response (the dialog is answered in the TUI).
     let mut rpc_quit: Option<i32> = None;
     if tui_mode {
-        let c_client = client.clone();
+        let c_rt = rt.clone();
         let c_log = log.clone();
         let c_commands = commands.clone();
         tokio::spawn(async move {
             for (name, cargs) in &c_commands {
-                let resp = c_client
+                // WP-1207: the runtime routes the command to its owning peer.
+                let resp = c_rt
                     .request("command", json!({"name":name,"args":cargs}))
                     .await;
                 let (ok, error) = match resp {
@@ -1119,7 +1128,7 @@ pub async fn run() -> Result<i32> {
         });
     } else {
         for (name, cargs) in &commands {
-            let resp = client
+            let resp = rt
                 .request("command", json!({"name":name,"args":cargs}))
                 .await;
             let (ok, error) = match resp {
@@ -1209,7 +1218,7 @@ pub async fn run() -> Result<i32> {
                 text: "Project is not trusted: .pi settings/mcp/skills are ignored. Use /trust to change this.".into(),
             });
         }
-        let dialog_client = client.clone();
+        let dialog_rt = rt.clone();
         let dialog_log = log.clone();
         let result = crate::tui::terminal::run(
             &mut app,
@@ -1234,7 +1243,10 @@ pub async fn run() -> Result<i32> {
                     message,
                     response,
                 } => {
-                    dialog_client.send(response.clone());
+                    // WP-1207: the answer goes back to the dialog's origin
+                    // peer (the runtime's route table — the TUI does not
+                    // know or care which peer asked).
+                    dialog_rt.send_ui_response(&id, response.clone());
                     dialog_log.emit(
                         json!({"kind":"extension_ui_request","id":id,"method":method,
                         "title":title,"message":message,"response":response}),
@@ -1256,14 +1268,14 @@ pub async fn run() -> Result<i32> {
             },
             agent_dir.clone(),
             {
-                let req_client = client.clone();
+                let req_rt = rt.clone();
                 let req_log = log.clone();
                 move |label, extra, ty, payload| {
                     // WP-608: the slash command's bridge round-trip; the
                     // result comes back as a TUI-only event rendered in the
                     // transcript.
                     let ty = ty.to_string();
-                    let c = req_client.clone();
+                    let c = req_rt.clone();
                     let l = req_log.clone();
                     tokio::spawn(async move {
                         let resp = c.request(&ty, payload).await;
@@ -1333,11 +1345,12 @@ pub async fn run() -> Result<i32> {
                 let _ = end_tx.send(Item::End);
             },
             {
-                let pane_client = client.clone();
+                let pane_rt = rt.clone();
                 move |key: serde_json::Value| {
                     // WP-1006: fire-and-forget — the pane's component
-                    // decides the close via pane_close.
-                    pane_client.send(key);
+                    // decides the close via pane_close. WP-1207: routed to
+                    // the pane's origin peer.
+                    pane_rt.send_pane_key(key);
                 }
             },
         )
@@ -1392,29 +1405,11 @@ pub async fn run() -> Result<i32> {
     // transports: stdio stdin close + kill-on-drop, HTTP best-effort
     // DELETE) — independent of the bridge state.
     ctx.mcp.close().await;
-    if client.state() == State::Running {
-        client.fire(
-            json!({"type":"session_shutdown","event":{"type":"session_shutdown","reason":"quit"}}),
-        );
-        client.set_stopped();
-        match tokio::time::timeout(Duration::from_secs(10), client.wait_exited()).await {
-            Ok(Some(0)) => {}
-            Ok(Some(c)) => {
-                fail.lock()
-                    .unwrap()
-                    .get_or_insert(format!("sidecar exited with {c} during shutdown"));
-            }
-            Ok(None) => unreachable!("wait_exited resolves only on exit"),
-            Err(_) => {
-                crate::corelog::line("[core] sidecar did not exit 10s after session_shutdown");
-                fail.lock()
-                    .unwrap()
-                    .get_or_insert("sidecar did not exit after session_shutdown".into());
-            }
-        }
-    } else {
-        client.set_stopped();
-    }
+    // WP-1207: clean shutdown of ALL peers. The sidecar's exit-code
+    // semantics are unchanged (degraded sidecar -> the run fails); a user
+    // peer's exit never changes the run's code (crash isolation). `fail`
+    // records the sidecar's non-zero shutdown exit, as before.
+    rt.shutdown(&ctx.fail).await;
 
     // WP-802: rpc quit is its own exit code (EOF -> 0, SIGTERM -> 143);
     // in-band run errors never change the quit code.
@@ -1463,7 +1458,7 @@ pub async fn run() -> Result<i32> {
     // WP-610: print/json use the upstream exit codes (1 for any failure).
     Ok(match ctx.out_mode {
         crate::agent::OutputMode::Ndjson => {
-            if client.degraded_seen() {
+            if rt.sidecar_degraded_seen() {
                 3
             } else if fail.lock().unwrap().is_some() {
                 2
@@ -1472,7 +1467,7 @@ pub async fn run() -> Result<i32> {
             }
         }
         _ => {
-            if client.degraded_seen() || fail.lock().unwrap().is_some() {
+            if rt.sidecar_degraded_seen() || fail.lock().unwrap().is_some() {
                 1
             } else {
                 0

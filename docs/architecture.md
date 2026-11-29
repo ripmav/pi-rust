@@ -102,6 +102,14 @@ flowchart LR
   (tools/commands/shortcuts/flags/providers/events), blocking "decision"
   commands and fire-and-forget events, `Running`/`Degraded`/`Stopped` peer
   state ([src/client.rs](https://github.com/ripmav/pi-rust/blob/main/src/client.rs)).
+  Since WP-1207 the core runs these as an N-peer runtime
+  ([`src/bridge.rs`](https://github.com/ripmav/pi-rust/blob/main/src/bridge.rs),
+  `BridgeRuntime`): one `BridgeClient` state machine per peer, the sidecar
+  is peer #0 with unchanged behavior; F&F fan-out to subscribed peers,
+  decisions combined in architecture order, the model tool set merged
+  across peers (collision → later peer's tool dropped + diagnostic).
+  The cli wires the sidecar only today — user Rust peers join once
+  WP-1208's discovery feeds the same seam.
 
 ## Extension path — current (TS via sidecar)
 
@@ -172,7 +180,10 @@ flowchart LR
   ```
 - **Runtime:** one process per extension, spawned at startup in parallel,
   bridge protocol over its stdio with the same `init`/`ready` handshake and
-  per-peer `Running`/`Degraded`/`Stopped` semantics (no respawn).
+  per-peer `Running`/`Degraded`/`Stopped` semantics (no respawn). The
+  runtime half is implemented (WP-1207: `BridgeRuntime` — per-peer state
+  machines, fan-out, decision combination, tool merge, per-peer
+  Degraded/Stopped); discovery + protocol v7 land in WP-1208.
 - **Protocol v7** (delta over v6, ships with the core): `init` gains
   `extensions: [{ path, kind: "ts" }]` — the core sends the explicit TS list
   and the sidecar loads exactly that (no own discovery). Everything else v6.

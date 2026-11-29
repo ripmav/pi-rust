@@ -42,11 +42,15 @@ pub struct BridgeClient {
     degraded_seen: Arc<AtomicBool>,
     /// WP-701: provider stream routes, streamId -> event receiver.
     streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
+    /// The child (WP-1207: a user peer that ignores stdin EOF +
+    /// `session_shutdown` is killed at shutdown; `None` once reaped or
+    /// when the client has no child).
+    child_slot: Arc<tokio::sync::Mutex<Option<Child>>>,
 }
 
 impl BridgeClient {
     pub fn connect(
-        mut child: Child,
+        child: Child,
         tx: mpsc::UnboundedSender<String>,
         mut rx: mpsc::UnboundedReceiver<Value>,
     ) -> (Self, mpsc::UnboundedReceiver<Value>) {
@@ -97,11 +101,31 @@ impl BridgeClient {
         });
 
         // Child exit: an unexpected exit is a transport error; the exit code is
-        // recorded so a clean shutdown can be verified.
+        // recorded so a clean shutdown can be verified. The child stays in
+        // `child_slot` (polling `try_wait`) so `child_kill` (the shutdown
+        // last resort) can still reach it until it is reaped.
+        let child_slot: Arc<tokio::sync::Mutex<Option<Child>>> =
+            Arc::new(tokio::sync::Mutex::new(Some(child)));
+        let cs = child_slot.clone();
         let st2 = state_tx.clone();
         let seen2 = degraded_seen.clone();
         tokio::spawn(async move {
-            let code = child.wait().await.ok().and_then(|s| s.code());
+            let code = loop {
+                let r = match cs.lock().await.as_mut() {
+                    Some(c) => c.try_wait(),
+                    None => break None, // already reaped
+                };
+                match r {
+                    Ok(Some(status)) => break status.code(),
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                    // unix: Interrupted = "not exited yet" — keep polling.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let _ = cs.lock().await.take(); // reap (the wait consumed it logically)
             let _ = exit_tx.send_replace(code);
             Self::degrade(&st2, &seen2);
         });
@@ -115,6 +139,7 @@ impl BridgeClient {
                 exit_rx,
                 degraded_seen,
                 streams,
+                child_slot,
             },
             events_rx,
         )
@@ -141,6 +166,7 @@ impl BridgeClient {
                 exit_rx,
                 degraded_seen: Arc::new(AtomicBool::new(false)),
                 streams: Arc::new(Mutex::new(HashMap::new())),
+                child_slot: Arc::new(tokio::sync::Mutex::new(None)),
             },
             events_rx,
         )
@@ -281,5 +307,16 @@ impl BridgeClient {
         }
         let x = *rx.borrow();
         x
+    }
+
+    /// WP-1207: kill the peer process (the shutdown last resort for a user
+    /// peer that ignored stdin EOF + `session_shutdown`). `Ok(())` also
+    /// when the child already exited (nothing to kill).
+    pub async fn child_kill(&self) -> std::io::Result<()> {
+        let mut c = self.child_slot.lock().await;
+        match c.as_mut() {
+            Some(ch) => ch.start_kill().map_err(std::io::Error::other),
+            None => Ok(()),
+        }
     }
 }

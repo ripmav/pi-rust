@@ -104,6 +104,17 @@ cargo run -- --extension-dir upstream/packages/coding-agent/examples/extensions/
 - **Sidecar (Node)** runs the *original, unmodified* upstream extension loader
   (`packages/coding-agent` built `dist/`) and `ExtensionRunner`. It is the RPC
   server. It never talks to a model and never writes session files.
+- **N-peer runtime (M12, WP-1207):** the core's bridge layer
+  ([`src/bridge.rs`](src/bridge.rs)) runs N bridge peers — the sidecar is
+  peer #0, Rust extension subprocesses (each speaking the same bridge v6
+  over its stdio, ADR 0001) join as further peers. One state machine per
+  peer (`Running`/`Degraded`/`Stopped`, no respawn), F&F fan-out to the
+  subscribed peers, decisions combined in architecture order (the in-core
+  slot → sidecar → user peers path-sorted; first `block` wins), the model
+  tool set merged across peers (a name collision drops the later peer's
+  tool + logs a diagnostic). A degraded peer's tools are dropped and its
+  decisions resolve to protocol defaults; the other peers continue. Today
+  the cli wires the sidecar only — user-peer discovery lands in WP-1208.
 - Protocol: **bridge protocol v0** — NDJSON over stdio, framing and event
   shapes borrowed from upstream's own headless RPC mode. Full spec:
   [`docs/bridge-protocol.md`](docs/bridge-protocol.md).
