@@ -892,3 +892,9 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `docs/tests/core_ext.md`, `docs/tests/pi-ext-host.md`. Full workspace
   suite green, `cargo fmt` clean, clippy `--workspace --all-targets` 0
   errors / no new warnings (the output is exactly the pre-existing set).
+  Delivered as PR #197 (stack #192, on the WP-1209 branch): CI first
+  red on Windows (the cdylib name has no `lib` prefix there — fixed in
+  the test + the release staging) and one macOS flake in the pre-existing
+  `tui_custom_pane_roundtrip` PTY test (a mid-run sidecar degradation
+  under runner load — green on rerun, the test is untouched). CI 7/7
+  green (run 46300932318).
