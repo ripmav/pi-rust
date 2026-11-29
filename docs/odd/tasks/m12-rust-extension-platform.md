@@ -750,3 +750,34 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `rust_extension_missing_bin_clean_error_others_load` still green (no
   behavior change beyond the new rejections). CI 7/7 green
   (run 46253428708).
+- **L20** (2026-11-29): WP-1209 delivered — PR #196
+  (`feat/wp-1209-port-hello`, stack #192 on #195): the first port
+  (ADR 0005) — `core-ext/hello` (a new workspace member), the upstream
+  `hello.ts` as a cdylib — the smallest end-to-end proof of the core
+  chain (cdylib → `pi-ext` core target → dlopen). Tool parity with
+  `hello.ts` field for field (name `hello`, label `Hello`, description
+  `A simple greeting tool`, parameters one required `name: string`
+  (`description: "Name to greet"`) — the TypeBox
+  `Type.Object({ name: Type.String(…) })` shape — and the result one
+  text block `Hello, <name>!` + `details: { greeted: <name> }`; pinned
+  by the e2e's full-tool-JSON + full-result-JSON assertions). Shape =
+  the WP-1206 example as the clean minimal reference for the remaining
+  ports (WP-1212–1216): `pi_ext_core_init_v1` entry, the `Extension`
+  trait on the vtable transport, state behind `user_data` (none —
+  stateless), no demo cruft / panic scaffolding; deps `pi-ext` +
+  `serde_json` only (what the example cdylib uses; `libloading`
+  dev-dep for the host). e2e (the WP-1206 test-host style):
+  `core-ext/hello/tests/host.rs` dlopens the cdylib — the same scenario
+  as the unmodified original's `extension_tool_call` step
+  (`{"name": "bridge"}` → exactly `Hello, bridge!` + the `details`);
+  A/B baseline: the TS original still green through the sidecar
+  (`bridge_scenario_end_to_end`, untouched). The in-core e2e (loading
+  through the real core) arrives with WP-1210. Full workspace suite
+  green (568 passed), `cargo fmt` clean, clippy no new warnings (the
+  hello crate lints clean; the CI clippy scope — `cargo clippy
+  --all-targets` on the root package — is unchanged; `pi-ext`'s
+  pre-existing lints are outside that scope and untouched). Docs: test
+  matrix `docs/tests/hello-core-host.md` (T-01…T-03), the
+  first-production-port pointer in `docs/core-extension-abi.md`'s
+  Example section. E1S4 at 1/6, next: WP-1210 (or the next E1S story).
+  CI 7/7 green (run 46258341829).
