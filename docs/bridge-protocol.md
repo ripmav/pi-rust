@@ -283,7 +283,7 @@ The core scans three scopes, in order, and classifies each candidate:
   - a file whose name ends in `.ts` or `.js` → a **TS extension** (added to the explicit list, sidecar-loaded). Any other file (`.mts`, `.cts`, `.md`, …) is **ignored**.
   - a subdirectory without a manifest: its `package.json` `pi.extensions` array (a non-empty array of strings, existing paths, in declared order), else `index.ts`, else `index.js` — whichever exists are the **TS extension** entries (the file paths, not the directory). A subdirectory with none of these is **ignored**.
   - (Broken symlinks and unreadable entries are skipped.)
-- A configured `--extension-dir` path that is itself a Rust extension dir (has `pi-ext.toml`) is treated as that one Rust peer; a file path is one TS entry; a dir that has its own entry point (a `package.json` `pi.extensions` array, `index.ts` or `index.js`) is that one TS extension; a plain container dir is scanned like the others.
+- A configured `--extension-dir` path that is itself a Rust extension dir (has `pi-ext.toml`) is treated as that one Rust peer; a file path is one TS entry; a dir that has its own entry point (a `package.json` `pi.extensions` array, `index.ts` or `index.js`) is a TS extension entry (all existing `pi.extensions` paths, or the entry point); a plain container dir is scanned like the others.
 
 ### The `pi-ext.toml` manifest (Rust extensions)
 

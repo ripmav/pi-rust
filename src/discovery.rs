@@ -76,7 +76,12 @@ impl Manifest {
 /// the same shape). No external dependency — the manifest is deliberately
 /// simple (ADR 0004: the marker, not a config system).
 pub fn parse_manifest(raw: &str) -> Result<Manifest, String> {
+    // A UTF-8 BOM is not valid TOML content, but stripping it (as
+    // `read_pi_extensions` does for `package.json`) keeps a BOM-prefixed
+    // manifest from erroring as an invisible `unknown key '﻿name'`.
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut name: Option<String> = None;
+    let mut in_bin_table = false;
     let mut description: Option<String> = None;
     let mut bin_single: Option<String> = None;
     let mut bin_table: Option<BTreeMap<String, String>> = None;
@@ -92,7 +97,9 @@ pub fn parse_manifest(raw: &str) -> Result<Manifest, String> {
             if !line.ends_with(']') || line.len() < 2 {
                 return Err(format!("line {lineno}: malformed section header"));
             }
-            section = Some(line[1..line.len() - 1].trim().to_string());
+            let sect = line[1..line.len() - 1].trim().to_string();
+            in_bin_table = in_bin_table || sect == "bin";
+            section = Some(sect);
             continue;
         }
         let Some(eq) = line.find('=') else {
@@ -133,8 +140,19 @@ pub fn parse_manifest(raw: &str) -> Result<Manifest, String> {
     let bin = match (bin_single, bin_table) {
         (Some(s), None) => BinSpec::Single(s),
         (None, Some(t)) if !t.is_empty() => BinSpec::Triple(t),
+        (None, None) if in_bin_table => {
+            // The `[bin]` header was seen but carried no entries: name the
+            // empty section instead of claiming `bin` is missing.
+            return Err(
+                "`bin` table is empty (expected at least one target-triple key)".to_string(),
+            );
+        }
         (None, None) => return Err("missing required key `bin`".to_string()),
-        (None, Some(_)) => return Err("`bin` table is empty".to_string()),
+        (None, Some(_)) => {
+            return Err(
+                "`bin` table is empty (expected at least one target-triple key)".to_string(),
+            )
+        }
         (Some(_), Some(_)) => return Err("`bin` is both a string and a table".to_string()),
     };
     Ok(Manifest {
@@ -155,6 +173,11 @@ fn parse_basic_string(s: &str) -> Result<String, String> {
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
+            // TOML basic strings: a raw control char is an error, except a
+            // raw tab, which is legal; the `\\t` escape is unaffected.
+            if (c < '\u{20}' && c != '\t') || c == '\u{7f}' {
+                return Err(format!("raw control char {c:?} in string"));
+            }
             out.push(c);
             continue;
         }
@@ -625,6 +648,44 @@ bin = "b""#,
         )
         .unwrap();
         assert_eq!(m.name, "a\"b\\c");
+    }
+
+    #[test]
+    fn manifest_string_raw_control_chars() {
+        // Raw control chars (except a legal raw tab) are a clean error,
+        // not silent acceptance.
+        for c in ['\u{0}', '\u{1}', '\u{1f}', '\u{7f}'] {
+            let e = parse_manifest(&format!("name = \"a{c}b\"\nbin = \"y\"")).unwrap_err();
+            assert!(e.starts_with("raw control char"), "control {c:?}: {e}");
+        }
+        // A raw tab is legal TOML and stays accepted.
+        assert_eq!(
+            parse_manifest("name = \"a\tb\"\nbin = \"y\"").unwrap().name,
+            "a\tb"
+        );
+        // The `\u0000` escape is an escaped NUL — fine.
+        assert_eq!(
+            parse_manifest("name = \"\\u0000\"\nbin = \"y\"")
+                .unwrap()
+                .name,
+            "\0"
+        );
+    }
+
+    #[test]
+    fn manifest_bom_prefixed_parses() {
+        // A UTF-8 BOM at the start is stripped (friendly, not an error).
+        let m = parse_manifest("\u{feff}name = \"x\"\nbin = \"y\"").unwrap();
+        assert_eq!(m.name, "x");
+        assert_eq!(m.bin, BinSpec::Single("y".into()));
+    }
+
+    #[test]
+    fn manifest_empty_bin_table_names_the_section() {
+        // An empty `[bin]` table names the empty section, not a
+        // missing `bin` key.
+        let e = parse_manifest("name = \"a\"\n[bin]").unwrap_err();
+        assert!(e.contains("`bin` table is empty"), "{e}");
     }
 
     // --- discovery + classification ---

@@ -713,3 +713,39 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   is by lexical absolute path; a `--extension-dir` that is a file is
   one TS entry whatever its extension. Docs-only diff: `cargo fmt`
   clean, no behavior change. CI 7/7 green (run 46247152275).
+- **L19** (2026-11-29): PR #195 bug-review fixes 1–4 (same branch — the
+  bug review found 4 LOW bugs in the WP-1208 manifest parser + one docs
+  nit; all fixed, no scope added):
+  1. **Raw control chars accepted in `pi-ext.toml` basic strings**
+     (`src/discovery.rs`, `parse_basic_string`): the char loop pushed
+     any non-backslash byte, so a raw NUL (or any control char) inside a
+     string silently parsed — TOML forbids unescaped control chars in
+     basic strings. Now a clean error `raw control char '\u{0}' in
+     string` for `< 0x20` except tab and for `0x7f`; a raw tab stays
+     accepted (legal TOML) and the `\t` escape is untouched.
+  2. **BOM-prefixed manifest → misleading `unknown key` error**
+     (`src/discovery.rs`, `parse_manifest`): the invisible BOM made a
+     perfectly normal manifest read as a false "unknown key" for
+     `name`. Now a leading UTF-8 BOM is stripped before parsing (a BOM
+     is not valid TOML content anyway — same strip as
+     `read_pi_extensions` does for `package.json`).
+  3. **Empty `[bin]` table mis-reported as missing key**
+     (`src/discovery.rs`, `parse_manifest`): `name = "a"\n[bin]` said
+     `missing required key 'bin'` — the `[bin]` header alone never
+     populated the table, so the "table is empty" arm was dead code.
+     The parser now tracks that the `[bin]` section was seen and an
+     entry-less `[bin]` errors `` `bin` table is empty (expected at
+     least one target-triple key) `` — pointing at the actual problem.
+  4. **Docs undercounted a `--extension-dir`'s entries**
+     (`docs/bridge-protocol.md`, L286): "is that one TS extension"
+     implied a single entry, but the code adds ALL existing
+     `pi.extensions` paths (or the entry point). Rephrased to "is a TS
+     extension entry (all existing `pi.extensions` paths, or the entry
+     point)".
+  Tests: `manifest_string_raw_control_chars` (NUL + other control
+  chars → clean error; raw tab and the `\u0000` escape → accepted),
+  `manifest_bom_prefixed_parses`,
+  `manifest_empty_bin_table_names_the_section`. 20 discovery unit tests
+  green; e2e `rust_project_extension_trust_gate` +
+  `rust_extension_missing_bin_clean_error_others_load` still green (no
+  behavior change beyond the new rejections).
