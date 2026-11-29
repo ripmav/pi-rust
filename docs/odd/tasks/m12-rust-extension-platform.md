@@ -712,4 +712,4 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   or ADR 0004. Two precision nits folded into the same section: dedup
   is by lexical absolute path; a `--extension-dir` that is a file is
   one TS entry whatever its extension. Docs-only diff: `cargo fmt`
-  clean, no behavior change.
+  clean, no behavior change. CI 7/7 green (run 46247152275).
