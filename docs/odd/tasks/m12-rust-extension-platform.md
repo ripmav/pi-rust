@@ -848,3 +848,6 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `isError` result). Full workspace `cargo test` green, `cargo fmt` clean, clippy
   `--workspace --all-targets` 0 errors, no new warnings (the output is
   exactly the pre-existing set above).
+  CI 7/7 green (run 46281964344) — the first run that
+  actually compiled and tested the hello crate (and `pi-ext`, the
+  example) on all three OSes.
