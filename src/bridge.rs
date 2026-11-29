@@ -749,6 +749,85 @@ impl BridgeRuntime {
         out
     }
 
+    /// The aggregated extension-registered commands (name, description) in
+    /// architecture order — the core extensions first (registry name
+    /// order), then the peers (sidecar → user peers, each in its wire
+    /// order). A name collision: the EARLIER source wins, the later one is
+    /// dropped + logged once (the tool-collision rule's direction), same
+    /// as `flags`. No liveness filter (the `ready` catalog is the
+    /// registered state, like `flags`/`ext_models`). THE TUI-FACING READ
+    /// (the completeness-gap fix): the cli builds the TUI's slash-menu
+    /// `ext_commands` from this, so a core extension's commands reach the
+    /// TUI's consumer through the same path as a peer's (the dispatch —
+    /// `request` — already routed core extensions first).
+    pub fn commands(&self) -> Vec<(String, Option<String>)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        // The core extensions' commands first (architecture order — the
+        // registry already resolved their internal collisions, so every
+        // name is fresh here).
+        for (name, description) in self.core().commands() {
+            if seen.insert(name.clone()) {
+                out.push((name, description));
+            }
+        }
+        for p in &self.peers {
+            let commands = p.commands.lock().unwrap();
+            for (name, description) in commands.iter() {
+                if !seen.insert(name.clone()) {
+                    let key = (format!("command:{name}"), p.path.clone());
+                    if self.collisions.lock().unwrap().insert(key) {
+                        crate::corelog::line(&format!(
+                            "[core] command collision: '{name}' from {} dropped (an earlier source owns it)",
+                            p.path
+                        ));
+                    }
+                    continue;
+                }
+                out.push((name.clone(), Some(description.clone())));
+            }
+        }
+        out
+    }
+
+    /// The aggregated extension-registered shortcuts (lowercased key,
+    /// description) in architecture order — the core extensions first,
+    /// then the peers — with the same earlier-source-wins collision rule
+    /// as `commands`. THE TUI-FACING READ: the cli builds the TUI's
+    /// `ext_shortcuts` (the keybinding loop's dispatch surface) from this,
+    /// so a core extension's shortcuts reach the TUI's consumer through the
+    /// same path as a peer's.
+    pub fn shortcuts(&self) -> Vec<(String, Option<String>)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for (key, description) in self.core().shortcuts() {
+            if seen.insert(key.clone()) {
+                out.push((key, description));
+            }
+        }
+        for p in &self.peers {
+            let shortcuts = p.shortcuts.lock().unwrap();
+            for (key, entry) in shortcuts.iter() {
+                let description = entry
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if !seen.insert(key.clone()) {
+                    let key2 = (format!("shortcut:{key}"), p.path.clone());
+                    if self.collisions.lock().unwrap().insert(key2) {
+                        crate::corelog::line(&format!(
+                            "[core] shortcut collision: '{key}' from {} dropped (an earlier source owns it)",
+                            p.path
+                        ));
+                    }
+                    continue;
+                }
+                out.push((key.clone(), description));
+            }
+        }
+        out
+    }
+
     fn model_key(model: &Value) -> String {
         let p = model.get("provider").and_then(Value::as_str).unwrap_or("");
         let id = model.get("id").and_then(Value::as_str).unwrap_or("");
@@ -2464,6 +2543,268 @@ mod tests {
 
         crate::corelog::reset();
         drop(_guard);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The core-ext stub cdylib source (raw ABI, std only — the pi-ext
+    /// host-test pattern): registers ONE command (`corecmd`) and ONE
+    /// shortcut (`Ctrl+Shift+K`) — no tools, no callbacks (the test pins
+    /// the TUI-facing visibility, not the round-trips).
+    const TUI_STUB: &str = r#"
+use std::ffi::c_void;
+
+#[repr(C)]
+struct Api {
+    abi_version: u32,
+    initial_ctx: *const u8,
+    register_tool: extern "C" fn(*mut c_void, *const u8),
+    on: extern "C" fn(*mut c_void, *const u8),
+    register_command: extern "C" fn(*mut c_void, *const u8),
+    register_shortcut: extern "C" fn(*mut c_void, *const u8),
+    register_flag: extern "C" fn(*mut c_void, *const u8),
+    register_provider: extern "C" fn(*mut c_void, *const u8),
+    register_mcp_server: extern "C" fn(*mut c_void, *const u8, *const u8) -> *const u8,
+    install_callbacks: extern "C" fn(*mut c_void, *const c_void),
+    get_flag: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    ui_request: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    send_user_message: extern "C" fn(*mut c_void, *const u8),
+    append_entry: extern "C" fn(*mut c_void, *const u8, *const u8),
+    set_session_name: extern "C" fn(*mut c_void, *const u8),
+    set_model: extern "C" fn(*mut c_void, *const u8) -> i32,
+    set_thinking_level: extern "C" fn(*mut c_void, *const u8),
+    execute_tool: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    exec: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    set_active_tools: extern "C" fn(*mut c_void, *const u8),
+    pane_update: extern "C" fn(*mut c_void, *const u8, *const u8),
+    pane_close: extern "C" fn(*mut c_void, *const u8),
+}
+
+static CMD: &[u8] = b"{\"name\":\"corecmd\",\"description\":\"core-ext command\"}\0";
+static SC: &[u8] = b"{\"key\":\"Ctrl+Shift+K\",\"description\":\"core-ext shortcut\"}\0";
+
+#[no_mangle]
+pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
+    if api.is_null() { return 1; }
+    if (*api).abi_version != 1 { return 1; }
+    let u = CMD as *const [u8] as *mut c_void;
+    ((*api).register_command)(u, CMD.as_ptr() as *const u8);
+    ((*api).register_shortcut)(u, SC.as_ptr() as *const u8);
+    0
+}
+"#;
+
+    /// WP-1210 completeness gap 1: a core extension's command + shortcut are
+    /// visible to the TUI's consumers — the SAME functions the TUI calls
+    /// (the slash menu built from `ext_commands`, the dispatch name check,
+    /// the shortcut key loop) — fed by the runtime's architecture-order
+    /// aggregations (`commands()`/`shortcuts()`): core extension FIRST,
+    /// then the sidecar, then the user peers; a name collision: the earlier
+    /// source wins (the user peer's duplicate `peercmd` is dropped).
+    #[tokio::test]
+    async fn core_ext_command_and_shortcut_reach_the_tui_consumers() {
+        use crate::tui::commands::Command as TuiCommand;
+        use crate::tui::{TuiAction, TuiApp};
+        use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
+        use sha2::{Digest, Sha256};
+
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1210-tui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. A REAL core-ext stub cdylib (rustc raw ABI, the pi-ext
+        //    host-test pattern) in the packed layout, manifest-verified and
+        //    dlopened through `CoreExtRegistry::load` — the only test in
+        //    this binary that loads, so no process-global ACTIVE lock is
+        //    needed (the other bridge tests use `test_core()`, an empty
+        //    registry that never installs).
+        let dir = tmp.join("core-ext");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_ext = if cfg!(windows) {
+            "dll"
+        } else if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let lib = dir.join(format!("libpi-ext-tuistub.{lib_ext}"));
+        std::fs::write(dir.join("tuistub.rs"), TUI_STUB).unwrap();
+        let st = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--crate-type", "cdylib", "-O", "-o"])
+            .arg(&lib)
+            .arg(dir.join("tuistub.rs"))
+            .output()
+            .expect("running rustc");
+        assert!(
+            st.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let mut h = Sha256::new();
+        h.update(std::fs::read(&lib).unwrap());
+        let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({ "extensions": [{ "name": "tuistub", "apiVersion": 1, "sha256": sha }] })
+                .to_string(),
+        )
+        .unwrap();
+        struct NullHost;
+        impl pi_ext::host::CoreHost for NullHost {
+            fn register_mcp_server(&self, _e: &str, _n: &str, _c: &Value) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let (core_reg, report) = CoreExtRegistry::load(
+            &dir,
+            Box::new(NullHost),
+            &json!({ "mode": "headless", "cwd": "/tmp" }),
+        );
+        assert_eq!(core_reg.extensions().len(), 1, "{report:?}");
+
+        // 2. The runtime: the stub registry as the core slot + a fake
+        //    sidecar (its own command + shortcut, the key in mixed case —
+        //    the lowercasing is the peer's) + a fake user peer (its own +
+        //    a duplicate of the sidecar's `peercmd` — the collision).
+        let (c0, ev0, _p0) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "sidecar",
+            None,
+            &["--command", "peercmd", "--shortcut", "Ctrl+Shift+P"],
+        )
+        .await;
+        let (c1, ev1, p1) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "user",
+            None,
+            &[
+                "--command",
+                "usercmd",
+                "--command",
+                "peercmd",
+                "--shortcut",
+                "ctrl+shift+m",
+            ],
+        )
+        .await;
+        let (rt, events, sidecar_ready) = BridgeRuntime::new(
+            core_reg,
+            c0,
+            ev0,
+            "sidecar".into(),
+            vec![(c1.clone(), ev1, p1)],
+        );
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+        let resp = rt
+            .sidecar_client()
+            .request_init("init", init_payload())
+            .await;
+        assert!(
+            matches!(resp, Decision::Response(r) if r.get("success") == Some(&json!(true))),
+            "sidecar init failed"
+        );
+        tokio::join!(
+            async {
+                tokio::time::timeout(Duration::from_secs(15), sidecar_ready)
+                    .await
+                    .expect("sidecar ready timed out")
+                    .expect("sidecar ready channel closed");
+            },
+            async { init_peer(&rt, 1).await },
+        );
+
+        // 3. THE PIN — the runtime reads the cli feeds the TUI:
+        // architecture order (core ext → sidecar → user peer), the user
+        // peer's duplicate `peercmd` dropped (the earlier source wins).
+        let cmds = rt.commands();
+        assert_eq!(
+            cmds.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["corecmd", "peercmd", "usercmd"],
+            "architecture order, collision dropped"
+        );
+        let scs = rt.shortcuts();
+        assert_eq!(
+            scs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["ctrl+shift+k", "ctrl+shift+p", "ctrl+shift+m"],
+            "architecture order, keys lowercased"
+        );
+
+        // 4. The TUI consumer, fed EXACTLY as the cli feeds it (`with_*` +
+        //    the same mapping) — the same functions the TUI calls:
+        let mut app = TuiApp::new("m", "cwd", "s")
+            .with_shortcuts(
+                scs.into_iter()
+                    .map(|(k, d)| (k, d.unwrap_or_default()))
+                    .collect(),
+            )
+            .with_commands(
+                cmds.into_iter()
+                    .map(|(n, d)| TuiCommand {
+                        name: n,
+                        description: d.unwrap_or_default(),
+                        argument_hint: None,
+                        source: crate::tui::commands::Source::Extension,
+                    })
+                    .collect(),
+                vec![],
+            );
+        // The slash menu lists all three, the core extension's FIRST:
+        app.handle_key(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+        )));
+        let names: Vec<&str> = app
+            .slash
+            .as_ref()
+            .expect("menu open on /")
+            .0
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let pos = |n: &str| {
+            names
+                .iter()
+                .position(|x| *x == n)
+                .unwrap_or_else(|| panic!("menu {names:?} missing {n}"))
+        };
+        assert!(
+            pos("corecmd") < pos("peercmd") && pos("peercmd") < pos("usercmd"),
+            "core-ext first, then sidecar, then user peer: {names:?}"
+        );
+        // Dispatch: `/corecmd` — the TUI's name check accepts it and the
+        // action goes over the bridge path (the core routes it in-process).
+        // The input already holds the menu-opening `/`, so type the rest.
+        for c in "corecmd".chars() {
+            app.handle_key(TermEvent::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        }
+        let enter = || TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = app.handle_key(enter()); // first Enter completes the open menu
+        let action = app.handle_key(enter()); // the second submits
+        assert_eq!(
+            action,
+            Some(TuiAction::BridgeCommand {
+                name: "corecmd".into(),
+                args: "".into()
+            })
+        );
+        // The shortcut loop: the core extension's key (lowercased) dispatches
+        // before any built-in binding and consumes the key.
+        let action = app.handle_key(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('k'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )));
+        assert_eq!(
+            action,
+            Some(TuiAction::BridgeShortcut {
+                key: "ctrl+shift+k".into()
+            })
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

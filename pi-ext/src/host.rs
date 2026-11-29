@@ -720,15 +720,19 @@ impl CoreExtRegistry {
 
     /// An empty registry (no core-ext dir, or nothing loadable in it).
     /// The host is retained so a future install is possible; nothing is
-    /// ever loaded.
+    /// ever loaded. Does NOT install into the process-global vtable slot:
+    /// an empty registry resolves nothing (`ext_for` finds neither an
+    /// extension nor an initing one), exactly like an unset slot — and
+    /// installing here would clobber a CONCURRENT `load`'s slot mid-init
+    /// (its registrations would resolve against this empty registry and
+    /// be dropped — the WP-1210 test race; a production `placeholder`
+    /// swap must never race the startup `load` either).
     pub fn empty(host: Box<dyn CoreHost>) -> Arc<Self> {
-        let reg = Arc::new(Self {
+        Arc::new(Self {
             host,
             exts: Mutex::new(Vec::new()),
             initing: Mutex::new(None),
-        });
-        install_active(&reg);
-        reg
+        })
     }
 
     /// Load the packed `core-ext/` dir at `dir` (manifest-verified,
@@ -1052,6 +1056,57 @@ impl CoreExtRegistry {
                     continue;
                 }
                 out.push(f);
+            }
+        }
+        out
+    }
+
+    /// The aggregated extension-registered commands (name, description)
+    /// in name order (the WP-1210 load order), skipping FAULTED
+    /// extensions — what the TUI lists must be what `command_owner` would
+    /// dispatch (a faulted extension refuses every further call, ADR
+    /// 0006). A name collision: the EARLIER extension wins, the later one
+    /// is dropped + logged once (the tool-collision rule's direction, the
+    /// `flags` pattern).
+    pub fn commands(&self) -> Vec<(String, Option<String>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for e in self.extensions() {
+            if e.is_faulted() {
+                continue;
+            }
+            for (name, description) in e.commands() {
+                if !seen.insert(name.clone()) {
+                    eprintln!(
+                        "[pi-ext] core command collision: '{name}' from an earlier extension is kept; the later one is dropped"
+                    );
+                    continue;
+                }
+                out.push((name, description));
+            }
+        }
+        out
+    }
+
+    /// The aggregated extension-registered shortcuts (lowercased key,
+    /// description) in name order, with the same FAULTED-skip and
+    /// earlier-wins collision rules as `commands` (a faulted extension's
+    /// keys would not dispatch — `shortcut_owner` skips it).
+    pub fn shortcuts(&self) -> Vec<(String, Option<String>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for e in self.extensions() {
+            if e.is_faulted() {
+                continue;
+            }
+            for (key, description) in e.shortcuts() {
+                if !seen.insert(key.clone()) {
+                    eprintln!(
+                        "[pi-ext] core shortcut collision: '{key}' from an earlier extension is kept; the later one is dropped"
+                    );
+                    continue;
+                }
+                out.push((key, description));
             }
         }
         out
@@ -1657,6 +1712,48 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
             .unwrap();
         assert_eq!(d["result"]["block"], true);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The documented manifest shape (docs/core-extension-abi.md, "The
+    /// packed install layout") — the release workflow's generator emits
+    /// exactly this: an `extensions` array with `name`, `apiVersion`,
+    /// `sha256` per library. The loader deserializes it STRICTLY (all
+    /// keys required + `deny_unknown_fields`): a drift in either
+    /// direction makes the whole manifest invalid — every library
+    /// refused (the release smoke's load line then fails) instead of a
+    /// silently loaded unverified library.
+    #[test]
+    fn documented_manifest_shape_parses_and_rejects_drift() {
+        let doc = r#"{"extensions": [
+            { "name": "hello", "apiVersion": 1, "sha256": "0000000000000000000000000000000000000000000000000000000000000000" },
+            { "name": "permission-gate", "apiVersion": 1, "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+        ]}"#;
+        let m: Manifest = serde_json::from_str(doc).expect("the documented shape parses");
+        assert_eq!(m.extensions.len(), 2);
+        assert_eq!(m.extensions[0].name, "hello");
+        assert_eq!(m.extensions[0].api_version, 1);
+        assert_eq!(m.extensions[0].sha256, "0".repeat(64));
+        assert_eq!(m.extensions[1].name, "permission-gate");
+        // The drift guard: an unknown key or a missing key rejects the
+        // WHOLE manifest (all libraries refused at load).
+        assert!(
+            serde_json::from_str::<Manifest>(
+                r#"{"extensions": [{ "name": "hello", "apiVersion": 1, "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "checksum": "x" }]}"#
+            )
+            .is_err(),
+            "an unknown field must be rejected (deny_unknown_fields)"
+        );
+        assert!(
+            serde_json::from_str::<Manifest>(
+                r#"{"extensions": [{ "name": "hello", "apiVersion": 1 }]}"#
+            )
+            .is_err(),
+            "a missing sha256 must be rejected"
+        );
+        assert!(
+            serde_json::from_str::<Manifest>(r#"{}"#).is_err(),
+            "a missing extensions array must be rejected"
+        );
     }
 
     #[test]

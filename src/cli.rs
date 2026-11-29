@@ -1249,26 +1249,19 @@ pub async fn run() -> Result<i32> {
         );
     }
 
-    // WP-705: extension shortcuts (the sidecar applied the upstream
-    // precedence resolution) + its conflict diagnostics, which the core
-    // surfaces on stderr like upstream prints them.
-    let mut ext_shortcuts: Vec<(String, String)> = Vec::new();
-    for sc in ready
-        .get("shortcuts")
-        .and_then(Value::as_array)
+    // WP-705: extension shortcuts + the sidecar's conflict diagnostics,
+    // which the core surfaces on stderr like upstream prints them.
+    // WP-1210 gap fix: the list comes from the runtime's architecture-order
+    // aggregation (core extensions → sidecar → user peers) instead of the
+    // sidecar's `ready` payload alone — a core extension's registered
+    // shortcuts reach the TUI's keybinding loop through the SAME path as a
+    // peer's (the dispatch — `rt.request` — already routed them core-first;
+    // now the TUI-facing list does too).
+    let ext_shortcuts: Vec<(String, String)> = rt
+        .shortcuts()
         .into_iter()
-        .flatten()
-    {
-        if let Some(key) = sc.get("key").and_then(Value::as_str) {
-            ext_shortcuts.push((
-                key.to_string(),
-                sc.get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ));
-        }
-    }
+        .map(|(key, description)| (key, description.unwrap_or_default()))
+        .collect();
     for d in ready
         .get("shortcutDiagnostics")
         .and_then(Value::as_array)
@@ -1343,27 +1336,24 @@ pub async fn run() -> Result<i32> {
         // WP-606: upstream keybinding schema + <agentDir>/keybindings.json.
         // An invalid file is logged (with the valid actions) and the TUI
         // starts on the defaults with the error in the status bar.
-        // WP-608: the slash menu gets the extension commands (ready
-        // payload) and the discovered prompt templates (WP-307).
-        let mut ext_cmds: Vec<crate::tui::commands::Command> = Vec::new();
-        if let Some(arr) = ready.get("commands").and_then(serde_json::Value::as_array) {
-            for c in arr {
-                ext_cmds.push(crate::tui::commands::Command {
-                    name: c
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    description: c
-                        .get("description")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    argument_hint: None,
-                    source: crate::tui::commands::Source::Extension,
-                });
-            }
-        }
+        // WP-608: the slash menu gets the extension commands and the
+        // discovered prompt templates (WP-307). WP-1210 gap fix: the
+        // extension commands come from the runtime's architecture-order
+        // aggregation (core extensions first, then the sidecar, then user
+        // peers) instead of the sidecar's `ready` payload alone — a core
+        // extension's registered commands appear in the `/` menu the same
+        // way a peer's do, and their dispatch goes through `rt.request`
+        // (core-first, in-process).
+        let ext_cmds: Vec<crate::tui::commands::Command> = rt
+            .commands()
+            .into_iter()
+            .map(|(name, description)| crate::tui::commands::Command {
+                name,
+                description: description.unwrap_or_default(),
+                argument_hint: None,
+                source: crate::tui::commands::Source::Extension,
+            })
+            .collect();
         let tui_templates = crate::templates::discover(&agent_dir, &cwd, project_trusted);
         let mut app = crate::tui::TuiApp::with_kb(
             kb,

@@ -898,3 +898,125 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `tui_custom_pane_roundtrip` PTY test (a mid-run sidecar degradation
   under runner load — green on rerun, the test is untouched). CI 7/7
   green (run 46300932318).
+- **L23** (2026-11-29): WP-1210 completeness gap fixes 1–2 (PR #197
+  completeness review, verdict INCOMPLETE). Both gaps fixed on the same
+  branch/PR.
+  1. **Gap 1 — core-ext commands/shortcuts never reached the TUI
+     consumers.** Dispatch was already core-first in `rt.request` (the
+     headless `command`/`shortcut` path worked in-process), but the
+     TUI-facing list was built ONLY from the sidecar's `ready` payload
+     (`ready.commands` → the slash menu's `ext_commands`; `ready.shortcuts`
+     → the keybinding loop's `ext_shortcuts`) — a core extension's
+     registered command/shortcut was invisible in the `/` menu and the
+     shortcut loop (typing it hit "unknown command" / fell through to a
+     built-in binding) even though dispatching it would have worked. Fix:
+     the registry gained `commands()`/`shortcuts()` reads (name order,
+     FAULTED-skip — a faulted extension's keys/commands must be what
+     `command_owner`/`shortcut_owner` would dispatch, ADR 0006 — first
+     source wins a collision, the `flags` pattern); the `BridgeRuntime`
+     gained `commands()`/`shortcuts()` aggregations (architecture order —
+     core extensions → sidecar → user peers, each in its wire order;
+     earlier source wins a name collision, one diagnostic, the
+     `flags`/`model_tools` pattern); and `cli.rs` now builds the TUI's
+     `ext_commands` + `ext_shortcuts` from those runtime reads instead of
+     the `ready` payload alone — so a core-ext command/shortcut reaches
+     the TUI through the SAME consumer path as a peer's, and dispatch of
+     both still goes through `rt.request` (core-first, in-process).
+     Test: `core_ext_command_and_shortcut_reach_the_tui_consumers`
+     (matrix `docs/tests/bridge.md` T-14) — a REAL core-ext stub cdylib
+     (rustc raw ABI, the pi-ext host-test pattern) registering `corecmd`
+     + `Ctrl+Shift+K`, manifest-verified + dlopened through
+     `CoreExtRegistry::load`, against a fake sidecar + fake user peer
+     (the user peer duplicates the sidecar's `peercmd`): asserts the
+     runtime reads = architecture order with the collision dropped, then
+     feeds a `TuiApp` EXACTLY as `cli.rs` does and drives the SAME
+     functions the TUI calls — the slash menu lists all three (core-ext
+     first), `/corecmd` dispatches as `BridgeCommand`, and the core-ext's
+     key (lowercased) dispatches as `BridgeShortcut` before any built-in
+     binding. The fake v6 peer fixture gained `--command`/`--shortcut`
+     (repeated) so a peer's own commands/shortcuts can be exercised.
+     Sub-test while pinning: the first version of the test was FLAKY
+     under the parallel suite — the process-global vtable slot
+     (`install_active`) was being clobbered mid-`load` by a CONCURRENT
+     `CoreExtRegistry::empty` (every other bridge test's `test_core()`
+     placeholder installs into the same slot; its `initing` is `None`, so
+     the in-flight extension's registration calls resolved against it and
+     were silently dropped — `ext_for=None`, `cmds=[]` on the loaded
+     registry). Root fix: `CoreExtRegistry::empty` NO LONGER installs
+     into the slot — an empty registry resolves nothing (`ext_for` finds
+     neither an extension nor an initing one), exactly like an unset
+     slot, so installing it was pure clobber risk (a production
+     placeholder swap must never race the startup `load` either). The
+     flake is gone (10× clean parallel bridge runs).
+     **Flags/events assessment (the reviewer's secondary check):** NOT
+     the same hole, no fix needed. (a) Events: the send gate and fan-out
+     are already core-first (`any_subscribed`/`fan_out`/`fire_forget` ask
+     `self.core()` before the peers; the decision paths run
+     `DecisionSource::Core` first) — a core-ext `on(event)` subscription
+     already drives the same F&F/decision surface as a peer's, and there
+     is no TUI consumer of the event catalog (events are not a typed
+     surface). (b) Flags: `rt.flags()` already aggregates core-ext +
+     peers in architecture order (core-first), but it has NO core
+     consumer yet (the sidecar registers flags on the wire today; the
+     cli/TUI flag surface lands with WP-1208+ per the existing comment)
+     — so there is no "CLI flag surface" for a core-ext flag to be
+     missing from; `get_flag` returns NULL (no occurrence) by default for
+     core-ext exactly as for a peer until that surface exists. Both are
+     recorded as-is in the ABI doc (the new host-side section documents
+     `get_flag`'s default and the flag-surface status).
+  2. **Gap 2 — docs not updated for real-core loading.**
+     `docs/core-extension-abi.md` was untouched by the WP (it still
+     described the host side as "target state, WP-1210" with the test
+     host as the reference implementation). Added: (a) the intro now
+     names the real host side — `pi-ext::host` (`CoreExtRegistry`, the
+     `dlopen` host the core drives) + the core's `CoreExtHost`
+     (`src/coreext.rs`), with the test host re-scoped as the cdylib-side
+     reference/CI dlopen gate; (b) a new **"The host side (the core's
+     loader)"** section — the real-core loading sequence (dir discovery
+     `PI_RUST_CORE_EXT_DIR` → cwd-upward → exe-dir, then the manifest
+     gate, then per-library name-order `dlopen`), the FAULT/sha/
+     apiVersion refusal semantics (never a silent load), the
+     `CoreExtRegistry` read surface + owner lookups (faulted-skip), the
+     `CoreHost` vtable-target contract + threading (calling-thread,
+     block-on-answer for nested tool/dialog), and the `initial_ctx` seed;
+     (c) a **"The packed install layout"** subsection —
+     `core-ext/libpi-ext-<name>.{so,dylib,dll}` + the documented
+     `manifest.json` shape (name/`apiVersion`/sha256 per library, the
+     `lib` prefix on every platform incl. the Windows rename, the
+     release-payload staging per non-musl target + smoke line + musl
+     absent (D18) + `install.sh`); (d) a **"Decision order & the TUI
+     surface"** subsection — the registry is the architecture order's
+     FIRST slot (core → sidecar → user peers) across tools/decisions/F&F/
+     routed requests/providers/flags, the earlier-source-wins collision
+     rule, the faulted-contributes-nothing rule, and the TUI consumers
+     (slash menu + shortcut loop fed from the runtime's
+     architecture-order aggregations, core panes on the pane surface);
+     (e) a **"The Rust-only sidecar-skip rule"** subsection documenting
+     the rule AS IMPLEMENTED in `src/cli.rs` — NO TS extension discovered
+     + Rust-native work present (a Rust user peer or packed `core-ext/`
+     libraries) → NO Node process; what STILL forces a spawn (any TS
+     extension, or a run with no Rust-native work so the sidecar's js/ts
+     built-ins keep working); the pre-scan is file-based (the dev tree's
+     source dirs never trigger it). `docs/architecture.md` aligned: the
+     "Extension runtime — target state (…not yet implemented)" header is
+     now a status-correct section (implemented so far vs. remaining
+     ports); the core-ext bullets now name `pi-ext::host`/`CoreExtHost`,
+     the refusal semantics, the FIRST-slot + TUI-surface rule, and the
+     sidecar-skip rule (with a link to the ABI section); the user-Rust
+     "runtime half is implemented … discovery+v7 land in WP-1208" line is
+     updated to implemented (WP-1207/1208); and the "Release & install"
+     section now states `core-ext/` ships in the payload (hello today)
+     with the smoke assertion. Drift-guard (WP-1206 discipline): the new
+     documented `manifest.json` shape is pinned by
+     `documented_manifest_shape_parses_and_rejects_drift` (matrix
+     `docs/tests/pi-ext-host.md` T-09) — the documented example parses
+     against the loader's strict `Manifest` deserialization, and an
+     unknown field / missing `sha256` / missing `extensions` array each
+     reject the WHOLE manifest (a drifted generator refuses loudly, never
+     a silent unverified load).
+  Tests: new T-14 (bridge) + T-09 (pi-ext host) pin the fixes. Full
+  workspace `cargo test` green (582 passed / 0 failed — the 580 baseline +
+  the 2 new tests), `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors / no new warnings (the output is
+  exactly the pre-existing set). Delivered on PR #197 (stack #192, on the
+  WP-1209 branch): CI re-run after the gap fixes.
