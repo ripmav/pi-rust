@@ -446,4 +446,5 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   clippy `--all-targets` no warnings. Docs: README architecture,
   `docs/architecture.md` (bridge + user-extension runtime notes),
   test matrix `docs/tests/bridge.md`. E1S3 next: WP-1208
-  (core-owned discovery + protocol v7 + trust).
+  (core-owned discovery + protocol v7 + trust). CI 7/7 green
+  (run 46210393785).
