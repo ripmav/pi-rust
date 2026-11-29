@@ -851,3 +851,44 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   CI 7/7 green (run 46281964344) — the first run that
   actually compiled and tested the hello crate (and `pi-ext`, the
   example) on all three OSes.
+- **L22** (2026-11-29): WP-1210 delivered — core-extension loading in
+  the core (ADR 0006). The in-process core-extension machinery, with ONE
+  FFI boundary owner: the host-side loader (manifest-gated `dlopen`,
+  name-order load, vtable trampolines, the fault boundary) lives in
+  `pi-ext/src/host.rs` (`CoreExtRegistry` + the `CoreHost` trait —
+  `libloading`/`sha2` deps matching the root's versions); the root
+  crate depends on `pi-ext` (`path`) and keeps the core wiring in
+  `src/coreext.rs` (`find_core_ext_dir` mirroring `find_sidecar` with the
+  `PI_RUST_CORE_EXT_DIR` override; `CoreExtHost` — the vtable targets
+  against the real `Core`: MCP forward, TUI dialogs (blocking
+  `ui_request` + `ui_response`), user messages, session entries/name,
+  model/thinking via the extracted shared `set_model_apply` /
+  `set_thinking_level_apply`, nested tool execution, panes). Load order
+  = after config + trust resolution, before the first session event;
+  the registry is the architecture order's FIRST slot (core extensions →
+  sidecar → user peers) in `src/bridge.rs` (the `Owner`/`DecisionSource`
+  enums unify core + peer ownership for tools/commands/shortcuts/
+  providers; `request` routes `command`/`shortcut`/`extension_tool_call`/
+  `provider_stream` in-process; core provider streams pump over an
+  in-process channel; core panes route pane keys in-process). Fault
+  boundary (ADR 0006 both halves): the cdylib catches its own panics →
+  `FAULT_MARKER`, the host's `catch_unwind` backstop; a faulted
+  extension is skipped for the rest of the session, the others continue;
+  sha256 mismatch / missing-invalid manifest / unlisted library / wrong
+  `apiVersion` are refusals (never a silent load). Rust-only rule: no TS
+  extension discovered + Rust-native work present (Rust peers or packed
+  `core-ext/` — the pre-scan is file-based, the dev tree's source dirs
+  never trigger it) → NO Node process spawned (a run without ANY
+  extensions still spawns the sidecar — its built-ins). Release:
+  `release.yml` builds `hello` per non-musl target (`-p hello`), stages
+  `core-ext/libpi-ext-hello.<ext>` + the generated `manifest.json`
+  (name/apiVersion/sha256) into the artifact, and the smoke asserts the
+  `core extension hello loaded` line (musl: absent, the D18 constraint
+  — same as `providers/`); `install.sh`'s whole-tree copy unpacks it
+  (doc'd). Tests: `pi-ext` host unit suite (8 tests, rustc-compiled
+  raw-ABI stubs) + `tests/core_ext.rs` (4 in-core e2e with the REAL
+  hello cdylib: the e2e itself, the no-Node assertion via a marker-file
+  fake node, the faulted-library skip, the sha refusal). Matrices:
+  `docs/tests/core_ext.md`, `docs/tests/pi-ext-host.md`. Full workspace
+  suite green, `cargo fmt` clean, clippy `--workspace --all-targets` 0
+  errors / no new warnings (the output is exactly the pre-existing set).

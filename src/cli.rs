@@ -739,8 +739,26 @@ pub async fn run() -> Result<i32> {
         crate::corelog::line(&format!("[core] extension discovery: {d}"));
     }
 
-    let sidecar = find_sidecar(&cwd)?;
+    // WP-1210: the Rust-only sidecar-skip rule — when NO TS extension is
+    // discovered but Rust-native work exists (Rust user peers or a packed
+    // `core-ext/` dir), the sidecar is not spawned at all (no Node
+    // process). A run without any extensions still spawns the sidecar
+    // (its js/ts built-ins keep working until their own core-native
+    // stories). The pre-scan is file-based: the dev tree's `core-ext/`
+    // source dirs carry no `libpi-ext-*` libraries and never trigger it.
+    let core_ext_dir = crate::coreext::find_core_ext_dir(&cwd);
+    let rust_only = discovery.ts.is_empty()
+        && (!discovery.rust.is_empty()
+            || core_ext_dir
+                .as_ref()
+                .is_some_and(|d| crate::coreext::has_packed_libraries(d)));
+
     let node = std::env::var("PI_RUST_NODE").unwrap_or_else(|_| "node".into());
+    let sidecar = if rust_only {
+        None
+    } else {
+        Some(find_sidecar(&cwd)?)
+    };
     let mut sidecar_args: Vec<String> = Vec::new();
     for d in &ext_dirs {
         // Absolute paths keep the sidecar's extension discovery cwd-independent.
@@ -785,7 +803,10 @@ pub async fn run() -> Result<i32> {
     };
     crate::corelog::line(&format!(
         "[core] spawning sidecar: {node} {}",
-        sidecar.display()
+        sidecar
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(skipped: Rust-only run — no TS extensions)".into())
     ));
 
     // WP-610: the NDJSON-on-stdout contract applies to the default headless
@@ -811,20 +832,36 @@ pub async fn run() -> Result<i32> {
     // protocol: it leaves the core `stopped` (no extensions, built-ins
     // only). The core-native models.json providers and the built-in
     // providers keep working; extension providers are unavailable.
-    let (client, events_rx, sidecar_spawned) =
-        match transport::spawn(&node, &sidecar, &sidecar_args, &cwd, sidecar_stderr).await {
-            Ok((child, tx, rx)) => {
-                let (client, events_rx) = BridgeClient::connect(child, tx, rx);
-                (client, events_rx, true)
+    let (client, events_rx, sidecar_spawned) = match &sidecar {
+        None => {
+            // WP-1210: the Rust-only run — no TS extension means the
+            // sidecar provides nothing; no Node process is spawned (the
+            // sidecar's js/ts built-ins are unavailable on a Rust-only
+            // run until their own core-native stories). The dead client
+            // keeps the existing "sidecar unavailable" protocol path
+            // (ready = Null, decisions resolve to protocol defaults).
+            crate::corelog::line(
+                "[core] Rust-only run (no TS extensions) — sidecar not started; no Node process",
+            );
+            let (client, events_rx) = BridgeClient::dead();
+            (client, events_rx, false)
+        }
+        Some(sidecar) => {
+            match transport::spawn(&node, sidecar, &sidecar_args, &cwd, sidecar_stderr).await {
+                Ok((child, tx, rx)) => {
+                    let (client, events_rx) = BridgeClient::connect(child, tx, rx);
+                    (client, events_rx, true)
+                }
+                Err(e) => {
+                    crate::corelog::line(&format!(
+                        "[core] sidecar spawn failed: {e} — continuing without extensions (bridge stopped)"
+                    ));
+                    let (client, events_rx) = BridgeClient::dead();
+                    (client, events_rx, false)
+                }
             }
-            Err(e) => {
-                crate::corelog::line(&format!(
-                "[core] sidecar spawn failed: {e} — continuing without extensions (bridge stopped)"
-            ));
-                let (client, events_rx) = BridgeClient::dead();
-                (client, events_rx, false)
-            }
-        };
+        }
+    };
     let client = Arc::new(client);
 
     // WP-1208: spawn the discovered Rust peers (one process per extension,
@@ -866,8 +903,16 @@ pub async fn run() -> Result<i32> {
     // agent loop talk to the runtime (fan-out, decision combination,
     // per-peer state), never to a single client. The per-peer pumps are
     // started here and feed the ONE tagged event stream.
-    let (rt, events_rx, sidecar_ready_rx) =
-        crate::bridge::BridgeRuntime::new(client, events_rx, "sidecar".into(), user_peers);
+    let (rt, events_rx, sidecar_ready_rx) = crate::bridge::BridgeRuntime::new(
+        // WP-1210: the placeholder in-core registry — the cli installs the
+        // loaded one (`set_core`) right after the `Core` exists (the
+        // `CoreExtHost` needs it), still before the first session event.
+        crate::coreext::placeholder_registry(),
+        client,
+        events_rx,
+        "sidecar".into(),
+        user_peers,
+    );
     let rt = Arc::new(rt);
 
     // Handshake: init → success response → ready event → state Running.
@@ -935,9 +980,14 @@ pub async fn run() -> Result<i32> {
             "[core] sidecar init failed: {} — continuing without extensions (bridge stopped)",
             r.get("error").and_then(Value::as_str).unwrap_or("?")
         )),
-        Decision::Unavailable => crate::corelog::line(
-            "[core] sidecar init unanswered — continuing without extensions (bridge stopped)",
-        ),
+        Decision::Unavailable => {
+            if sidecar_spawned {
+                crate::corelog::line(
+                    "[core] sidecar init unanswered — continuing without extensions (bridge stopped)",
+                );
+            }
+            // The Rust-only run never spawned the sidecar — no diagnostic.
+        }
     }
 
     // WP-1401/E3S1: the core-native models.json models for the TUI model
@@ -947,6 +997,13 @@ pub async fn run() -> Result<i32> {
     let extra_models = {
         let mut extra = models_json.core_models();
         extra.extend(plugins.all_models());
+        // WP-1210: the core-ext-registered models (the picker lists them;
+        // the runtime serves their streams in-process).
+        extra.extend(
+            rt.ext_models()
+                .values()
+                .filter_map(|m| serde_json::from_value::<crate::registry::Model>(m.clone()).ok()),
+        );
         extra
     };
     let ctx = Arc::new(Core {
@@ -1020,6 +1077,22 @@ pub async fn run() -> Result<i32> {
                 .ok();
         }
     }
+    // WP-1210 (ADR 0006): in-process core extensions — loaded after config
+    // + trust resolution (the discovery above) and BEFORE the first
+    // session event (the event_task is spawned below): every library is
+    // manifest-gated (sha256 + apiVersion), `dlopen`ed in name order, a
+    // faulted one is skipped + logged (the session continues), and the
+    // registry becomes the architecture order's FIRST slot (before the
+    // sidecar and the user peers). No packed `core-ext/` dir = an empty
+    // registry (the dev mode — the repo's core-ext/ source dirs carry no
+    // libraries).
+    {
+        let (core_reg, _core_ext_dir, core_report) = crate::coreext::load_core_exts(&ctx, &cwd);
+        rt.set_core(core_reg);
+        for line in &core_report {
+            crate::corelog::line(&format!("[core] {line}"));
+        }
+    }
     // WP-1207: one event task for all peers; the runtime's per-peer pumps
     // feed it tagged (peer, line) events.
     tokio::spawn(crate::agent::event_task(
@@ -1028,7 +1101,6 @@ pub async fn run() -> Result<i32> {
         ctx.clone(),
     ));
     tokio::spawn(crate::agent::agent_task(ctx.clone(), msg_rx));
-
     // WP-1401/E3S1: no `ready` (spawn failed, or the sidecar died before
     // the handshake) → null payload; the run continues with built-ins +
     // core-native providers (protocol: `stopped`). Extension-registered
@@ -1061,16 +1133,16 @@ pub async fn run() -> Result<i32> {
         && models_json.provider(&provider_name).is_none()
         && plugins.provider(&provider_name).is_none()
     {
-        if ready.is_null() {
-            anyhow::bail!(
-                "provider {provider_name} is not a built-in or models.json provider, and the sidecar is unavailable (extension-registered providers cannot be verified)"
-            );
-        } else {
-            let ext = crate::agent::parse_providers(&ready);
-            let key = format!("{provider_name}/{}", model_id.as_deref().unwrap_or(""));
-            if !ext.contains_key(&key) {
-                bail!("provider {key} is not a built-in provider and was not registered by an extension (check --extension-dir)");
+        // WP-1210: the verified set is the runtime's ext models — the
+        // sidecar's (from `ready`) AND the in-process core-ext ones.
+        let key = format!("{provider_name}/{}", model_id.as_deref().unwrap_or(""));
+        if !rt.ext_models().contains_key(&key) {
+            if ready.is_null() {
+                anyhow::bail!(
+                    "provider {provider_name} is not a built-in or models.json provider, and the sidecar is unavailable (extension-registered providers cannot be verified)"
+                );
             }
+            bail!("provider {key} is not a built-in provider and was not registered by an extension (check --extension-dir)");
         }
     }
     for e in ready

@@ -410,120 +410,26 @@ pub async fn event_task(
                         ctx.rt.send_to(peer, line);
                     };
                     match (provider, model_id) {
-                        (Some(p), Some(m)) => {
-                            // WP-1401: core-native models.json model — the
-                            // core serves it itself (built-in OpenAI driver,
-                            // D11). E3S2: the sidecar no longer advertises
-                            // models.json providers; the guard also covers
-                            // an extension registering the same provider
-                            // name.
-                            if let Some(owner) = ctx.models_json.owner(&p, &m) {
-                                match crate::models_json::build_driver(owner, &m, &ctx.agent_dir) {
-                                    Ok(drv) => {
-                                        let prev = ctx.model.lock().unwrap().0.clone();
-                                        let model = json!({"id":m,"provider":p});
-                                        ctx.model.lock().unwrap().0 = model.clone();
-                                        ctx.session.set_model(&p, &m);
-                                        *ctx.provider.lock().unwrap() = Some(drv);
-                                        reply(true, json!({"ok":true}));
-                                        if subscribed(&ctx, "model_select") {
-                                            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
-                                        }
-                                    }
-                                    Err(e) => reply(false, json!(format!("cannot switch to {p}/{m}: {e}"))),
-                                }
-                            } else if p == crate::oauth::KIMI_CODING {
-                                // E3S4 (D15): core-owned oauth builtin — the
-                                // native driver, never the bridge (the sidecar
-                                // no longer advertises it; the guard also
-                                // covers a colliding extension registration).
-                                match crate::provider::build_provider(&p, Some(&m), &ctx.agent_dir) {
-                                    Ok(Some(drv)) => {
-                                        let prev = ctx.model.lock().unwrap().0.clone();
-                                        let model = json!({"id":m,"provider":p});
-                                        ctx.model.lock().unwrap().0 = model.clone();
-                                        ctx.session.set_model(&p, &m);
-                                        *ctx.provider.lock().unwrap() = Some(drv);
-                                        reply(true, json!({"ok":true}));
-                                        if subscribed(&ctx, "model_select") {
-                                            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
-                                        }
-                                    }
-                                    Ok(None) => reply(false, json!(format!("provider {p} is not buildable at runtime (v0)"))),
-                                    Err(e) => reply(false, json!(format!("cannot switch to {p}/{m}: {e}"))),
-                                }
-                            } else if let Some(pl) = ctx.plugins.provider(&p).cloned() {
-                                // E4S1: a provider plugin — the core builds
-                                // the plugin driver (never the bridge; the
-                                // guard also covers a colliding extension
-                                // registration).
-                                match ctx.plugins.driver(&pl, Some(&m), &ctx.agent_dir) {
-                                    Ok(drv) => {
-                                        let prev = ctx.model.lock().unwrap().0.clone();
-                                        let model = json!({"id":m,"provider":p});
-                                        ctx.model.lock().unwrap().0 = model.clone();
-                                        ctx.session.set_model(&p, &m);
-                                        *ctx.provider.lock().unwrap() = Some(drv);
-                                        reply(true, json!({"ok":true}));
-                                        if subscribed(&ctx, "model_select") {
-                                            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
-                                        }
-                                    }
-                                    Err(e) => reply(false, json!(format!("cannot switch to {p}/{m}: {e}"))),
-                                }
-                            } else if ctx
-                                .rt
-                                .ext_models()
-                                .contains_key(&format!("{p}/{m}"))
-                            {
-                                // WP-701: extension-registered model — routable via
-                                // the bridge stream; no bundled driver is built.
-                                let prev = ctx.model.lock().unwrap().0.clone();
-                                let model = json!({"id":m,"provider":p});
-                                ctx.model.lock().unwrap().0 = model.clone();
-                                ctx.session.set_model(&p, &m);
-                                reply(true, json!({"ok":true}));
-                                if subscribed(&ctx, "model_select") {
-                                    ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
-                                }
-                            } else if ctx.registry().resolve(&p, &m).is_none() {
-                                reply(false, json!(format!("unknown model {p}/{m}")));
-                            } else {
-                                match crate::provider::build_provider(&p, Some(&m), &ctx.agent_dir) {
-                                    Ok(Some(drv)) => {
-                                        let prev = ctx.model.lock().unwrap().0.clone();
-                                        let model = json!({"id":m,"provider":p});
-                                        ctx.model.lock().unwrap().0 = model.clone();
-                                        ctx.session.set_model(&p, &m);
-                                        *ctx.provider.lock().unwrap() = Some(drv);
-                                        reply(true, json!({"ok":true}));
-                                        if subscribed(&ctx, "model_select") {
-                                            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
-                                        }
-                                    }
-                                    Ok(None) => reply(false, json!(format!("provider {p} is not buildable at runtime (v0)"))),
-                                    Err(e) => reply(false, json!(format!("cannot switch to {p}/{m}: {e}"))),
-                                }
-                            }
-                        }
+                        // WP-1210: the shared cascade (the core-ext
+                        // `set_model` vtable target runs the same one —
+                        // `set_model_apply`).
+                        (Some(p), Some(m)) => match crate::agent::set_model_apply(ctx.as_ref(), &p, &m) {
+                            Ok(()) => reply(true, json!({"ok":true})),
+                            Err(e) => reply(false, json!(e)),
+                        },
                         _ => reply(false, json!("setModel requires provider and modelId")),
                     }
                 }
                 "set_thinking_level_request" => {
                     let id = ev.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                    let level = ev.get("level").and_then(Value::as_str).map(str::to_string);
-                    let prev = ctx.model.lock().unwrap().1.clone().unwrap_or_else(|| "off".into());
-                    ctx.model.lock().unwrap().1 = level.clone();
-                    if let Some(l) = &level {
-                        ctx.session.set_thinking_level(l);
-                    }
+                    // WP-1210: the shared apply (the core-ext
+                    // `set_thinking_level` vtable target runs the same one).
+                    let level = ev.get("level").and_then(Value::as_str);
+                    let ok = crate::agent::set_thinking_level_apply(ctx.as_ref(), level);
                     ctx.rt.send_to(
                         peer,
-                        json!({"id":id,"type":"response","command":"set_thinking_level_request","success":true,"data":{"ok":level.is_some()}}),
+                        json!({"id":id,"type":"response","command":"set_thinking_level_request","success":true,"data":{"ok":ok}}),
                     );
-                    if subscribed(&ctx, "thinking_level_select") {
-                        ctx.rt.fan_out(json!({"type":"set_thinking_level","event":{"type":"thinking_level_select","level":level,"previousLevel":prev}}));
-                    }
                 }
                 "set_theme_request" => {
                     // WP-607: pi.setTheme from an extension. The TUI applies the
@@ -641,6 +547,103 @@ fn ui_default(ctx: &Core, ev: &Value, peer: usize) {
     );
 }
 
+/// WP-406 + WP-1210: the `set_model_request` cascade — core-native
+/// models.json (D11) → core-owned kimi (D15) → provider plugins (E4S1) →
+/// extension-registered models (sidecar OR in-process core-ext —
+/// `rt.ext_models` includes both) → the bundled catalog. On success the
+/// active model, the session and the driver are swapped and the
+/// `model_select` fan-out is sent. Shared by the sidecar's request line
+/// and the core-ext `set_model` vtable target (WP-1210) — one cascade, two
+/// entry points.
+pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Result<(), String> {
+    let switch = |model: Value| {
+        let prev = ctx.model.lock().unwrap().0.clone();
+        ctx.model.lock().unwrap().0 = model.clone();
+        ctx.session.set_model(provider, model_id);
+        if subscribed(ctx, "model_select") {
+            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
+        }
+    };
+    if let Some(owner) = ctx.models_json.owner(provider, model_id) {
+        match crate::models_json::build_driver(owner, model_id, &ctx.agent_dir) {
+            Ok(drv) => {
+                switch(json!({"id":model_id,"provider":provider}));
+                *ctx.provider.lock().unwrap() = Some(drv);
+                Ok(())
+            }
+            Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
+        }
+    } else if provider == crate::oauth::KIMI_CODING {
+        match crate::provider::build_provider(provider, Some(model_id), &ctx.agent_dir) {
+            Ok(Some(drv)) => {
+                switch(json!({"id":model_id,"provider":provider}));
+                *ctx.provider.lock().unwrap() = Some(drv);
+                Ok(())
+            }
+            Ok(None) => Err(format!(
+                "provider {provider} is not buildable at runtime (v0)"
+            )),
+            Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
+        }
+    } else if let Some(pl) = ctx.plugins.provider(provider).cloned() {
+        match ctx.plugins.driver(&pl, Some(model_id), &ctx.agent_dir) {
+            Ok(drv) => {
+                switch(json!({"id":model_id,"provider":provider}));
+                *ctx.provider.lock().unwrap() = Some(drv);
+                Ok(())
+            }
+            Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
+        }
+    } else if ctx
+        .rt
+        .ext_models()
+        .contains_key(&format!("{provider}/{model_id}"))
+    {
+        // Extension-registered model (a sidecar provider or an in-process
+        // core-ext provider — WP-1210): routable through the bridge stream
+        // / in-process pump; no bundled driver is built.
+        switch(json!({"id":model_id,"provider":provider}));
+        Ok(())
+    } else if ctx.registry().resolve(provider, model_id).is_none() {
+        Err(format!("unknown model {provider}/{model_id}"))
+    } else {
+        match crate::provider::build_provider(provider, Some(model_id), &ctx.agent_dir) {
+            Ok(Some(drv)) => {
+                switch(json!({"id":model_id,"provider":provider}));
+                *ctx.provider.lock().unwrap() = Some(drv);
+                Ok(())
+            }
+            Ok(None) => Err(format!(
+                "provider {provider} is not buildable at runtime (v0)"
+            )),
+            Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
+        }
+    }
+}
+
+/// WP-1210: the `set_thinking_level_request` apply (the shared half — the
+/// core-ext `set_thinking_level` vtable target runs the same one): swap
+/// the active thinking level, persist it on the session, fan out
+/// `thinking_level_select`. Returns the reply's `ok` (a `null` level is a
+/// no-op, as before).
+pub(crate) fn set_thinking_level_apply(ctx: &Core, level: Option<&str>) -> bool {
+    let prev = ctx
+        .model
+        .lock()
+        .unwrap()
+        .1
+        .clone()
+        .unwrap_or_else(|| "off".into());
+    ctx.model.lock().unwrap().1 = level.map(str::to_string);
+    if let Some(l) = level {
+        ctx.session.set_thinking_level(l);
+    }
+    if subscribed(ctx, "thinking_level_select") {
+        ctx.rt.fan_out(json!({"type":"set_thinking_level","event":{"type":"thinking_level_select","level":level,"previousLevel":prev}}));
+    }
+    level.is_some()
+}
+
 /// Sidecar→core `tool_call_request` (nested `ctx.executeTool`): execute the
 /// named tool with the normal hooks and answer with the `AgentToolResult`.
 /// The nested result is NOT appended to the main transcript (upstream: nested
@@ -692,8 +695,10 @@ enum ToolFailure {
 
 /// `tool_call` decision (execute with the FINAL returned input) → execute
 /// (built-in locally / extension over the bridge) → `tool_result` decision.
-/// Returns (toolResult message, terminate hint).
-async fn execute_tool_call(
+/// Returns (toolResult message, terminate hint). The `nested_tool` (sidecar
+/// `tool_call_request`) and the core-ext `execute_tool` vtable target
+/// (WP-1210) share it.
+pub(crate) async fn execute_tool_call(
     ctx: &Core,
     call_id: &str,
     name: &str,

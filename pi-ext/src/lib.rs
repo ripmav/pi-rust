@@ -22,6 +22,7 @@
 
 pub mod core;
 pub mod dispatch;
+pub mod host;
 pub mod pi;
 pub mod process;
 pub mod wire;

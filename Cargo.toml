@@ -25,3 +25,7 @@ futures-util = "0.3"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 libloading = "0.9"
+# The core-extension ABI (WP-1210, ADR 0006): the host-side core-ext loader
+# (dlopen, manifest verification, the vtable trampolines) lives in pi-ext —
+# one FFI boundary owner.
+pi-ext = { path = "pi-ext" }

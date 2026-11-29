@@ -5,6 +5,7 @@ mod bridge;
 mod cli;
 mod client;
 mod config;
+mod coreext;
 mod corelog;
 mod discovery;
 mod edit_diff;

@@ -322,7 +322,7 @@ fn state(user_data: *mut c_void) -> Option<&'static CoreState> {
 /// safe — the extension *is* its own process). A tokio task's
 /// `JoinError` carries no payload, so a panicking *factory task*
 /// surfaces with the generic fallback below.
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()
@@ -650,9 +650,9 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
 /// params as `*const u8`, but `CString::as_ptr()` returns `*const c_char`
 /// (`*const i8` on x86_64). The `as *const u8` is a behavior-preserving
 /// byte-pointer reinterpretation (a no-op where `c_char` is already `u8`).
-struct CStr8(CString);
+pub(crate) struct CStr8(CString);
 impl CStr8 {
-    fn as_ptr(&self) -> *const u8 {
+    pub(crate) fn as_ptr(&self) -> *const u8 {
         // The cast is a no-op where `c_char` is already `u8` (aarch64).
         #[allow(clippy::unnecessary_cast)]
         {
@@ -665,13 +665,13 @@ impl CStr8 {
 /// the host must copy during the call. (A JSON payload with an
 /// interior NUL — possible only inside a string — is stripped; host
 /// payloads never carry raw NULs.)
-fn to_cstr(s: &str) -> CStr8 {
+pub(crate) fn to_cstr(s: &str) -> CStr8 {
     CStr8(CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap()))
 }
 
 /// A NUL-terminated UTF-8 string from the host into an owned `String`
 /// (the host copies before the next call — the ownership convention).
-fn read_cstr(p: *const u8) -> String {
+pub(crate) fn read_cstr(p: *const u8) -> String {
     if p.is_null() {
         return String::new();
     }

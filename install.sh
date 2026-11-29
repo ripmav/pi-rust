@@ -2,6 +2,10 @@
 # pi-rust installer: latest (or PI_RUST_VERSION=) release from GitHub.
 # Installs to ~/.local/share/pi-rust, links ~/.local/bin/pi-rust.
 # Requires: bash, curl, tar, node >= 22.19 (the extension sidecar).
+# The artifact's whole tree is copied: pi-rust, sidecar/, upstream/,
+# providers/ (the E4S2 provider plugins) and core-ext/ (the WP-1210 core
+# extensions + manifest.json — absent on the linux-aarch64 musl artifact,
+# D18) — no per-dir unpacking needed.
 set -euo pipefail
 
 repo="ripmav/pi-rust"
