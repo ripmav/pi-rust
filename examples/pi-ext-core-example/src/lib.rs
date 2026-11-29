@@ -3,7 +3,9 @@
 //!
 //! The registered surface (each exercised by the dlopen test host in
 //! `tests/host.rs`):
-//! - tool `echo` — the JSON round-trip (`invoke_tool`),
+//! - tool `echo` — the JSON round-trip (`invoke_tool`), with a
+//!   required `msg` (missing/non-string → an `isError` tool result —
+//!   the reference validation the core-ext ports copy),
 //! - tool `nested` — `execute_tool` into the host's own tool,
 //! - command `info` — the init-time vtable report (`get_flag`,
 //!   `initial_ctx`),
@@ -70,9 +72,13 @@ impl Extension for Example {
             ),
             |input, _ctx| {
                 Box::pin(async move {
-                    Ok(AgentToolResult::text(
-                        input.get("msg").and_then(Value::as_str).unwrap_or_default(),
-                    ))
+                    // A required field is validated, never defaulted
+                    // (the WP-1209 review: the ports copy this shape).
+                    let msg = input
+                        .get("msg")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "echo: missing or non-string 'msg'".to_string())?;
+                    Ok(AgentToolResult::text(msg))
                 })
             },
         ));
@@ -260,10 +266,15 @@ impl Extension for Example {
 /// The ABI entry (v1). `ENTRY_SYMBOL`/`PI_EXT_CORE_API_VERSION` are the
 /// documented constants; this `#[no_mangle]` symbol is what the host
 /// loads.
+///
+/// # Safety
+/// The host must pass a NULL or valid `PiCoreApi` it keeps valid for the
+/// init call (the `pi_ext::core::init` contract).
 #[no_mangle]
-pub extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
+pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
     debug_assert_eq!(PI_EXT_CORE_API_VERSION, 1);
     let _ = ENTRY_SYMBOL;
+    // SAFETY: the caller's contract (see the `# Safety` section).
     pi_ext::core::init(
         api,
         Example {

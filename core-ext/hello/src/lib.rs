@@ -5,7 +5,11 @@
 //! - tool `hello`, label `Hello`, description `A simple greeting tool`,
 //! - parameters: an object with one required `name: string`
 //!   (`description: "Name to greet"`),
-//! - result: one text block `Hello, <name>!` + `details: { greeted: <name> }`.
+//! - result: one text block `Hello, <name>!` + `details: { greeted: <name> }`;
+//!   a missing/non-string `name` is an `isError` tool result with the
+//!   message `hello: missing or non-string 'name'` (the upstream
+//!   in-process core rejects it — zod required; the in-process error
+//!   convention).
 //!
 //! The smallest end-to-end proof of the core chain (cdylib → `pi-ext`
 //! core target → dlopen); the dlopen test host in `tests/host.rs` runs
@@ -40,10 +44,13 @@ impl Extension for Hello {
                 ),
                 |input, _ctx| {
                     Box::pin(async move {
+                        // The upstream original rejects a missing/
+                        // non-string `name` (zod required) — greeting
+                        // nobody is not a success.
                         let name = input
                             .get("name")
                             .and_then(Value::as_str)
-                            .unwrap_or_default();
+                            .ok_or_else(|| "hello: missing or non-string 'name'".to_string())?;
                         Ok(AgentToolResult {
                             content: vec![ContentBlock::Text {
                                 text: format!("Hello, {name}!"),
@@ -64,8 +71,13 @@ impl Extension for Hello {
 }
 
 /// The ABI entry (v1).
+///
+/// # Safety
+/// The host must pass a NULL or valid `PiCoreApi` it keeps valid for the
+/// init call (the `pi_ext::core::init` contract).
 #[no_mangle]
-pub extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
+pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
     debug_assert_eq!(PI_EXT_CORE_API_VERSION, 1);
+    // SAFETY: the caller's contract (see the `# Safety` section).
     pi_ext::core::init(api, Hello)
 }

@@ -11,7 +11,7 @@
 //! with WP-1210).
 //!
 //! The host surface is the minimal one `hello` uses (tool registration
-//! + the callback install); every other vtable slot is a no-op — a
+//! and the callback install); every other vtable slot is a no-op — a
 //! call into one is a host bug for this test.
 
 use libloading::{Library, Symbol};
@@ -219,7 +219,6 @@ fn dlopen_host_drives_the_hello_extension() {
         .callbacks
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
         .expect("install_callbacks");
     let ud = HOST.user_data.load(Ordering::Acquire);
     assert!(!ud.is_null());
@@ -238,6 +237,34 @@ fn dlopen_host_drives_the_hello_extension() {
         json!({
             "content": [{ "type": "text", "text": "Hello, bridge!" }],
             "details": { "greeted": "bridge" }
+        })
+    );
+
+    // The validation error path (the upstream original rejects a
+    // missing `name` — the port must not greet nobody): an `isError`
+    // tool result (the in-process error convention), and the
+    // extension survives the error call.
+    let r = (cbs.invoke_tool)(ud, cstr("hello").as_ptr(), cstr("{}").as_ptr());
+    let v: Value = serde_json::from_str(&read(r)).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "content": [{ "type": "text", "text": "hello: missing or non-string 'name'" }],
+            "isError": true
+        })
+    );
+    // Still alive: the happy call works again.
+    let r = (cbs.invoke_tool)(
+        ud,
+        cstr("hello").as_ptr(),
+        cstr(&json!({ "name": "again" }).to_string()).as_ptr(),
+    );
+    let v: Value = serde_json::from_str(&read(r)).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "content": [{ "type": "text", "text": "Hello, again!" }],
+            "details": { "greeted": "again" }
         })
     );
 

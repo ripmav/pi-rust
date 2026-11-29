@@ -455,7 +455,6 @@ fn dlopen_host_drives_the_example_extension() {
         .callbacks
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
         .expect("install_callbacks");
     let ud = HOST.user_data.load(Ordering::Acquire);
     assert!(!ud.is_null());
@@ -480,6 +479,20 @@ fn dlopen_host_drives_the_example_extension() {
     .expect("invoke_tool echo");
     let v: Value = serde_json::from_str(&read(r)).unwrap();
     assert_eq!(v["content"][0]["text"], "hi");
+
+    // invoke_tool: a missing `msg` is an `isError` tool result (the
+    // echo handler validates — the reference shape for the core-ext
+    // ports).
+    let r = guarded(|| (cbs.invoke_tool)(ud, cstr("echo").as_ptr(), cstr("{}").as_ptr()))
+        .expect("invoke_tool echo invalid input");
+    let v: Value = serde_json::from_str(&read(r)).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "content": [{ "type": "text", "text": "echo: missing or non-string 'msg'" }],
+            "isError": true
+        })
+    );
 
     // invoke_tool → the host-side execute_tool (the host answers
     // `hosttool` with its own result).
@@ -690,7 +703,6 @@ fn dlopen_host_drives_the_example_extension() {
         .callbacks
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
         .expect("install_callbacks (re-init)");
     let ud2 = HOST.user_data.load(Ordering::Acquire);
     let (api_v3, seed_c) = vtable(PI_EXT_CORE_API_VERSION + 2, &seed);
