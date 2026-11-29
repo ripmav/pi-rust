@@ -65,8 +65,7 @@ pub struct Peer {
     /// `ready.shortcuts`: (lowercased key, entry) in wire order.
     #[allow(dead_code)] // read by the in-core slot (WP-1210) / CLI surface (WP-1208+)
     shortcuts: Mutex<Vec<(String, Value)>>,
-    /// `ready.flags`.
-    #[allow(dead_code)] // read by the in-core slot (WP-1210) / CLI surface (WP-1208+)
+    /// `ready.flags` (aggregated by [`BridgeRuntime::flags`]).
     flags: Mutex<Vec<Value>>,
     /// Extension-registered provider models keyed `provider/id`.
     providers: Mutex<std::collections::BTreeMap<String, Value>>,
@@ -111,8 +110,12 @@ impl Peer {
         self.client.state() == State::Running
     }
 
-    /// The one-time `Running` → Degraded/Stopped log (peer #0 keeps the
-    /// `BridgeClient`'s own sidecar line).
+    /// The one-time `Running` → `Degraded` log (peer #0 keeps the
+    /// `BridgeClient`'s own sidecar line). `Stopped` = never reached
+    /// `Running` (spawn/handshake failed) or shut down — no DEGRADED line:
+    /// the sidecar-specific pre-Running path stays as before the refactor
+    /// ("bridge stopped"; the handshake wait already logged the unavailable
+    /// peer, and its exit code is never read — see `shutdown`).
     fn note_state_change(&self) {
         if !self
             .state_logged
@@ -122,8 +125,10 @@ impl Peer {
             return;
         }
         let s = self.client.state();
-        if s == State::Running {
-            self.state_logged.store(false, Ordering::SeqCst); // not a transition yet
+        if s != State::Degraded {
+            // Not the transition yet (Running) or not a degrade at all
+            // (Stopped, pre-Running or shut down) — keep the one-shot slot.
+            self.state_logged.store(false, Ordering::SeqCst);
             return;
         }
         crate::corelog::line(&format!(
@@ -529,6 +534,41 @@ impl BridgeRuntime {
         for p in &self.peers {
             for (k, v) in p.providers.lock().unwrap().iter() {
                 out.entry(k.clone()).or_insert(v.clone());
+            }
+        }
+        out
+    }
+
+    /// The aggregated extension-registered flags (the sixth category of the
+    /// WP-1207 scope): the peers' `ready.flags` in architecture order
+    /// (sidecar → user peers, each in its wire order). A flag-name
+    /// collision: the EARLIER source wins, the later one is dropped +
+    /// logged once (the tool-collision rule's direction). Like
+    /// `ext_models`, this is the peer set's registered state (no liveness
+    /// filter). No core consumer yet (the sidecar registers flags on the
+    /// wire today; the cli/TUI surface lands with WP-1208+) — the WP-1207
+    /// tests drive it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn flags(&self) -> Vec<Value> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for p in &self.peers {
+            let flags = p.flags.lock().unwrap();
+            for f in flags.iter() {
+                let Some(name) = f.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !seen.insert(name.to_string()) {
+                    let key = (format!("flag:{name}"), p.path.clone());
+                    if self.collisions.lock().unwrap().insert(key) {
+                        crate::corelog::line(&format!(
+                            "[core] flag collision: '{name}' from {} dropped (an earlier source owns it)",
+                            p.path
+                        ));
+                    }
+                    continue;
+                }
+                out.push(f.clone());
             }
         }
         out
@@ -996,34 +1036,53 @@ impl BridgeRuntime {
     /// Clean shutdown of ALL peers (the cli's exit path). The sidecar's
     /// semantics are byte-identical to the 1:1 client's: `session_shutdown`
     /// to a running sidecar, mark stopped, wait 10 s, record a non-zero
-    /// exit (or the hang) in `fail`. User peers get the same handshake but
-    /// their exit never touches `fail` (crash isolation — the run's code
-    /// reflects the sidecar only); a user peer still running after its wait
-    /// is killed (no respawn).
+    /// exit (or the hang) in `fail` — and the exit code is waited for and
+    /// checked ONLY when the sidecar reached `Running` (the old cli's exact
+    /// gate). A sidecar that died mid-handshake (state Stopped) never gets
+    /// its exit code read: the run continues with built-ins and the process
+    /// exits 0 (WP-1401/E3S1); a mid-run crash still exits 3 via
+    /// `degraded_seen`. User peers get the same handshake but their exit
+    /// never touches `fail` (crash isolation — the run's code reflects the
+    /// sidecar only); a user peer still running after its wait is killed
+    /// (no respawn).
     pub async fn shutdown(&self, fail: &Mutex<Option<String>>) {
         for (i, p) in self.peers.iter().enumerate() {
-            if p.client.state() == State::Running {
+            let running = p.client.state() == State::Running;
+            if running {
                 p.client.fire(json!({"type":"session_shutdown","event":{"type":"session_shutdown","reason":"quit"}}));
             }
             p.client.set_stopped();
-            let wait = if i == 0 {
+            if i == 0 {
                 // Sidecar: the original 10 s budget (its exit code is part
-                // of the run's outcome).
-                Duration::from_secs(10)
-            } else {
-                Duration::from_secs(5)
-            };
-            let code = match tokio::time::timeout(wait, p.client.wait_exited()).await {
-                Ok(c) => c,
-                Err(_) => {
-                    if i == 0 {
+                // of the run's outcome) — pre-Running peers skip the wait
+                // entirely (the exact old behavior).
+                if !running {
+                    continue;
+                }
+                match tokio::time::timeout(Duration::from_secs(10), p.client.wait_exited()).await {
+                    Ok(Some(0)) => {}
+                    Ok(Some(c)) => {
+                        fail.lock()
+                            .unwrap()
+                            .get_or_insert(format!("sidecar exited with {c} during shutdown"));
+                    }
+                    Ok(None) => unreachable!("wait_exited resolves only on exit"),
+                    Err(_) => {
                         crate::corelog::line(
                             "[core] sidecar did not exit 10s after session_shutdown",
                         );
                         fail.lock()
                             .unwrap()
                             .get_or_insert("sidecar did not exit after session_shutdown".into());
-                    } else {
+                    }
+                }
+                continue;
+            }
+            // User peers: the exit never touches `fail`.
+            let code =
+                match tokio::time::timeout(Duration::from_secs(5), p.client.wait_exited()).await {
+                    Ok(c) => c,
+                    Err(_) => {
                         crate::corelog::line(&format!(
                             "[core] peer did not exit after session_shutdown ({}); killing",
                             p.path
@@ -1031,25 +1090,16 @@ impl BridgeRuntime {
                         if let Err(e) = p.client.child_kill().await {
                             crate::corelog::line(&format!("[core] killing peer {}: {e}", p.path));
                         }
+                        continue;
                     }
-                    continue;
-                }
-            };
-            match (i == 0, code) {
-                (true, Some(0)) => {}
-                (true, Some(c)) => {
-                    fail.lock()
-                        .unwrap()
-                        .get_or_insert(format!("sidecar exited with {c} during shutdown"));
-                }
-                (true, None) => {}
-                (false, Some(c)) if c != 0 => {
+                };
+            if let Some(c) = code {
+                if c != 0 {
                     crate::corelog::line(&format!(
                         "[core] peer exited with {} (run outcome unaffected)",
                         p.path
                     ));
                 }
-                (false, _) => {}
             }
         }
     }
@@ -1105,16 +1155,15 @@ mod tests {
         manifest: &std::path::Path,
         cwd: &std::path::Path,
         name: &str,
-        tool: &str,
+        tool: Option<&str>,
         extra: &[&str],
     ) -> (Arc<BridgeClient>, mpsc::UnboundedReceiver<Value>, String) {
         let script = manifest.join("tests/fixtures/fake-v6-peer.mjs");
-        let mut args = vec![
-            "--name".into(),
-            name.to_string(),
-            "--tool".into(),
-            tool.to_string(),
-        ];
+        let mut args = vec!["--name".into(), name.to_string()];
+        if let Some(t) = tool {
+            args.push("--tool".into());
+            args.push(t.to_string());
+        }
         for a in extra {
             args.push(a.to_string());
         }
@@ -1179,9 +1228,9 @@ mod tests {
         // Peers #1/#2: fake v6 peers (Rust extension subprocess stand-ins),
         // both touching the tool_call input so the thread is observable.
         let (c1, ev1, p1) =
-            spawn_fake_peer(manifest, &tmp, "alpha", "alpha_tool", &["--touch"]).await;
+            spawn_fake_peer(manifest, &tmp, "alpha", Some("alpha_tool"), &["--touch"]).await;
         let (c2, ev2, p2) =
-            spawn_fake_peer(manifest, &tmp, "beta", "beta_tool", &["--touch"]).await;
+            spawn_fake_peer(manifest, &tmp, "beta", Some("beta_tool"), &["--touch"]).await;
 
         let (rt, events, sidecar_ready_rx) = BridgeRuntime::new(
             Arc::new(c0),
@@ -1343,8 +1392,10 @@ mod tests {
         // No sidecar here: the sidecar slot is the dead client (a spawn
         // failure is a legal state — the run continues with the peers).
         let (dead, ev) = BridgeClient::dead();
-        let (c1, ev1, p1) = spawn_fake_peer(manifest, &tmp, "alpha", "shared", &["--block"]).await;
-        let (c2, ev2, p2) = spawn_fake_peer(manifest, &tmp, "beta", "shared", &["--touch"]).await;
+        let (c1, ev1, p1) =
+            spawn_fake_peer(manifest, &tmp, "alpha", Some("shared"), &["--block"]).await;
+        let (c2, ev2, p2) =
+            spawn_fake_peer(manifest, &tmp, "beta", Some("shared"), &["--touch"]).await;
         let (rt, events, _sidecar_ready) = BridgeRuntime::new(
             Arc::new(dead),
             ev,
@@ -1385,6 +1436,167 @@ mod tests {
         let tools = rt.model_tools();
         assert_eq!(tools.len(), 1, "collision merge: {tools:?}");
         assert_eq!(tools[0].get("name").and_then(Value::as_str), Some("shared"));
+
+        let fail: Mutex<Option<String>> = Mutex::new(None);
+        rt.shutdown(&fail).await;
+        assert!(
+            fail.lock().unwrap().is_none(),
+            "shutdown: {:?}",
+            fail.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Completeness-gap fix 1 (sidecar exit-code edge): the sidecar (peer
+    /// #0) exits non-zero MID-HANDSHAKE — after answering `init`, before
+    /// `ready`, so it never reaches `Running`. The pre-WP-1207 (1:1 cli)
+    /// semantics, pinned: the run continues with built-ins and the exit
+    /// code is NEVER read (no `fail` recorded, no degraded flag) → the
+    /// process exits 0, not 2. (A sidecar that reached `Running` still
+    /// gets the exit-code check; a mid-run crash still exits 3 via
+    /// `degraded_seen`.)
+    #[tokio::test]
+    async fn sidecar_dies_mid_handshake_exit_code_unchanged() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1207c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let node = std::env::var("PI_RUST_NODE").unwrap_or_else(|_| "node".into());
+        // The "sidecar" here is the fake v6 peer in the sidecar slot, dying
+        // mid-handshake with exit code 7.
+        let (child, tx, rx) = crate::transport::spawn_cmd(
+            std::path::Path::new(&node),
+            &[
+                manifest
+                    .join("tests/fixtures/fake-v6-peer.mjs")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--name".into(),
+                "dying".into(),
+                "--die-after-init".into(),
+                "7".into(),
+            ],
+            &tmp,
+            Stdio::null(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("spawning dying sidecar: {e}"));
+        let (c0, ev0) = BridgeClient::connect(child, tx, rx);
+        let (rt, events, _sidecar_ready) =
+            BridgeRuntime::new(Arc::new(c0), ev0, "sidecar".into(), Vec::new());
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+
+        // Handshake: init is answered, then the sidecar exits 7 before
+        // `ready` — it never reaches `Running`.
+        let resp = rt
+            .sidecar_client()
+            .request_init("init", init_payload())
+            .await;
+        assert!(
+            matches!(resp, Decision::Response(r) if r.get("success") == Some(&json!(true))),
+            "dying sidecar init failed"
+        );
+        assert_eq!(
+            rt.sidecar_client().wait_exited().await,
+            Some(7),
+            "dying sidecar must exit 7"
+        );
+        // Never reached `Running` (no `ready`) → Stopped, not Degraded.
+        assert_eq!(rt.sidecar_client().state(), State::Stopped);
+        assert!(
+            !rt.sidecar_degraded_seen(),
+            "a pre-Running death is not a mid-run degrade"
+        );
+
+        // THE PIN: the pre-Running exit code is NOT a run failure (the 1:1
+        // client's exact gate: the exit code is only waited for and checked
+        // when the bridge reached `Running`). Run outcome: no `fail`, no
+        // degraded → the process exits 0.
+        let fail: Mutex<Option<String>> = Mutex::new(None);
+        rt.shutdown(&fail).await;
+        assert!(
+            fail.lock().unwrap().is_none(),
+            "sidecar death mid-handshake must not record a failure: {:?}",
+            fail.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Completeness-gap fix 2 (flags aggregation): `flags()` aggregates the
+    /// peers' `ready.flags` in architecture order (sidecar slot → user
+    /// peers in path order, each in its wire order); a flag-name collision:
+    /// the EARLIER source wins, the later one is dropped (the
+    /// tool-collision rule's direction). Declared types survive the wire.
+    #[tokio::test]
+    async fn flags_aggregated_architecture_order_collision_earlier_wins() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1207d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Dead sidecar slot (spawn failure) + two flag-only peers, both
+        // registering the flag name "shared" (alpha first in path order).
+        let (dead, ev) = BridgeClient::dead();
+        let (c1, ev1, p1) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "alpha",
+            None,
+            &[
+                "--flag",
+                "shared:string:warn",
+                "--flag",
+                "alpha-only:boolean:true",
+            ],
+        )
+        .await;
+        let (c2, ev2, p2) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "beta",
+            None,
+            &[
+                "--flag",
+                "shared:string:strict",
+                "--flag",
+                "beta-only:number:3",
+            ],
+        )
+        .await;
+        let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            vec![(c1.clone(), ev1, p1), (c2.clone(), ev2, p2)],
+        );
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+        let _ = tokio::join!(async { init_peer(&rt, 1).await }, async {
+            init_peer(&rt, 2).await
+        });
+
+        let flags = rt.flags();
+        let names: Vec<&str> = flags
+            .iter()
+            .filter_map(|f| f.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["shared", "alpha-only", "beta-only"],
+            "architecture order, beta's duplicate dropped: {names:?}"
+        );
+        // Collision direction: alpha (the earlier source) wins `shared`.
+        let shared = &flags[0];
+        assert_eq!(
+            shared.get("default"),
+            Some(&json!("warn")),
+            "earlier source wins: {shared}"
+        );
+        // Types survive the wire (the fixture coerces per declared type).
+        assert_eq!(flags[1].get("default"), Some(&json!(true)));
+        assert_eq!(flags[2].get("default"), Some(&json!(3)));
+        assert_eq!(flags[2].get("extensionPath"), Some(&json!("beta")));
 
         let fail: Mutex<Option<String>> = Mutex::new(None);
         rt.shutdown(&fail).await;

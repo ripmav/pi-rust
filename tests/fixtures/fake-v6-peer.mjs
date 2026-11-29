@@ -6,13 +6,17 @@
  *
  * Usage:
  *   node fake-v6-peer.mjs --name <id> [--tool <name>] [--tool-output <text>]
- *     [--events <csv>] [--block] [--touch]
+ *     [--events <csv>] [--block] [--touch] [--flag <name:type:default>]
+ *     [--die-after-init <code>]
  *
- * --tool         register one tool in `ready.tools` (repeated flag = more)
- * --tool-output  the text result of `extension_tool_call` for our tools
- * --events       subscribed events (default: the decision events)
- * --block        answer `tool_call` with { result: { block: true } }
- * --touch        answer `tool_call` with input + `<name>-touched: true`
+ * --tool             register one tool in `ready.tools` (repeated flag = more)
+ * --tool-output      the text result of `extension_tool_call` for our tools
+ * --events           subscribed events (default: the decision events)
+ * --block            answer `tool_call` with { result: { block: true } }
+ * --touch            answer `tool_call` with input + `<name>-touched: true`
+ * --flag             register a flag in `ready.flags` (repeated flag = more)
+ * --die-after-init   answer `init`, then exit <code> before `ready` (a
+ *                    mid-handshake death — the pre-Running exit-code edge)
  *
  * `session_shutdown` (or stdin EOF) exits 0. All logs go to stderr.
  */
@@ -40,6 +44,19 @@ const events = (opt("--events") ??
 	.filter(Boolean);
 const block = flag("--block");
 const touch = flag("--touch");
+const dieAfterInit =
+opt("--die-after-init") !== undefined ? Number(opt("--die-after-init")) : null;
+const flags = [];
+for (let i = 0; i < args.length; i++) {
+	if (args[i] === "--flag") {
+		const f = args[++i];
+		if (!f) continue;
+		const [fn, type, raw] = f.split(":");
+		const def =
+			type === "boolean" ? raw === "true" : type === "number" ? Number(raw) : raw;
+		flags.push({ name: fn, type, default: def, extensionPath: name });
+	}
+}
 
 const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
@@ -65,6 +82,19 @@ for await (const raw of readline.createInterface({ input: process.stdin })) {
 	switch (type) {
 		case "init": {
 			respond("init", { apiVersion: 0 });
+			if (dieAfterInit !== null) {
+				// Flush the init response, then exit <code> before `ready`
+				// (a direct process.exit would truncate the unflushed pipe
+				// write and the core would see a silent death, not a
+				// mid-handshake one).
+				process.stdout.write("", () => {
+					console.error(
+						`[fake-v6-peer ${name}] --die-after-init; exiting ${dieAfterInit} before ready`
+					);
+					process.exit(dieAfterInit);
+				});
+				break;
+			}
 			send({
 				type: "ready",
 				protocolVersion: 6,
@@ -79,7 +109,7 @@ for await (const raw of readline.createInterface({ input: process.stdin })) {
 				activeTools: [...tools],
 				commands: [],
 				shortcuts: [],
-				flags: [],
+				flags,
 				providers: [],
 				events,
 			});

@@ -448,3 +448,56 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   test matrix `docs/tests/bridge.md`. E1S3 next: WP-1208
   (core-owned discovery + protocol v7 + trust). CI 7/7 green
   (run 46210393785).
+- **L15** (2026-11-29): PR #194 completeness-review gap fixes 1–2
+  (same branch — the completeness review verdict was INCOMPLETE with two
+  minor gaps; both fixed, no scope added):
+  1. **Sidecar exit-code edge (minor):** a sidecar (peer #0) exiting
+     non-zero BEFORE reaching `Running` (dies mid-handshake) — the old
+     1:1 cli (pre-WP-1207, verified against
+     `origin/feat/wp-1206-pi-ext-core-target:src/cli.rs`) waited for and
+     checked the sidecar exit code ONLY when `state == Running`; a
+     pre-Running death never had its exit code read: the run continues
+     with built-ins, `degraded_seen` stays false (degrade fires only
+     Running→Degraded), the process exits 0 (the one specific error of
+     that path — a non-built-in provider with the sidecar unavailable —
+     bails at startup and is unchanged). `BridgeRuntime::shutdown`
+     instead waited for the sidecar exit unconditionally and recorded the
+     non-zero code in `fail` → exit 2/1. Fix in `src/bridge.rs`: the
+     sidecar branch now skips the wait + code check entirely unless the
+     state was `Running` (the old cli's exact gate — byte-identical
+     arms, including the `unreachable!` and the 10 s hang message); and
+     `note_state_change` no longer logs the misleading "bridge peer
+     DEGRADED" line for a peer that never reached `Running` (Stopped =
+     "bridge stopped", as before the refactor; the one-shot slot is
+     released so a later real Running→Degraded transition still logs).
+     Pinned by `sidecar_dies_mid_handshake_exit_code_unchanged`
+     (fixture `fake-v6-peer.mjs` gains `--die-after-init <code>`:
+     answers `init`, flushes, exits `<code>` before `ready` — exit 7 in
+     the test; asserts `Stopped` not `Degraded`, no `degraded_seen`,
+     `shutdown` records no failure).
+  2. **Flags aggregation (trivial):** scope bullet 3 names flags among
+     the six aggregated categories, but the runtime only had per-peer
+     storage (`flags: Mutex<Vec<Value>>`, dead code — never read). Fix in
+     `src/bridge.rs`: a `BridgeRuntime::flags()` aggregator in the same
+     shape as the other categories — architecture order (sidecar → user
+     peers, per-peer wire order); a flag-name collision: the EARLIER
+     source wins, the later one is dropped + logged once (the
+     tool-collision rule's direction, sharing the collision-once set);
+     like `ext_models` it is the peer set's registered state (no
+     liveness filter). The `flags` field's `dead_code` allow is gone.
+     Consumer check: the core has NO flag consumer yet (no `--flag` CLI
+     option, no `get_flag`, no TUI/RPC surface) — the sidecar registers
+     flags on the wire today (`ready.flags`), but nothing in the Rust
+     core reads them; `flags()` is therefore test-driven (the same
+     `cfg_attr(not(test), allow(dead_code))` convention as
+     `peer_client`/`take_peer_ready_rx`) and noted in the PR body; the
+     surface lands with WP-1208+. Fixture `fake-v6-peer.mjs` gains
+     `--flag <name:type:default>` (repeatable; boolean/number defaults
+     coerced, `extensionPath` = the peer name). Pinned by
+     `flags_aggregated_architecture_order_collision_earlier_wins`
+     (dead sidecar slot + two flag-only peers; asserts the order, the
+     earlier-source-wins collision direction, and type survival).
+  Docs: test matrix `docs/tests/bridge.md` (T-07/T-08 + fixture options).
+  Full workspace `cargo test` green (539 tests; the sidecar e2e harness
+  is the regression net), `cargo fmt` clean, clippy `--all-targets` no
+  warnings (the `flags` dead_code is gone).
