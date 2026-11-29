@@ -610,4 +610,10 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `docs/tests/bridge.md` (T-09–T-13 + fixture options).
   Full workspace `cargo test` green (544 tests = 539 + 5 new; the sidecar
   e2e harness is the regression net for the n=1 reduction), `cargo fmt`
-  clean, clippy `--all-targets` no warnings.
+  clean, clippy `--all-targets` no warnings. CI 7/7 green
+  (run 46230325976; the first run's only failure was the bug-fix-2 test
+  on windows — a kill is a signal death on unix but a non-zero exit on
+  windows (std `TerminateProcess(handle, 1)`), so the test was made
+  platform-portable: cross-platform pins = no panic, no 10 s hang, death
+  recorded (degraded OR failure, never a clean exit, never the hang
+  message) + the exact unix degraded rule under `#[cfg(unix)]`).
