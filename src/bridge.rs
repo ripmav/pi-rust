@@ -111,30 +111,35 @@ impl Peer {
     }
 
     /// The one-time `Running` → `Degraded` log (peer #0 keeps the
-    /// `BridgeClient`'s own sidecar line). `Stopped` = never reached
-    /// `Running` (spawn/handshake failed) or shut down — no DEGRADED line:
-    /// the sidecar-specific pre-Running path stays as before the refactor
-    /// ("bridge stopped"; the handshake wait already logged the unavailable
-    /// peer, and its exit code is never read — see `shutdown`).
+    /// `BridgeClient`'s own sidecar line). Gated on the TRANSITION FACT
+    /// (`degraded_seen` — set exactly once, on Running→Degraded), not on
+    /// the CURRENT state: a peer that degraded and then got `Stopped`
+    /// (shutdown) before any observer ran still logs its one line (bug fix:
+    /// the state check swallowed the diagnostic on that double transition),
+    /// while a peer that never reached `Running` (spawn/handshake failed —
+    /// `Stopped`, or shut down clean) never degrades and never logs ("bridge
+    /// stopped", as before the refactor). The `state_logged` CAS makes the
+    /// line exactly once no matter how many call sites (fan-out, tool-set
+    /// reads, decision loops, shutdown) observe the transition.
     fn note_state_change(&self) {
         if !self
             .state_logged
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return;
+            if !self.client.degraded_seen() {
+                // No Running→Degraded transition yet — release the one-shot
+                // slot so a later transition still logs.
+                self.state_logged.store(false, Ordering::SeqCst);
+                return;
+            }
+            crate::corelog::line(&format!(
+                "[core] bridge peer DEGRADED: {} — its tools are dropped, its decisions resolve to protocol defaults; the other peers continue (no respawn)",
+                self.path
+            ));
         }
-        let s = self.client.state();
-        if s != State::Degraded {
-            // Not the transition yet (Running) or not a degrade at all
-            // (Stopped, pre-Running or shut down) — keep the one-shot slot.
-            self.state_logged.store(false, Ordering::SeqCst);
-            return;
-        }
-        crate::corelog::line(&format!(
-            "[core] bridge peer DEGRADED: {} — its tools are dropped, its decisions resolve to protocol defaults; the other peers continue (no respawn)",
-            self.path
-        ));
+        // Slot already taken: an earlier or concurrent observer handled the
+        // transition (logged it, or released the slot) — no second line.
     }
 
     fn has_tool(&self, name: &str) -> bool {
@@ -276,6 +281,13 @@ pub struct BridgeRuntime {
     ui_routes: Mutex<HashMap<String, usize>>,
     /// Pane id → origin peer (the TUI's pane_key goes back to the opener).
     pane_routes: Mutex<HashMap<String, usize>>,
+    /// The session has started (the cli marks it at the startup
+    /// `session_start` fan-out point, sidecar available or not). A peer
+    /// whose `ready` arrives AFTER this got the late-handshake catch-up in
+    /// `on_ready` (a `session_start` resend — the startup fan-out already
+    /// happened, so without it the peer's handlers would run half-
+    /// initialized: no session context).
+    session_started: AtomicBool,
 }
 
 impl BridgeRuntime {
@@ -318,10 +330,20 @@ impl BridgeRuntime {
                 collisions: Mutex::new(HashSet::new()),
                 ui_routes: Mutex::new(HashMap::new()),
                 pane_routes: Mutex::new(HashMap::new()),
+                session_started: AtomicBool::new(false),
             },
             events,
             ready_rx,
         )
+    }
+
+    /// The session has started (the cli marks it once the startup
+    /// `session_start` fan-out point is passed — sidecar available or not).
+    /// A peer whose `ready` arrives after the mark gets the `session_start`
+    /// catch-up in `on_ready` (bug fix: a late handshake no longer activates
+    /// a peer mid-run that never saw `session_start`).
+    pub fn mark_session_started(&self) {
+        self.session_started.store(true, Ordering::SeqCst);
     }
 
     /// The sidecar's client (peer #0) — the cli's shutdown/exit-code path.
@@ -356,6 +378,21 @@ impl BridgeRuntime {
         // Handshake complete: the peer is live (the cli used to flip the
         // sidecar to Running after the ready wait — same moment).
         p.client.set_running();
+        // Late handshake: the session already started, so the startup
+        // `session_start` fan-out happened before this peer existed — send
+        // it the SAME line an early peer got (the minimal catch-up; the v6
+        // peer records its session context from `session_start`). Skipped
+        // for peers without a `session_start` handler (the dispatch would
+        // ignore it anyway).
+        if self.session_started.load(Ordering::SeqCst) && p.subscribed("session_start") {
+            crate::corelog::line(&format!(
+                "[core] session_start catch-up sent to {} (late ready)",
+                p.path
+            ));
+            p.client.fire(
+                json!({"type":"session_start","event":{"type":"session_start","reason":"startup"}}),
+            );
+        }
         if peer == 0 {
             // The sidecar line (unchanged): extensions, tools, events.
             crate::corelog::line(&format!(
@@ -464,6 +501,9 @@ impl BridgeRuntime {
             p.note_state_change();
             if p.subscribed(ty) {
                 p.client.fire(line.clone());
+                // A broken write degrades the peer mid-send (the state flip
+                // may still be pending) — observe the transition here.
+                p.note_state_change();
             }
         }
     }
@@ -615,7 +655,13 @@ impl BridgeRuntime {
             _ => Some(0),
         };
         match owner {
-            Some(i) => self.peers[i].client.request(ty, payload).await,
+            Some(i) => {
+                let d = self.peers[i].client.request(ty, payload).await;
+                // A timed-out / failed request degrades the owning peer
+                // mid-call — observe the transition (one DEGRADED line).
+                self.peers[i].note_state_change();
+                d
+            }
             None => match ty {
                 "command" => Decision::Response(error_response(
                     ty,
@@ -754,7 +800,7 @@ impl BridgeRuntime {
         if !p.running() {
             return None;
         }
-        match p.client.request(ty, line).await {
+        let outcome = match p.client.request(ty, line).await {
             Decision::Response(r) if r.get("success") == Some(&json!(true)) => {
                 Some(r.get("data").cloned().unwrap_or(Value::Null))
             }
@@ -767,7 +813,13 @@ impl BridgeRuntime {
                 None
             }
             Decision::Unavailable => None,
-        }
+        };
+        // A request that times out or fails its write DEGRADES the peer
+        // mid-call — the loop's pre-call observation missed that transition.
+        // Observe it here so the one DEGRADED line does not wait for the
+        // next unrelated call site.
+        p.note_state_change();
+        outcome
     }
 
     /// `tool_call`: thread the FINAL input through the peers in order; the
@@ -867,12 +919,24 @@ impl BridgeRuntime {
         })
     }
 
-    /// `input`: transforms chain; `action: "handled"` short-circuits.
+    /// `input`: transforms chain (each peer sees the previous peer's final
+    /// text — the upstream `emitInput` rule, `runner.ts:1532`); the first
+    /// `action: "handled"` short-circuits (the later peers are not asked).
+    /// A peer's null / no-op answer contributes NOTHING — it must not erase
+    /// an earlier peer's transform or the handled marker (bug fix: the old
+    /// combine took the LAST answer, so a later null/`continue` overwrote an
+    /// earlier transform). The combined result (≥2 successful answers) is
+    /// built the way upstream builds its single result: `handled` → that
+    /// data; a transform applied → `{ action: "transform", text: <final
+    /// threaded text> }`; else `{ action: "continue" }`. ONE successful
+    /// answer passes through verbatim (`combine`'s 1-answer branch — the
+    /// single-peer n=1 behavior, byte for byte).
     async fn decision_input(&self, payload: Value) -> Decision {
         let mut text = payload
             .pointer("/event/text")
             .cloned()
             .unwrap_or(Value::Null);
+        let mut transformed = false;
         let mut answers: Vec<Value> = Vec::new();
         for p in &self.peers {
             p.note_state_change();
@@ -881,18 +945,40 @@ impl BridgeRuntime {
                 e["text"] = text.clone();
             }
             if let Some(data) = self.peer_decision(p, "input", line).await {
-                if data.get("action").and_then(Value::as_str) == Some("handled") {
-                    answers.push(data);
-                    break;
-                }
-                if let Some(t) = data.get("text").and_then(Value::as_str) {
-                    text = json!(t);
+                match data.get("action").and_then(Value::as_str) {
+                    Some("handled") => {
+                        // First handled wins: the later peers are not asked.
+                        answers.push(data);
+                        break;
+                    }
+                    Some("transform") => {
+                        if let Some(t) = data.get("text").and_then(Value::as_str) {
+                            text = json!(t);
+                            transformed = true;
+                        }
+                    }
+                    // null / continue (no-op): the peer contributes nothing
+                    // to the chained text — but it is still a successful
+                    // answer (it participates in the combine count).
+                    _ => {}
                 }
                 answers.push(data);
             }
         }
-        Self::combine("input", &payload, answers, |datas| {
-            datas.last().cloned().unwrap_or(Value::Null)
+        Self::combine("input", &payload, answers, move |datas| {
+            // The first handled (the loop breaks on it, so at most one and
+            // always present only when it won) wins verbatim.
+            if let Some(handled) = datas
+                .iter()
+                .find(|d| d.get("action").and_then(Value::as_str) == Some("handled"))
+            {
+                return handled.clone();
+            }
+            if transformed {
+                json!({ "action": "transform", "text": text })
+            } else {
+                json!({ "action": "continue" })
+            }
         })
     }
 
@@ -1047,6 +1133,10 @@ impl BridgeRuntime {
     /// (no respawn).
     pub async fn shutdown(&self, fail: &Mutex<Option<String>>) {
         for (i, p) in self.peers.iter().enumerate() {
+            // The run is ending: a mid-run death that no earlier call site
+            // observed still gets its one DEGRADED line here (the diagnostic
+            // is total — every Running→Degraded logs exactly once).
+            p.note_state_change();
             let running = p.client.state() == State::Running;
             if running {
                 p.client.fire(json!({"type":"session_shutdown","event":{"type":"session_shutdown","reason":"quit"}}));
@@ -1060,13 +1150,30 @@ impl BridgeRuntime {
                     continue;
                 }
                 match tokio::time::timeout(Duration::from_secs(10), p.client.wait_exited()).await {
-                    Ok(Some(0)) => {}
-                    Ok(Some(c)) => {
+                    Ok(Some(Some(0))) => {}
+                    Ok(Some(Some(c))) => {
                         fail.lock()
                             .unwrap()
                             .get_or_insert(format!("sidecar exited with {c} during shutdown"));
                     }
-                    Ok(None) => unreachable!("wait_exited resolves only on exit"),
+                    // Signal death (no exit code): the old 1:1 cli's
+                    // exit-code rule for a sidecar that dies without a clean
+                    // exit — the crashed-sidecar (degraded) semantics apply
+                    // (run exits 3 via `degraded_seen`), not a clean exit and
+                    // not a shutdown failure. (Before the fix this arm was
+                    // `Ok(None) => unreachable!`: a signal death made
+                    // `wait_exited` hang the full 10 s and report a
+                    // misleading "did not exit" failure instead.)
+                    Ok(Some(None)) => {
+                        crate::corelog::line(
+                            "[core] sidecar killed by a signal during shutdown (no exit code)",
+                        );
+                        p.client.note_signal_exit();
+                    }
+                    // `None` = no child at all (a `dead()` client) — those
+                    // never reached `Running`, so the pre-Running gate above
+                    // skips the wait and this arm is unreachable for them.
+                    Ok(None) => unreachable!("wait_exited resolves Some for a child that exits; a childless client is never waited on"),
                     Err(_) => {
                         crate::corelog::line(
                             "[core] sidecar did not exit 10s after session_shutdown",
@@ -1093,13 +1200,19 @@ impl BridgeRuntime {
                         continue;
                     }
                 };
-            if let Some(c) = code {
-                if c != 0 {
-                    crate::corelog::line(&format!(
-                        "[core] peer exited with {} (run outcome unaffected)",
-                        p.path
-                    ));
-                }
+            match code {
+                Some(Some(0)) => {}
+                Some(Some(c)) => crate::corelog::line(&format!(
+                    "[core] peer {} exited with {} (run outcome unaffected)",
+                    p.path, c
+                )),
+                // Signal death: the peer's crash never touches the run's
+                // outcome either (crash isolation) — logged, nothing more.
+                Some(None) => crate::corelog::line(&format!(
+                    "[core] peer killed by a signal ({}); run outcome unaffected",
+                    p.path
+                )),
+                None => {} // no child (spawn failed) — nothing to report
             }
         }
     }
@@ -1119,6 +1232,23 @@ mod tests {
 
     use super::*;
     use std::process::Stdio;
+
+    /// Serializes the in-crate tests that route `corelog` to a file (the
+    /// sink is process-global; only one test may own it at a time). Other
+    /// tests' lines may still land in the file — the per-peer needles are
+    /// unique names, so they are filtered out by the counts. (A `tokio`
+    /// mutex: the guard is held across the test's await points.)
+    static CORELOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Count the per-peer DEGRADED diagnostic lines for one peer's path in
+    /// a captured `corelog` file (bug #4: the diagnostic must be total —
+    /// exactly one per Running→Degraded transition).
+    fn count_peer_degraded_lines(path: &std::path::Path, peer_path: &str) -> usize {
+        let needle = format!("bridge peer DEGRADED: {peer_path}");
+        std::fs::read_to_string(path)
+            .map(|s| s.lines().filter(|l| l.contains(&needle)).count())
+            .unwrap_or(0)
+    }
 
     async fn wait_state(client: &BridgeClient, s: State) {
         for _ in 0..200 {
@@ -1499,7 +1629,7 @@ mod tests {
         );
         assert_eq!(
             rt.sidecar_client().wait_exited().await,
-            Some(7),
+            Some(Some(7)),
             "dying sidecar must exit 7"
         );
         // Never reached `Running` (no `ready`) → Stopped, not Degraded.
@@ -1605,6 +1735,387 @@ mod tests {
             "shutdown: {:?}",
             fail.lock().unwrap()
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Bug fix 1 (HIGH): a later peer's null / no-op answer must NOT erase
+    /// an earlier peer's `input` transform (the old combine took the LAST
+    /// answer). Architecture order here: alpha (transforms `hello` →
+    /// `hello:A`) → null (no handlers: `data: null`) → noop (answers
+    /// `continue`). The run must use alpha's transform — the combined
+    /// result is `{ action: "transform", text: "hello:A" }`, exactly what
+    /// the upstream `emitInput` combination produces.
+    #[tokio::test]
+    async fn input_transform_survives_later_null_and_noop() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1207in1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (dead, ev) = BridgeClient::dead();
+        let (c1, ev1, p1) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "inalpha",
+            None,
+            &["--events", "input", "--transform-input", ":A"],
+        )
+        .await;
+        let (c2, ev2, p2) =
+            spawn_fake_peer(manifest, &tmp, "innull", None, &["--no-handlers"]).await;
+        let (c3, ev3, p3) =
+            spawn_fake_peer(manifest, &tmp, "innoop", None, &["--events", "input"]).await;
+        let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            vec![(c1, ev1, p1), (c2, ev2, p2), (c3, ev3, p3)],
+        );
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+        let _ = tokio::join!(
+            async { init_peer(&rt, 1).await },
+            async { init_peer(&rt, 2).await },
+            async { init_peer(&rt, 3).await },
+        );
+
+        // THE PIN: alpha's transform must survive the later null + no-op
+        // answers (before the fix the combined data was the LAST answer —
+        // the no-op `continue` — and the run used the original input).
+        match rt
+            .decision(
+                "input",
+                json!({"event":{"type":"input","text":"hello","source":"typed"}}),
+            )
+            .await
+        {
+            Decision::Response(r) => {
+                assert_eq!(r.get("success"), Some(&json!(true)), "input: {r}");
+                assert_eq!(
+                    r.pointer("/data/action"),
+                    Some(&json!("transform")),
+                    "the earlier transform must survive the later null/no-op: {r}"
+                );
+                assert_eq!(
+                    r.pointer("/data/text"),
+                    Some(&json!("hello:A")),
+                    "the run must use alpha's transform: {r}"
+                );
+            }
+            Decision::Unavailable => panic!("input unavailable with running peers"),
+        }
+
+        let fail: Mutex<Option<String>> = Mutex::new(None);
+        rt.shutdown(&fail).await;
+        assert!(
+            fail.lock().unwrap().is_none(),
+            "shutdown: {:?}",
+            fail.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Bug fix 1 (the `handled` variant): the `handled` marker must survive
+    /// the multi-answer combine — a null-answering peer BEFORE a handled
+    /// peer (and the first-handled-wins short-circuit keeps it the ONLY
+    /// handled in the combined data).
+    #[tokio::test]
+    async fn input_handled_survives_later_null() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1207in2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (dead, ev) = BridgeClient::dead();
+        let (c1, ev1, p1) =
+            spawn_fake_peer(manifest, &tmp, "innull", None, &["--no-handlers"]).await;
+        let (c2, ev2, p2) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "inhandled",
+            None,
+            &["--events", "input", "--handled-input"],
+        )
+        .await;
+        let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            vec![(c1, ev1, p1), (c2, ev2, p2)],
+        );
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+        let _ = tokio::join!(async { init_peer(&rt, 1).await }, async {
+            init_peer(&rt, 2).await
+        });
+
+        // THE PIN: the combined data (≥2 successful answers) is the handled
+        // result — the run drops the input (no agent turn).
+        match rt
+            .decision(
+                "input",
+                json!({"event":{"type":"input","text":"hello","source":"typed"}}),
+            )
+            .await
+        {
+            Decision::Response(r) => {
+                assert_eq!(r.get("success"), Some(&json!(true)), "input: {r}");
+                assert_eq!(
+                    r.pointer("/data/action"),
+                    Some(&json!("handled")),
+                    "handled must survive the combine: {r}"
+                );
+            }
+            Decision::Unavailable => panic!("input unavailable with running peers"),
+        }
+
+        let fail: Mutex<Option<String>> = Mutex::new(None);
+        rt.shutdown(&fail).await;
+        assert!(
+            fail.lock().unwrap().is_none(),
+            "shutdown: {:?}",
+            fail.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Bug fix 2: SIGKILL the sidecar mid-session, then shut down. No panic
+    /// (the old `Ok(None) => unreachable!` / 10 s hang path), and the run
+    /// keeps the crashed-sidecar (degraded) exit-code semantics: exit 3 via
+    /// `degraded_seen`, NOT a "did not exit" shutdown failure (exit 2).
+    #[tokio::test]
+    async fn sidecar_sigkill_mid_session_shutdown_no_panic() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1207kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let node = std::env::var("PI_RUST_NODE").unwrap_or_else(|_| "node".into());
+
+        // The fake v6 peer stands in for the sidecar (the kill + shutdown
+        // semantics are transport-level, identical for both).
+        let (child, tx, rx) = crate::transport::spawn_cmd(
+            std::path::Path::new(&node),
+            &[
+                manifest
+                    .join("tests/fixtures/fake-v6-peer.mjs")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--name".into(),
+                "sigkillsidecar".into(),
+            ],
+            &tmp,
+            Stdio::null(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("spawning sidecar: {e}"));
+        let (c0, ev0) = BridgeClient::connect(child, tx, rx);
+        let (rt, events, sidecar_ready_rx) =
+            BridgeRuntime::new(Arc::new(c0), ev0, "sidecar".into(), Vec::new());
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+        let resp = rt
+            .sidecar_client()
+            .request_init("init", init_payload())
+            .await;
+        assert!(
+            matches!(resp, Decision::Response(r) if r.get("success") == Some(&json!(true))),
+            "sidecar init failed"
+        );
+        let ready = tokio::time::timeout(Duration::from_secs(15), sidecar_ready_rx)
+            .await
+            .expect("sidecar ready timed out")
+            .expect("sidecar ready channel closed");
+        assert_eq!(ready.get("apiVersion").and_then(Value::as_u64), Some(0));
+        assert_eq!(rt.sidecar_client().state(), State::Running);
+
+        // SIGKILL mid-session, then shut down IMMEDIATELY (the state may
+        // still be Running when the shutdown's wait starts — the exact
+        // window the old code got wrong: signal death made `wait_exited`
+        // hang the full 10 s and record a "did not exit" failure).
+        rt.sidecar_client()
+            .child_kill()
+            .await
+            .expect("killing sidecar");
+        let fail: Mutex<Option<String>> = Mutex::new(None);
+        rt.shutdown(&fail).await; // must return promptly, no panic
+
+        // THE PINS: crashed-sidecar semantics (the old 1:1 cli's rule — a
+        // sidecar that dies without a clean exit is a degrade: run exits
+        // 3), and NO shutdown failure recorded.
+        assert!(
+            rt.sidecar_degraded_seen(),
+            "a signal-killed sidecar is a degrade (run exit code 3)"
+        );
+        assert!(
+            fail.lock().unwrap().is_none(),
+            "a signal death is not a 'did not exit' shutdown failure: {:?}",
+            fail.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Bug fix 3: a peer whose `ready` arrives AFTER the session started
+    /// (late handshake) must get a `session_start` catch-up before it is
+    /// activated — otherwise its handlers run half-initialized (no session
+    /// context). The fixture's input handler is gated on having seen
+    /// `session_start`, so a working transform mid-session is the proof.
+    #[tokio::test]
+    async fn late_ready_gets_session_start_catchup() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1207late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (dead, ev) = BridgeClient::dead();
+        let (c1, ev1, p1) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "late",
+            None,
+            &[
+                "--events",
+                "session_start,input",
+                "--ready-delay",
+                "800",
+                "--session-start-prefix",
+                "late:",
+            ],
+        )
+        .await;
+        let (rt, events, _sidecar_ready) =
+            BridgeRuntime::new(Arc::new(dead), ev, "sidecar".into(), vec![(c1, ev1, p1)]);
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+
+        // Handshake started; `ready` is delayed 800 ms.
+        let ready_rx = rt
+            .take_peer_ready_rx(1)
+            .unwrap_or_else(|| panic!("peer 1 ready receiver missing"));
+        let resp = rt.peer_client(1).request_init("init", init_payload()).await;
+        assert!(
+            matches!(resp, Decision::Response(r) if r.get("success") == Some(&json!(true))),
+            "peer init failed"
+        );
+        // The session starts BEFORE the peer's late `ready` arrives.
+        rt.mark_session_started();
+        let _ready = tokio::time::timeout(Duration::from_secs(15), ready_rx)
+            .await
+            .expect("late ready timed out")
+            .expect("late ready channel closed");
+        assert_eq!(rt.peer_client(1).state(), State::Running);
+
+        // THE PIN: the catch-up reached the peer — its session-start-gated
+        // input handler is active mid-session (without the catch-up it
+        // answers `continue` and the transform never happens).
+        match rt
+            .decision(
+                "input",
+                json!({"event":{"type":"input","text":"hello","source":"typed"}}),
+            )
+            .await
+        {
+            Decision::Response(r) => {
+                assert_eq!(r.get("success"), Some(&json!(true)), "input: {r}");
+                assert_eq!(
+                    r.pointer("/data/action"),
+                    Some(&json!("transform")),
+                    "the late peer's handler must have seen the session_start catch-up: {r}"
+                );
+                assert_eq!(
+                    r.pointer("/data/text"),
+                    Some(&json!("late:hello")),
+                    "the run must use the late peer's transform: {r}"
+                );
+            }
+            Decision::Unavailable => panic!("input unavailable with the late peer running"),
+        }
+
+        let fail: Mutex<Option<String>> = Mutex::new(None);
+        rt.shutdown(&fail).await;
+        assert!(
+            fail.lock().unwrap().is_none(),
+            "shutdown: {:?}",
+            fail.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Bug fix 4: the per-peer DEGRADED diagnostic is TOTAL — every
+    /// Running→Degraded transition produces exactly one line, from
+    /// whichever call site observes it first:
+    /// - alpha: killed (exit path) → observed by a tool-set read → exactly
+    ///   one line, and a second observation does not re-log;
+    /// - beta: killed (exit path) then marked Stopped by the shutdown
+    ///   BEFORE any observation — the double transition that swallowed the
+    ///   line before the fix (the gate keyed on the CURRENT state) → still
+    ///   exactly one line;
+    /// - the dead sidecar slot (never Running) → never a line.
+    /// (The request-timeout (hang) path degrades through the same gate and
+    /// is observed by `peer_decision`'s post-request call — forcing it
+    /// needs the 30 s `INIT_TIMEOUT_MS`, which the suite does not pay.)
+    #[tokio::test]
+    async fn degraded_line_total_exactly_once_per_peer() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1207deg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let _guard = CORELOG_LOCK.lock().await;
+        let log_path = tmp.join("corelog.txt");
+        crate::corelog::set_log_file(&log_path);
+
+        let (dead, ev) = BridgeClient::dead();
+        let (c1, ev1, p1) = spawn_fake_peer(manifest, &tmp, "degr-alpha", None, &[]).await;
+        let (c2, ev2, p2) = spawn_fake_peer(manifest, &tmp, "degr-beta", None, &[]).await;
+        let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            vec![(c1, ev1, p1), (c2, ev2, p2)],
+        );
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+        let _ = tokio::join!(async { init_peer(&rt, 1).await }, async {
+            init_peer(&rt, 2).await
+        });
+
+        // Path 1 (exit): kill alpha; a tool-set read observes the degrade.
+        rt.peer_client(1).child_kill().await.expect("killing alpha");
+        wait_state(&rt.peer_client(1), State::Degraded).await;
+        rt.model_tools();
+        assert_eq!(
+            count_peer_degraded_lines(&log_path, "peer-degr-alpha"),
+            1,
+            "the exit-path degrade must log exactly one line"
+        );
+        rt.model_tools(); // a second observation must not re-log
+        assert_eq!(
+            count_peer_degraded_lines(&log_path, "peer-degr-alpha"),
+            1,
+            "no second DEGRADED line"
+        );
+
+        // Path 2 (the swallowed double transition): kill beta, then mark it
+        // Stopped (the shutdown does this) BEFORE any observation.
+        rt.peer_client(2).child_kill().await.expect("killing beta");
+        wait_state(&rt.peer_client(2), State::Degraded).await;
+        rt.peer_client(2).set_stopped();
+        rt.model_tools();
+        assert_eq!(
+            count_peer_degraded_lines(&log_path, "peer-degr-beta"),
+            1,
+            "a Stopped after the degrade must not swallow the line"
+        );
+
+        // Never-Running (dead slot, pre-Running): no per-peer line.
+        assert_eq!(
+            count_peer_degraded_lines(&log_path, "sidecar"),
+            0,
+            "a peer that never reached Running never logs DEGRADED"
+        );
+
+        crate::corelog::reset();
+        drop(_guard);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

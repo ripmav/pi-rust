@@ -8,6 +8,11 @@
  *   node fake-v6-peer.mjs --name <id> [--tool <name>] [--tool-output <text>]
  *     [--events <csv>] [--block] [--touch] [--flag <name:type:default>]
  *     [--die-after-init <code>]
+ *     [--no-handlers]
+ *     [--transform-input <suffix>]
+ *     [--handled-input]
+ *     [--session-start-prefix <p>]
+ *     [--ready-delay <ms>]
  *
  * --tool             register one tool in `ready.tools` (repeated flag = more)
  * --tool-output      the text result of `extension_tool_call` for our tools
@@ -17,6 +22,25 @@
  * --flag             register a flag in `ready.flags` (repeated flag = more)
  * --die-after-init   answer `init`, then exit <code> before `ready` (a
  *                    mid-handshake death — the pre-Running exit-code edge)
+ * --no-handlers      simulate a peer with NO decision handlers: `ready.events`
+ *                    is empty and every decision command is answered with
+ *                    `success` + `data: null` — the exact v6 fast path
+ *                    (`pi-ext` answers the same shape for an unsubscribed
+ *                    decision: the core must treat it as "contributes
+ *                    nothing", never as an overwrite)
+ * --transform-input  answer `input` with
+ *                    { action: "transform", text: <received text> + <suffix> }
+ * --handled-input    answer `input` with { action: "handled" }
+ * --session-start-prefix
+ *                    answer `input` with
+ *                    { action: "transform", text: <p> + <received text> }
+ *                    ONLY after a `session_start` line was received; answer
+ *                    continue until then (pins the late-ready `session_start`
+ *                    catch-up — the handler is observably half-initialized
+ *                    without it)
+ * --ready-delay      delay the `ready` event by <ms> after the init response
+ *                    (a late handshake — the session may already have
+ *                    started by the time `ready` lands)
  *
  * `session_shutdown` (or stdin EOF) exits 0. All logs go to stderr.
  */
@@ -45,7 +69,12 @@ const events = (opt("--events") ??
 const block = flag("--block");
 const touch = flag("--touch");
 const dieAfterInit =
-opt("--die-after-init") !== undefined ? Number(opt("--die-after-init")) : null;
+	opt("--die-after-init") !== undefined ? Number(opt("--die-after-init")) : null;
+const noHandlers = flag("--no-handlers");
+const transformInput = opt("--transform-input");
+const handledInput = flag("--handled-input");
+const sessionStartPrefix = opt("--session-start-prefix");
+const readyDelay = opt("--ready-delay") !== undefined ? Number(opt("--ready-delay")) : 0;
 const flags = [];
 for (let i = 0; i < args.length; i++) {
 	if (args[i] === "--flag") {
@@ -58,9 +87,23 @@ for (let i = 0; i < args.length; i++) {
 	}
 }
 
+// The decision commands (the req/resp + F&F rows are NOT "decision" — a
+// no-handler peer still answers its own registered commands, just like the
+// real v6 dispatch: only the decision events take the fast path).
+const decisionTypes = new Set([
+	"tool_call",
+	"tool_result",
+	"context_with_system",
+	"input",
+	"before_agent_start",
+	"user_bash",
+	"session_before_compact",
+]);
+
 const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
 let shutdown = false;
+let sessionStartSeen = false;
 for await (const raw of readline.createInterface({ input: process.stdin })) {
 	const line = raw.trim();
 	if (!line) continue;
@@ -74,10 +117,20 @@ for await (const raw of readline.createInterface({ input: process.stdin })) {
 	const id = msg.id;
 	const type = msg.type;
 	console.error(`[fake-v6-peer ${name}] <- ${type}${id ? ` (${id})` : ""}`);
+	// `data` is ALWAYS present on a successful response (explicit null when
+	// there is none) — the exact real-v6 shape (`response_line` with
+	// `Some(data)`; a no-handler decision answers `success` + `data: null`).
 	const respond = (command, data, error) =>
 		error === undefined
-			? send({ id, type: "response", command, success: true, ...(data === null ? {} : { data }) })
+			? send({ id, type: "response", command, success: true, data: data ?? null })
 			: send({ id, type: "response", command, success: false, error });
+
+	// `--no-handlers`: the v6 fast path for every decision — no handler, so
+	// `success` + `data: null` (a "contributes nothing" answer).
+	if (noHandlers && decisionTypes.has(type)) {
+		respond(type, null);
+		break;
+	}
 
 	switch (type) {
 		case "init": {
@@ -95,26 +148,38 @@ for await (const raw of readline.createInterface({ input: process.stdin })) {
 				});
 				break;
 			}
-			send({
-				type: "ready",
-				protocolVersion: 6,
-				apiVersion: 0,
-				extensions: [{ path: name }],
-				errors: [],
-				tools: tools.map((t) => ({
-					name: t,
-					description: `fake v6 peer tool ${t}`,
-					parameters: { type: "object", properties: {} },
-				})),
-				activeTools: [...tools],
-				commands: [],
-				shortcuts: [],
-				flags,
-				providers: [],
-				events,
-			});
+			const emitReady = () =>
+				send({
+					type: "ready",
+					protocolVersion: 6,
+					apiVersion: 0,
+					extensions: [{ path: name }],
+					errors: [],
+					tools: tools.map((t) => ({
+						name: t,
+						description: `fake v6 peer tool ${t}`,
+						parameters: { type: "object", properties: {} },
+					})),
+					activeTools: [...tools],
+					commands: [],
+					shortcuts: [],
+					flags,
+					providers: [],
+					events: noHandlers ? [] : events,
+				});
+			if (readyDelay > 0) {
+				console.error(
+					`[fake-v6-peer ${name}] delaying ready by ${readyDelay}ms (late handshake)`
+				);
+				setTimeout(emitReady, readyDelay);
+			} else {
+				emitReady();
+			}
 			break;
 		}
+		case "session_start":
+			sessionStartSeen = true;
+			break;
 		case "tool_call": {
 			const input = msg.event?.input ?? {};
 			if (block) {
@@ -133,9 +198,26 @@ for await (const raw of readline.createInterface({ input: process.stdin })) {
 			// identity: the conversation threads through unchanged
 			respond("context_with_system", msg.event?.messages ?? null);
 			break;
-		case "input":
-			respond("input", { action: "continue" });
+		case "input": {
+			const text = msg.event?.text ?? "";
+			if (handledInput) {
+				respond("input", { action: "handled" });
+			} else if (sessionStartPrefix !== undefined) {
+				// Observably half-initialized until the session context
+				// (`session_start`) arrives.
+				respond(
+					"input",
+					sessionStartSeen
+						? { action: "transform", text: sessionStartPrefix + text }
+						: { action: "continue" }
+				);
+			} else if (transformInput !== undefined) {
+				respond("input", { action: "transform", text: text + transformInput });
+			} else {
+				respond("input", { action: "continue" });
+			}
 			break;
+		}
 		case "before_agent_start":
 			respond("before_agent_start", null);
 			break;

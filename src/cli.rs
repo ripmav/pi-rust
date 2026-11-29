@@ -1034,6 +1034,11 @@ pub async fn run() -> Result<i32> {
             );
         }
     }
+    // The session has started from here on (sidecar available or not) — a
+    // peer whose `ready` arrives later (late handshake) gets the
+    // `session_start` catch-up in `on_ready` so its handlers see the same
+    // session context as an early peer (WP-1207 bug fix).
+    rt.mark_session_started();
     // E3S3: the core's session-start connect for its configured servers
     // (upstream: the mcp extension connects on session_start) — with or
     // without the sidecar; connections run in the background and their

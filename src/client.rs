@@ -35,7 +35,11 @@ pub struct BridgeClient {
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     state_tx: watch::Sender<State>,
     state_rx: watch::Receiver<State>,
-    exit_rx: watch::Receiver<Option<i32>>,
+    /// `None` = not exited yet (or no child); `Some(Some(c))` = exited with
+    /// code `c`; `Some(None)` = exited WITHOUT a code (killed by a signal).
+    /// The double `Option` is the point: a flat `Option<i32>` cannot tell a
+    /// signal death (status code `None`) from "still running".
+    exit_rx: watch::Receiver<Option<Option<i32>>>,
     /// True once the bridge transitioned Running -> Degraded. `Stopped` is a
     /// later state, so the current state alone cannot tell a degraded run from
     /// a clean one (the exit code must still be 3, not 0/2).
@@ -56,7 +60,7 @@ impl BridgeClient {
     ) -> (Self, mpsc::UnboundedReceiver<Value>) {
         let (events, events_rx) = mpsc::unbounded_channel::<Value>();
         let (state_tx, state_rx) = watch::channel(State::Stopped);
-        let (exit_tx, exit_rx) = watch::channel(None::<i32>);
+        let (exit_tx, exit_rx) = watch::channel(None::<Option<i32>>);
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let degraded_seen = Arc::new(AtomicBool::new(false));
@@ -110,13 +114,17 @@ impl BridgeClient {
         let st2 = state_tx.clone();
         let seen2 = degraded_seen.clone();
         tokio::spawn(async move {
-            let code = loop {
+            let code: Option<Option<i32>> = loop {
                 let r = match cs.lock().await.as_mut() {
                     Some(c) => c.try_wait(),
                     None => break None, // already reaped
                 };
                 match r {
-                    Ok(Some(status)) => break status.code(),
+                    // `status.code()` is `None` when the child was killed by
+                    // a signal — record the death either way (the outer
+                    // `Some` = "exited"), so `wait_exited` resolves instead
+                    // of hanging on a signal death.
+                    Ok(Some(status)) => break Some(status.code()),
                     Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
                     // unix: Interrupted = "not exited yet" — keep polling.
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -155,7 +163,7 @@ impl BridgeClient {
         let (events, events_rx) = mpsc::unbounded_channel::<Value>();
         drop(events);
         let (state_tx, state_rx) = watch::channel(State::Stopped);
-        let (exit_tx, exit_rx) = watch::channel(None::<i32>);
+        let (exit_tx, exit_rx) = watch::channel(None::<Option<i32>>);
         drop(exit_tx); // no child: wait_exited resolves None immediately
         (
             Self {
@@ -297,8 +305,10 @@ impl BridgeClient {
         self.streams.lock().unwrap().remove(stream_id);
     }
 
-    /// Resolves with the sidecar exit code once the process has exited.
-    pub async fn wait_exited(&self) -> Option<i32> {
+    /// Resolves once the process has exited: `Some(Some(c))` = exited with
+    /// code `c`; `Some(None)` = exited without a code (killed by a signal);
+    /// `None` = no child at all (a `dead()` client — resolves at once).
+    pub async fn wait_exited(&self) -> Option<Option<i32>> {
         let mut rx = self.exit_rx.clone();
         while rx.borrow().is_none() {
             if rx.changed().await.is_err() {
@@ -307,6 +317,15 @@ impl BridgeClient {
         }
         let x = *rx.borrow();
         x
+    }
+
+    /// A signal death observed in the shutdown wait: the state was already
+    /// `Stopped` (the shutdown marks it before waiting), so the exit task's
+    /// `degrade` gate (Running only) never fired. Set the degraded flag
+    /// directly so the run keeps the crashed-sidecar semantics (exit 3) —
+    /// the old 1:1 cli's rule for a sidecar that dies without a clean exit.
+    pub fn note_signal_exit(&self) {
+        self.degraded_seen.store(true, Ordering::SeqCst);
     }
 
     /// WP-1207: kill the peer process (the shutdown last resort for a user
