@@ -399,3 +399,51 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   from a separate thread — the ABI threading contract). `cargo fmt`
   clean, clippy no new warnings, full workspace `cargo test` green
   (24 lib + 27 stdio-harness + dlopen host).
+
+
+- **L14** (2026-11-29): WP-1207 delivered — PR #194
+  (`feat/wp-1207-n-peer-runtime`, stack #192 on #193): the N-peer
+  bridge runtime in the core (`src/bridge.rs`, ADR 0001) — the 1:1
+  `BridgeClient` generalized to N bridge peers: the sidecar becomes
+  peer #0 with byte-identical behavior (handshake, decision flow,
+  timeouts, exit-code semantics), Rust extension subprocesses (bridge
+  v6 over stdio) join as further peers through the same transport seam
+  (additive `transport::spawn_cmd`). One `BridgeClient` state machine
+  per peer (`Running`/`Degraded`/`Stopped`, no respawn) with its
+  `ready` registry (tools/active set/commands/shortcuts/flags/
+  providers/events); per-peer event pumps feed ONE tagged event stream
+  to the (unchanged-otherwise) event task, and the agent loop talks to
+  the runtime (`ctx.rt`), not to N clients. F&F fan-out to the
+  subscribed peers; decisions combined in architecture order (in-core
+  slot → sidecar → user peers path-sorted): first `block` wins
+  (short-circuit), `tool_call` input threads through the peers, context
+  messages thread, `input` transforms chain (`handled` short-circuits),
+  `before_agent_start` messages concatenate + `systemPrompt` threads,
+  `tool_result` merges field-level, `user_bash`/`session_before_compact`
+  first non-null wins — and ONE successful answer passes through
+  verbatim (the 1:1 behavior, byte for byte). Model tool set merged
+  across peers (active tools, architecture order); a name collision
+  drops the later peer's tool + logs a diagnostic once. A Degraded
+  peer's tools are dropped and its decisions resolve to protocol
+  defaults; the other peers continue. Req/resp routing
+  (`command`/`shortcut`/`extension_tool_call`/`provider_stream`) to the
+  owning peer (no owner = the sidecar's exact typed error); dialogs +
+  custom panes route back to their origin peer (the TUI does not know
+  which peer asked). Shutdown: `session_shutdown` to every running
+  peer — the sidecar's exit-code semantics unchanged (degraded → 3,
+  non-zero shutdown exit / hang → 2), a user peer's exit never touches
+  the run's outcome (crash isolation), a hung user peer is killed after
+  5 s (new `BridgeClient::child_kill`, `try_wait`-polling reaper). The
+  cli wires the sidecar only today — discovery + protocol v7 stay
+  WP-1208. Acceptance: `src/bridge.rs` tests + fixture
+  `tests/fixtures/fake-v6-peer.mjs` (a fake v6 peer — the
+  Rust-extension-subprocess protocol shape, no discovery): sidecar +
+  two fake v6 peers in one session, kill one mid-session → only its
+  tools drop (typed `Unknown extension tool` error), the surviving peer
+  + sidecar continue, clean shutdown; first-`block`-wins +
+  tool-collision drop. Full existing suite green (the sidecar e2e
+  harness runs through the runtime unchanged), `cargo fmt` clean,
+  clippy `--all-targets` no warnings. Docs: README architecture,
+  `docs/architecture.md` (bridge + user-extension runtime notes),
+  test matrix `docs/tests/bridge.md`. E1S3 next: WP-1208
+  (core-owned discovery + protocol v7 + trust).

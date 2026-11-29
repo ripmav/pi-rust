@@ -1,6 +1,6 @@
 # WP-1207 — N-peer runtime in the core
 
-**Milestone:** M12 · **Story:** E1S3 · **Size:** M · **Status:** open · **Depends on:** WP-1205
+**Milestone:** M12 · **Story:** E1S3 · **Size:** M · **Status:** done (PR #194) · **Depends on:** WP-1205
 
 ## Goal
 Generalize the 1:1 `BridgeClient` to N bridge peers
