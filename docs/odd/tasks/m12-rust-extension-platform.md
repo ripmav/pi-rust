@@ -665,3 +665,51 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `docs/bridge-protocol.md` (v7 section + `init` row + handshake),
   `docs/architecture.md` (core-owned discovery + trust). E1S3 next: WP-1209
   (or the next E1S story). CI 7/7 green (run 46242242533).
+- **L18** (2026-11-29): PR #195 completeness-review gap fixes 1–3
+  (same branch — the completeness review verdict was INCOMPLETE with
+  three code/doc mismatches, all in `docs/bridge-protocol.md`; all
+  fixed on the doc side — no code change, no scope added):
+  1. **Classification line ≠ code (L283):** the doc claimed a TS
+     extension is a `.ts`/`.mts`/`.cts` file, or a directory with an
+     entry point (`index.ts`/`index.js`/`main.ts`/`main.js`/
+     `package.json` `main`). `src/discovery.rs` actually classifies:
+     a file whose name ends in `.ts` or `.js` (`.mts`/`.cts` do NOT
+     end in `.ts` → ignored); a subdir carrying `pi-ext.toml` → Rust
+     peer (the manifest wins even over an `index.ts`); a manifest-free
+     subdir → its `package.json` `pi.extensions` (non-empty string
+     array, existing paths, declared order) else `index.ts` else
+     `index.js`; anything else (other files, entry-point-less subdirs)
+     is ignored. Doc rewritten to the code's exact rules, incl. the
+     ignored cases, the broken-symlink skip, and the `--extension-dir`
+     file/own-entry-point/container distinction.
+  2. **Manifest example failed to parse (L291):** the example had a
+     trailing comment after a value (`name = "my-ext"  # required…`)
+     AND both `bin = "…"` and the `[bin]` table — the shipped TOML
+     subset parser rejects both (whole-line `#` comments only; `bin`
+     as string AND table is a clean error). Rewritten as two
+     separate parseable examples (single `bin`; `[bin]` table); the
+     intro line now documents the comment subset. Verified by pasting
+     both blocks through `parse_manifest` in a throwaway unit test
+     (pass; the old forms still fail) — test removed, the diff stays
+     docs-only.
+  3. **v7-omission semantics ≠ sidecar code (L274):** the doc said a
+     v7 init omitting `extensions` loads "no user TS extensions
+     (explicitly none)". `sidecar/bridge.mjs` switches on field
+     PRESENCE, not version: `Array.isArray(command.extensions)` → load
+     exactly that list (even `[]` → no user TS extensions — the
+     "explicitly none" form); field absent (v6, or a v7 init missing
+     it) → own-discovery fallback. The core (`src/cli.rs`) always
+     sends the field (empty array when nothing was discovered), so
+     the omitted-field corner is unreachable from the core. CHANGED
+     THE DOC, not the code: the fallback is the deliberate, cheaper
+     graceful-degradation path (a buggy v7 sender degrades to
+     pre-WP-1208 behavior instead of silently losing every TS
+     extension), and the strict "none" case is the empty list. The
+     final rule is documented precisely.
+  Consistency pass over the v7 section + `src/discovery.rs` doc
+  comments: the module doc already matches the code; no stale
+  classification/manifest/v7-omission claims in `docs/architecture.md`
+  or ADR 0004. Two precision nits folded into the same section: dedup
+  is by lexical absolute path; a `--extension-dir` that is a file is
+  one TS entry whatever its extension. Docs-only diff: `cargo fmt`
+  clean, no behavior change.

@@ -271,30 +271,38 @@ the editor, below dialogs).
 
 - `extensions: [{ path, kind: "ts" }]` — the core's discovered TS extension list, in discovery order (§ Order below). `path` is absolute. `kind` is always `"ts"` in v7 (Rust extensions are never in this list — they are separate peers, not sidecar-loaded).
 - **The sidecar loads EXACTLY this list** for a v7 `init` — its own discovery (`discoverAndLoadExtensions`) is disabled. The project-scope entries are still subject to the sidecar's `projectTrusted` gate (unchanged: when `projectTrusted` is `false`, resolved paths under `<cwd>/.pi/` are excluded) — so an untrusted project's TS extensions are still dropped, now by the same gate as before.
-- **Backward-compat decision (kept, documented)**: a v6 `init` (no `extensions` field, `protocolVersion: 6`) still runs the sidecar's own discovery, exactly as before. This fallback is retained for robustness (an older v6 core, or a test that exercises the legacy path); the core itself now always sends v7. A v7 `init` that omits `extensions` (or sends an empty list) loads **no** user TS extensions (built-ins only) — omission at v7 means "explicitly none", unlike v6 where omission means "discover yourself".
+- **Backward-compat decision (kept, documented)**: the sidecar switches to explicit-list mode when `init` **carries** the `extensions` field, regardless of protocol version. A v6 `init` (field absent, `protocolVersion: 6`) therefore still runs the sidecar's own discovery, exactly as before. This fallback is retained for robustness (an older v6 core, or a test that exercises the legacy path); the core itself now always sends v7 with the field present (an empty list when nothing was discovered). Consequences: a v7 `init` with an **empty** list loads **no** user TS extensions (built-ins only) — that is the "explicitly none" form. A v7 `init` that **omits** the field entirely is a corner the core never reaches — the sidecar defensively falls back to its own discovery (the v6 path) instead of erroring, so a hypothetical buggy v7 sender degrades to pre-WP-1208 behavior rather than silently losing every TS extension.
 
 ### Core discovery & classification (ADR 0004)
 
 The core scans three scopes, in order, and classifies each candidate:
 
-- **Order**: `<cwd>/.pi/extensions` (project scope) → `<agentDir>/extensions` (agent scope) → each `--extension-dir` entry, in the order given (CLI scope). Within each directory, entries are sorted **alphabetically** (byte order). A candidate already discovered from an earlier location is deduped (by absolute path, per kind).
-- **Classification** of a directory entry:
-  - a subdirectory containing a `pi-ext.toml` manifest → a **Rust peer** (spawned by the core, below).
-  - a `.ts`/`.mts`/`.cts` file, or a directory with an entry point (`index.ts`/`index.js`/`main.ts`/`main.js`/`package.json` `main`) but no manifest → a **TS extension** (added to the explicit list, sidecar-loaded).
-- A configured `--extension-dir` path that is itself a Rust extension dir (has `pi-ext.toml`) is treated as that one Rust peer; a path that is a TS file is one TS entry; a container dir is scanned like the others.
+- **Order**: `<cwd>/.pi/extensions` (project scope) → `<agentDir>/extensions` (agent scope) → each `--extension-dir` entry, in the order given (CLI scope). Within each directory, entries are sorted **alphabetically** (byte order). A candidate already discovered from an earlier location is deduped (by lexical absolute path, per kind).
+- **Classification** of a directory entry (one level, no recursion):
+  - a subdirectory containing a `pi-ext.toml` manifest → a **Rust peer** (spawned by the core, below) — the manifest wins even if the directory also has an `index.ts`/`index.js`.
+  - a file whose name ends in `.ts` or `.js` → a **TS extension** (added to the explicit list, sidecar-loaded). Any other file (`.mts`, `.cts`, `.md`, …) is **ignored**.
+  - a subdirectory without a manifest: its `package.json` `pi.extensions` array (a non-empty array of strings, existing paths, in declared order), else `index.ts`, else `index.js` — whichever exists are the **TS extension** entries (the file paths, not the directory). A subdirectory with none of these is **ignored**.
+  - (Broken symlinks and unreadable entries are skipped.)
+- A configured `--extension-dir` path that is itself a Rust extension dir (has `pi-ext.toml`) is treated as that one Rust peer; a file path is one TS entry; a dir that has its own entry point (a `package.json` `pi.extensions` array, `index.ts` or `index.js`) is that one TS extension; a plain container dir is scanned like the others.
 
 ### The `pi-ext.toml` manifest (Rust extensions)
 
-A minimal TOML manifest (parsed by a small hand-rolled reader in `src/discovery.rs` — no new dependency; only the fields below are supported, unknown keys/sections are a clean error):
+A minimal TOML manifest (parsed by a small hand-rolled reader in `src/discovery.rs` — no new dependency; only the fields below are supported, unknown keys/sections are a clean error, and comments are **whole-line `#` only** — a trailing comment after a value is a parse error):
 
 ```toml
-name = "my-ext"                # required, the extension's identity
-description = "…"              # optional
+# required, the extension's identity
+name = "my-ext"
+# optional
+description = "a description"
 
 # A single bin (any platform): the executable to spawn.
 bin = "target/release/my-ext"
+```
 
-# …or per-target-triple bins (the build host's triple is selected):
+Per-target-triple bins instead of a single `bin` (the build host's triple is selected):
+
+```toml
+name = "my-ext"
 [bin]
 aarch64-unknown-linux-gnu = "target/aarch64/my-ext"
 x86_64-unknown-linux-gnu  = "target/x86_64/my-ext"
