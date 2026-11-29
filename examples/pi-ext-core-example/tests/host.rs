@@ -125,8 +125,23 @@ fn host_out(s: &str) -> *const u8 {
     })
 }
 
-fn cstr(s: &str) -> CString {
-    CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
+/// A NUL-terminated C string whose `as_ptr()` yields the vtable's
+/// `*const u8` byte-pointer type (portable across `c_char` variants —
+/// `i8` on x86_64, `u8` on aarch64; the same pattern as pi-ext's
+/// `CStr8`).
+struct Cstr8(CString);
+impl Cstr8 {
+    fn as_ptr(&self) -> *const u8 {
+        // The cast is a no-op where `c_char` is already `u8` (aarch64).
+        #[allow(clippy::unnecessary_cast)]
+        {
+            self.0.as_ptr() as *const u8
+        }
+    }
+}
+
+fn cstr(s: &str) -> Cstr8 {
+    Cstr8(CString::new(s).unwrap_or_else(|_| CString::new("").unwrap()))
 }
 
 // =====================================================================
@@ -304,7 +319,7 @@ extern "C" fn h_pane_close(_ud: *mut c_void, pane_id: *const u8) {
     push(&HOST.panes_closed, read(pane_id));
 }
 
-fn vtable(version: u32, seed: &str) -> (PiCoreApi, CString) {
+fn vtable(version: u32, seed: &str) -> (PiCoreApi, Cstr8) {
     let seed_c = cstr(seed);
     (
         PiCoreApi {

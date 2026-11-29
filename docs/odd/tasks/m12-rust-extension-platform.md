@@ -806,8 +806,20 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
      is unchanged — the ABI doc is in C). The wider scope also surfaced
      four pre-existing trivial lints in the test hosts (three
      `clone_on_copy` on the `Copy` callback table, one rustdoc list
-     item) — removed. `pi-ext`'s 17 pre-existing warnings (11 let-else,
-     4 enum size, 1 pointer cast, 1 `Option::map`) + the root trust-test
+     item) — removed. First CI run with the new scope (46280449031) then
+     exposed a second class of hole: the dlopen test hosts had only
+     ever compiled on aarch64 (this machine) — on x86_64, `CString
+     ::as_ptr()` (`*const c_char` = `*const i8`) mismatches the vtable's
+     `*const u8` slots (E0308 in both test files). Fixed with the same
+     portable byte-pointer pattern pi-ext's `CStr8` already uses (a
+     test-local `Cstr8` wrapper around each host's `cstr()` helper —
+     all call sites unchanged), and the missing `#[allow
+     (clippy::unnecessary_cast)]` on `CStr8` itself (the cast is a
+     no-op where `c_char` is already `u8`) — one pre-existing warning
+     gone (17 → 16). Verified with `cargo check --workspace
+     --all-targets --target x86_64-unknown-linux-gnu` (0 errors) before
+     pushing. `pi-ext`'s 16 pre-existing warnings (11 let-else,
+     4 enum size, 1 `Option::map`) + the root trust-test
      `unused_mut` remain: they print under the wider scope, don't fail
      the job (no `-D warnings`), and are out of scope here.
   2. **MED — the `hello` handler had no input validation**

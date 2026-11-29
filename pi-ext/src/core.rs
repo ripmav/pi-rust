@@ -653,7 +653,11 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
 struct CStr8(CString);
 impl CStr8 {
     fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr() as *const u8
+        // The cast is a no-op where `c_char` is already `u8` (aarch64).
+        #[allow(clippy::unnecessary_cast)]
+        {
+            self.0.as_ptr() as *const u8
+        }
     }
 }
 
