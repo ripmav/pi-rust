@@ -500,4 +500,8 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   Docs: test matrix `docs/tests/bridge.md` (T-07/T-08 + fixture options).
   Full workspace `cargo test` green (539 tests; the sidecar e2e harness
   is the regression net), `cargo fmt` clean, clippy `--all-targets` no
-  warnings (the `flags` dead_code is gone).
+  warnings (the `flags` dead_code is gone). CI 7/7 green
+  (run 46217950678; the only first-attempt failure was the known-flaky PTY
+  test `tui_custom_pane_roundtrip` on ubuntu — the same unresponsive-screen
+  signature as the earlier main runs with unrelated diffs, passed on
+  re-run).
