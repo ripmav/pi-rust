@@ -725,6 +725,20 @@ pub async fn run() -> Result<i32> {
             .context("creating session file")?,
     });
 
+    // WP-1208 (ADR 0004): the core OWNS extension discovery — it scans
+    // `<cwd>/.pi/extensions` (project scope) → `<agentDir>/extensions`
+    // (agent scope) → each `--extension-dir` in order (CLI scope) and
+    // classifies each candidate: a directory with a `pi-ext.toml` manifest
+    // → a Rust peer (spawned below), TS shapes → the explicit sidecar list
+    // (v7 `init.extensions`). A missing/invalid manifest or bin is a clean
+    // diagnostic + skip (the other extensions still load); project-scope
+    // Rust peers are inert unless the project is trusted (the WP-1102
+    // resolution, reused — no fork of the trust gate).
+    let discovery = crate::discovery::discover(&cwd, &agent_dir, &ext_dirs, project_trusted);
+    for d in &discovery.diagnostics {
+        crate::corelog::line(&format!("[core] extension discovery: {d}"));
+    }
+
     let sidecar = find_sidecar(&cwd)?;
     let node = std::env::var("PI_RUST_NODE").unwrap_or_else(|_| "node".into());
     let mut sidecar_args: Vec<String> = Vec::new();
@@ -742,20 +756,32 @@ pub async fn run() -> Result<i32> {
     // diagnostic lines must not corrupt the screen — both go to a log file
     // in the agent dir.
     // shortcut: the sink-setup error line itself stays on stderr (rare, pre-TUI).
-    let sidecar_stderr = if tui_mode {
-        let tui_log = agent_dir.join("tui-stderr.log");
-        match std::fs::File::create(&tui_log) {
+    let tui_log = tui_mode.then(|| agent_dir.join("tui-stderr.log"));
+    let sidecar_stderr = match &tui_log {
+        Some(p) => match std::fs::File::create(p) {
             Ok(f) => {
-                crate::corelog::set_log_file(&tui_log);
+                crate::corelog::set_log_file(p);
                 Stdio::from(f)
             }
             Err(e) => {
                 eprintln!("[core] tui stderr log: {e}");
                 Stdio::inherit()
             }
-        }
-    } else {
-        Stdio::inherit() // sidecar logs pass through to the core's stderr
+        },
+        None => Stdio::inherit(), // sidecar logs pass through to the core's stderr
+    };
+    // WP-1208: a Rust extension peer's stderr — the same routing as the
+    // sidecar's (the TUI log, appended; otherwise inherited).
+    let peer_stderr = || match &tui_log {
+        Some(p) => match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+        {
+            Ok(f) => Stdio::from(f),
+            Err(_) => Stdio::inherit(),
+        },
+        None => Stdio::inherit(),
     };
     crate::corelog::line(&format!(
         "[core] spawning sidecar: {node} {}",
@@ -801,15 +827,47 @@ pub async fn run() -> Result<i32> {
         };
     let client = Arc::new(client);
 
+    // WP-1208: spawn the discovered Rust peers (one process per extension,
+    // ADR 0001) over the same bridge transport as the sidecar. They join
+    // the runtime in discovery order (project → agent → CLI, alphabetical
+    // within each dir — the architecture order after the sidecar). A spawn
+    // failure is a clean diagnostic + skip (crash isolation: the run and
+    // the other extensions continue).
+    let mut user_peers: Vec<(
+        Arc<BridgeClient>,
+        tokio::sync::mpsc::UnboundedReceiver<Value>,
+        String,
+    )> = Vec::new();
+    for peer in &discovery.rust {
+        crate::corelog::line(&format!(
+            "[core] spawning Rust extension {} ({})",
+            peer.manifest.name,
+            peer.bin.display()
+        ));
+        match transport::spawn_cmd(&peer.bin, &[], &cwd, peer_stderr()).await {
+            Ok((child, tx, rx)) => {
+                let (client, rx) = BridgeClient::connect(child, tx, rx);
+                user_peers.push((Arc::new(client), rx, peer.dir.display().to_string()));
+            }
+            Err(e) => {
+                crate::corelog::line(&format!(
+                    "[core] Rust extension {} ({}) spawn failed: {e} — skipped (the other extensions still load)",
+                    peer.manifest.name,
+                    peer.dir.display()
+                ));
+            }
+        }
+    }
+    let user_peer_count = user_peers.len();
+
     // WP-1207: the N-peer bridge runtime. The sidecar is peer #0 (its
-    // `events_rx` from connect/dead); Rust extension peers join as further
-    // peers (explicit (client, events_rx, path) specs for now — discovery
-    // is WP-1208; the cli spawns the sidecar only today). The event loop
-    // and the agent loop talk to the runtime (fan-out, decision combination,
+    // `events_rx` from connect/dead); the discovered Rust peers join as
+    // further peers, in discovery order (WP-1208). The event loop and the
+    // agent loop talk to the runtime (fan-out, decision combination,
     // per-peer state), never to a single client. The per-peer pumps are
     // started here and feed the ONE tagged event stream.
     let (rt, events_rx, sidecar_ready_rx) =
-        crate::bridge::BridgeRuntime::new(client, events_rx, "sidecar".into(), Vec::new());
+        crate::bridge::BridgeRuntime::new(client, events_rx, "sidecar".into(), user_peers);
     let rt = Arc::new(rt);
 
     // Handshake: init → success response → ready event → state Running.
@@ -836,8 +894,12 @@ pub async fn run() -> Result<i32> {
             )
         }
     };
+    // WP-1208: protocol v7 — the v6 wire + `init.extensions` (the core's
+    // explicit TS list; the sidecar loads exactly it, own discovery
+    // disabled). The Rust peers receive the same v7 init (they ignore the
+    // sidecar-only `extensions` field — pinned by pi-ext's v7 test).
     let mut init =
-        json!({"protocolVersion":6,"capabilities":{"ui":ui_methods,"timeoutMs":INIT_TIMEOUT_MS}});
+        json!({"protocolVersion":7,"capabilities":{"ui":ui_methods,"timeoutMs":INIT_TIMEOUT_MS}});
     // E3S5/WP-1405 (D13 final form): no `mcpConfig` in init any more — the
     // core hosts every configured server itself (including the
     // `oauth`/`auth` ones it skips with a warning, D17) and the sidecar's
@@ -845,6 +907,17 @@ pub async fn run() -> Result<i32> {
     // WP-1102 (D2): the trust gate for project-scoped resources (the sidecar
     // excludes project extensions when untrusted).
     init["projectTrusted"] = json!(project_trusted);
+    // WP-1208 (v7): the core's discovered TS list — the sidecar loads
+    // EXACTLY these (its own discovery is disabled for v7 inits). Project
+    // scope is included; the sidecar's `projectTrusted` gate excludes it
+    // when untrusted (unchanged behavior).
+    init["extensions"] = Value::Array(
+        discovery
+            .ts
+            .iter()
+            .map(|p| json!({ "path": p.to_string_lossy().into_owned(), "kind": "ts" }))
+            .collect(),
+    );
     // WP-705: resolved action -> keys (the sidecar runs upstream
     // getShortcuts against this table).
     let mut kb_map = serde_json::Map::new();
@@ -856,7 +929,7 @@ pub async fn run() -> Result<i32> {
     // handshake) is not fatal either — the core continues `stopped`:
     // built-ins + core-native providers only, extension providers
     // unavailable (every write drops to its protocol default).
-    match rt.sidecar_client().request_init("init", init).await {
+    match rt.sidecar_client().request_init("init", init.clone()).await {
         Decision::Response(r) if r.get("success") == Some(&json!(true)) => {}
         Decision::Response(r) => crate::corelog::line(&format!(
             "[core] sidecar init failed: {} — continuing without extensions (bridge stopped)",
@@ -1008,6 +1081,59 @@ pub async fn run() -> Result<i32> {
     {
         crate::corelog::line(&format!("[core] extension load error: {e}"));
     }
+    // WP-1208: init each discovered Rust peer with the SAME v7 init and
+    // wait for its `ready` (bounded by the init timeout) so a trusted peer
+    // is loaded and its tools present before the session starts (the
+    // acceptance “trust granted → loads and works”). A peer that fails
+    // init or never readies is a clean diagnostic + skip (crash isolation:
+    // the run and the other extensions continue); a peer that readies even
+    // later still gets the WP-1207 late-handshake `session_start` catch-up.
+    for i in 1..(1 + user_peer_count) {
+        match rt.peer_client(i).request_init("init", init.clone()).await {
+            Decision::Response(r) if r.get("success") == Some(&json!(true)) => {
+                let Some(rx) = rt.take_peer_ready_rx(i) else {
+                    continue;
+                };
+                match tokio::time::timeout(Duration::from_millis(INIT_TIMEOUT_MS), rx).await {
+                    Ok(Ok(_ready)) => {}
+                    Ok(Err(_)) => crate::corelog::line(&format!(
+                        "[core] Rust extension peer {i} ready channel closed — continuing without it"
+                    )),
+                    Err(_) => crate::corelog::line(&format!(
+                        "[core] Rust extension peer {i} did not become ready in {INIT_TIMEOUT_MS} ms — continuing without it"
+                    )),
+                }
+            }
+            Decision::Response(r) => crate::corelog::line(&format!(
+                "[core] Rust extension peer init failed: {} — skipped (the run continues)",
+                r.get("error").and_then(Value::as_str).unwrap_or("?")
+            )),
+            Decision::Unavailable => crate::corelog::line(
+                "[core] Rust extension peer init unanswered — skipped (the run continues)",
+            ),
+        }
+    }
+    // The startup events go to EVERY subscribed peer (sidecar AND Rust
+    // peers) — regardless of whether the sidecar itself is ready: a
+    // Rust-only run (sidecar dead) must still deliver `session_start` to a
+    // ready Rust peer (WP-1208). A peer that is not ready yet gets the
+    // late-handshake catch-up instead (below).
+    if rt.any_subscribed("session_start") {
+        rt.fan_out(
+            json!({"type":"session_start","event":{"type":"session_start","reason":"startup"}}),
+        );
+    }
+    // E3S3 (D13): forward the core-owned servers as mcp_servers_change, so
+    // an extension subscribing to it still sees the change (the sidecar
+    // used to emit it on registration at init). E3S5 follow-up: the host's
+    // full set — configured + extension-registered (the
+    // `mcp_server_register` forward) — for observable parity. Delivered to
+    // every subscribed peer (sidecar and Rust), not just the sidecar.
+    if !mcp_host.is_empty() {
+        rt.fan_out(
+            json!({"type":"mcp_servers_change","event":{"type":"mcp_servers_change","servers":mcp_host.server_entries()}}),
+        );
+    }
     if ready.is_null() {
         // No handshake: the bridge stays `stopped` (or `degraded` when the
         // sidecar died mid-handshake) — writes drop to protocol defaults.
@@ -1017,22 +1143,6 @@ pub async fn run() -> Result<i32> {
         // Running; nothing to set here).
         let ev = rt.sidecar_events();
         crate::corelog::line(&format!("[core] running: subscribed events {ev:?}"));
-        if ev.iter().any(|e| e == "session_start") {
-            rt.fan_out(
-                json!({"type":"session_start","event":{"type":"session_start","reason":"startup"}}),
-            );
-        }
-        // E3S3 (D13): forward the core-owned servers as
-        // mcp_servers_change, so an extension subscribing to it still sees
-        // the change (the sidecar used to emit it on registration at init).
-        // E3S5 follow-up: the host's full set — configured + extension-
-        // registered (the `mcp_server_register` forward) — for observable
-        // parity.
-        if !mcp_host.is_empty() {
-            rt.fan_out(
-                json!({"type":"mcp_servers_change","event":{"type":"mcp_servers_change","servers":mcp_host.server_entries()}}),
-            );
-        }
     }
     // The session has started from here on (sidecar available or not) — a
     // peer whose `ready` arrives later (late handshake) gets the

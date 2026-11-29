@@ -1,4 +1,6 @@
-# Extension Bridge Protocol v6
+# Extension Bridge Protocol (current: v7)
+
+> Version history: v0 handshake → v1 providers → v2 MCP/tools_changed → v3 compaction → v4 shortcuts → v5 active tool set → v6 custom pane + `projectTrusted`/`mcp_server_register` → **v7 core-owned discovery + explicit TS list** (`init.extensions`, WP-1208). This document describes the v6 wire as the base; the v7 delta is additive (§ Core-owned discovery & explicit TS list).
 
 Spec coverage: S2 (bridge PoC), S5 (NDJSON over stdio, upstream `modes/rpc` framing). S3 is the acceptance context: unmodified upstream example extensions must work "wie gewohnt" for the headless-safe API slice through this protocol.
 
@@ -31,14 +33,14 @@ NDJSON over stdio, reusing upstream rpc-mode framing verbatim:
 ## Handshake
 
 1. Core spawns the sidecar with clean stdin/stdout.
-2. Core sends `init`: `protocolVersion: 6` plus the core capability set — which `extension_ui_request` methods the core implements (TUI adds `custom`, § Custom pane) and the blocking-command timeout — `projectTrusted: boolean` (WP-1102: the core's resolved project-trust decision; false gates project-scope extension loading). Since E3S5/WP-1405 (D13 final form) the core sends **no `mcpConfig`** — the field existed since v2 for the sidecar's built-in mcp extension, which E3S5 removed (the core is the only MCP connector, § MCP servers); an `init` that still carries one is ignored:
+2. Core sends `init`: `protocolVersion: 7` (v7 = v6 + the core's explicit `extensions` list, § Core-owned discovery & explicit TS list) plus the core capability set — which `extension_ui_request` methods the core implements (TUI adds `custom`, § Custom pane) and the blocking-command timeout — `projectTrusted: boolean` (WP-1102: the core's resolved project-trust decision; false gates project-scope extension loading). Since E3S5/WP-1405 (D13 final form) the core sends **no `mcpConfig`** — the field existed since v2 for the sidecar's built-in mcp extension, which E3S5 removed (the core is the only MCP connector, § MCP servers); an `init` that still carries one is ignored:
 
-   `{"id":"…","type":"init","protocolVersion":6,"capabilities":{"ui":["select","confirm","input","editor","notify"],"timeoutMs":30000}}` (TUI: `ui` gains `"custom"`)
+   `{"id":"…","type":"init","protocolVersion":7,"capabilities":{"ui":["select","confirm","input","editor","notify"],"timeoutMs":30000},"extensions":[{"path":"/home/u/.pi/extensions/foo/index.ts","kind":"ts"}]}` (TUI: `ui` gains `"custom"`)
 
    The `ui` list decides the extension UI mode (WP-505): non-empty → the sidecar wires the dialog UI context (`ctx.hasUI === true`, dialogs round-trip as `extension_ui_request`); empty → headless mode, the runner keeps the upstream noOp UI context (`ctx.hasUI === false`) and extensions take their upstream no-UI defaults (e.g. `permission-gate` blocks dangerous bash with `Dangerous command blocked (no UI for confirmation)`; `select`/`confirm` resolve to `undefined`/`false` without a dialog). The pi-rust v0 core is headless and sends `"ui": []`; a UI client (e.g. the M6 TUI) advertises its methods.
 
-3. Sidecar rejects a non-six `protocolVersion` with an `init` error response and exits non-zero.
-4. Sidecar loads extensions with the original loader, initializes `ExtensionRunner`, responds `success` with `data: { apiVersion: 0 }`, then emits the `ready` event. Load-time `pi.registerMcpServer` registrations are flushed as `mcp_server_register` requests **before** that init response (sidecar order; the response wait is async — a rejected or timed-out forward surfaces as `extension_error`). WP-1102: when `init.projectTrusted` is `false` (absent included), the sidecar excludes project-scope extensions — resolved paths under `<cwd>/.pi/` — before building the runner (agent-dir and explicitly configured paths are user/CLI scope and stay loaded).
+3. Sidecar rejects a `protocolVersion` other than 6 or 7 with an `init` error response and exits non-zero. (7 = current; 6 = the legacy own-discovery path, kept for an older core — § Core-owned discovery & explicit TS list.)
+4. Sidecar loads extensions, initializes `ExtensionRunner`, responds `success` with `data: { apiVersion: 0 }`, then emits the `ready` event. For a **v7** `init` it loads EXACTLY the `extensions` list (own discovery disabled); for a **v6** `init` (no `extensions`) it runs its own discovery, as before. Load-time `pi.registerMcpServer` registrations are flushed as `mcp_server_register` requests **before** that init response (sidecar order; the response wait is async — a rejected or timed-out forward surfaces as `extension_error`). WP-1102: when `init.projectTrusted` is `false` (absent included), the sidecar excludes project-scope extensions — resolved paths under `<cwd>/.pi/` — before building the runner (agent-dir and explicitly configured paths are user/CLI scope and stay loaded); this gate applies to the v7 explicit list exactly as it did to the sidecar's own discovery.
 5. **Capability negotiation**: `ready.events` lists the event names that have at least one registered handler. The core only sends events that appear in `ready.events` *and* in the core catalog below. An unknown or unsubscribed event is **logged and ignored, never fatal** (same rule in both directions).
 6. The core enters state `running` only after `ready`. An `init` error or spawn failure leaves it `stopped` (no extensions; built-ins + core-native models.json providers — E3S1, a Node-free run).
 7. **Late handshake (N-peer core, WP-1207 bug fix)**: with multiple peers, a peer's `ready` may arrive AFTER the session already started (the core's startup `session_start` fan-out happened while the peer was still handshaking). The core then sends that peer a `session_start` **catch-up** — the same line an early peer received (`reason: "startup"`) — right after activating it, so its `session_start` handlers see the same session context (model, cwd, session identity) as an early peer; without it the peer's handlers would run half-initialized. A peer without a `session_start` handler is unaffected (the dispatch skips unsubscribed events, § Handshake 5). A peer that was ready before the session started gets no catch-up (it already received the fan-out).
@@ -51,7 +53,7 @@ Core→sidecar. "F&F" = fire-and-forget (no response line); "decision" = blockin
 
 | direction | type | payload ref | mode | upstream precedent |
 |---|---|---|---|---|
-| core→ | `init` | `{ protocolVersion: 6, capabilities: { ui: string[], timeoutMs: number }, keybindings?: { action: string[] }, projectTrusted?: boolean }` → `data: { apiVersion: 0 }` | req/resp | new in v0; `mcpConfig` (new in v2) is **no longer sent since E3S5** — the sidecar's mcp registration path is gone, a legacy field is ignored; `keybindings` new in v4; `custom` capability new in v6; `projectTrusted` new in v6 (WP-1102; absent = untrusted) |
+| core→ | `init` | `{ protocolVersion: 7, capabilities: { ui: string[], timeoutMs: number }, keybindings?: { action: string[] }, projectTrusted?: boolean, extensions?: [{ path, kind }] }` → `data: { apiVersion: 0 }` | req/resp | new in v0; `mcpConfig` (new in v2) is **no longer sent since E3S5** — the sidecar's mcp registration path is gone, a legacy field is ignored; `keybindings` new in v4; `custom` capability new in v6; `projectTrusted` new in v6 (WP-1102; absent = untrusted); `extensions` (the core's explicit TS list) + `protocolVersion: 7` new in v7 (§ Core-owned discovery & explicit TS list) |
 | core→ | `session_start` | `SessionStartEvent` (`core/extensions/types.ts:776`) | F&F | `emit()` (`runner.ts:1103`) |
 | core→ | `before_agent_start` | trigger of `BeforeAgentStartUserEvent`/`BeforeAgentStartCustomEvent` (`types.ts:953-1000`) + rendered `systemPrompt` + optional `systemPromptOptions` (`BuildSystemPromptOptions` JSON subset: `cwd`, `forceSystemPrompt`, `sections`, `selectedTools`, `skills` — `core/system-prompt.ts`) → `data: { messages: BeforeAgentStartEventResult["message"][], systemPrompt?: string }` (`types.ts:1517`) | decision | `emitBeforeAgentStart()` (`runner.ts:1434`) |
 | core→ | `agent_start` | `AgentStartEvent` (`types.ts:981`) | F&F | `emit()` |
@@ -254,6 +256,64 @@ the editor, below dialogs).
 - Descriptor subset = the WP-707 production shapes: title + plain lines + list with cursor + one input + `blocked`. Out-of-subset components degrade to their `render(width)` lines (ANSI-stripped); a throwing factory resolves `undefined` with a sidecar log — never a crash.
 - The TUI never closes a pane itself: the component decides via `done`. While a pane is open, TUI keys route to the pane (not the editor).
 - **Timeout contract (same as the dialog manager)**: a pane resolves with the upstream default (`undefined`) after `capabilities.timeoutMs` — the sidecar timer starts when the pane opens, i.e. after the core already sent the blocking command, so it always fires before the core's request timeout; an unattended interactive pane therefore degrades its command to a typed error instead of degrading the bridge. A timed-out pane is closed the same way as a `done`-ended one: the sidecar emits `pane_close` (the TUI drops the pane) and resolves with the upstream default.
+
+## Core-owned discovery & explicit TS list (v7)
+
+**WP-1208 ([ADR 0004](adr/0004-rust-extension-share-discovery-and-trust.md)): the core owns extension discovery.** The sidecar no longer discovers TS extensions itself when spoken to at v7 — the core scans, classifies, and hands the sidecar an **explicit list** of TS extensions to load. The sidecar becomes a dumb loader for v7 inits.
+
+### The v7 wire delta (additive)
+
+`init` gains one optional field, `extensions`, and the version is `7`. Everything else on the v6 wire is unchanged. The `extensions` field is **sidecar-only**: the Rust extension peers receive the same v7 `init` but ignore the field (they are one extension each, discovered and spawned by the core directly — [ADR 0001](adr/0001-rust-extensions-as-bridge-subprocesses.md)).
+
+```json
+{"id":"h1","type":"init","protocolVersion":7,"capabilities":{"ui":[],"timeoutMs":30000},"projectTrusted":false,"extensions":[{"path":"/home/u/.pi/extensions/foo/index.ts","kind":"ts"},{"path":"/home/u/proj/.pi/extensions/bar.ts","kind":"ts"}]}
+```
+
+- `extensions: [{ path, kind: "ts" }]` — the core's discovered TS extension list, in discovery order (§ Order below). `path` is absolute. `kind` is always `"ts"` in v7 (Rust extensions are never in this list — they are separate peers, not sidecar-loaded).
+- **The sidecar loads EXACTLY this list** for a v7 `init` — its own discovery (`discoverAndLoadExtensions`) is disabled. The project-scope entries are still subject to the sidecar's `projectTrusted` gate (unchanged: when `projectTrusted` is `false`, resolved paths under `<cwd>/.pi/` are excluded) — so an untrusted project's TS extensions are still dropped, now by the same gate as before.
+- **Backward-compat decision (kept, documented)**: a v6 `init` (no `extensions` field, `protocolVersion: 6`) still runs the sidecar's own discovery, exactly as before. This fallback is retained for robustness (an older v6 core, or a test that exercises the legacy path); the core itself now always sends v7. A v7 `init` that omits `extensions` (or sends an empty list) loads **no** user TS extensions (built-ins only) — omission at v7 means "explicitly none", unlike v6 where omission means "discover yourself".
+
+### Core discovery & classification (ADR 0004)
+
+The core scans three scopes, in order, and classifies each candidate:
+
+- **Order**: `<cwd>/.pi/extensions` (project scope) → `<agentDir>/extensions` (agent scope) → each `--extension-dir` entry, in the order given (CLI scope). Within each directory, entries are sorted **alphabetically** (byte order). A candidate already discovered from an earlier location is deduped (by absolute path, per kind).
+- **Classification** of a directory entry:
+  - a subdirectory containing a `pi-ext.toml` manifest → a **Rust peer** (spawned by the core, below).
+  - a `.ts`/`.mts`/`.cts` file, or a directory with an entry point (`index.ts`/`index.js`/`main.ts`/`main.js`/`package.json` `main`) but no manifest → a **TS extension** (added to the explicit list, sidecar-loaded).
+- A configured `--extension-dir` path that is itself a Rust extension dir (has `pi-ext.toml`) is treated as that one Rust peer; a path that is a TS file is one TS entry; a container dir is scanned like the others.
+
+### The `pi-ext.toml` manifest (Rust extensions)
+
+A minimal TOML manifest (parsed by a small hand-rolled reader in `src/discovery.rs` — no new dependency; only the fields below are supported, unknown keys/sections are a clean error):
+
+```toml
+name = "my-ext"                # required, the extension's identity
+description = "…"              # optional
+
+# A single bin (any platform): the executable to spawn.
+bin = "target/release/my-ext"
+
+# …or per-target-triple bins (the build host's triple is selected):
+[bin]
+aarch64-unknown-linux-gnu = "target/aarch64/my-ext"
+x86_64-unknown-linux-gnu  = "target/x86_64/my-ext"
+```
+
+- `bin` is a string OR a `[bin]` table keyed by target triple. A relative path is resolved against the extension's directory. The core does **not** build extensions — `bin` points at an already-built executable to spawn over the bridge (ADR 0001).
+- **Clean-error contract**: a missing manifest, an unparseable manifest, a missing `bin` for the host triple, a `bin` that does not exist, or a `bin` that is not executable is a **logged diagnostic + skip** — never a crash, and it never prevents the other extensions (Rust or TS) from loading. The run continues.
+
+### Rust peers: spawn, order, trust
+
+- Each discovered Rust peer is spawned by the core (`transport::spawn_cmd`, ADR 0001) over the same NDJSON bridge transport as the sidecar, and joins `BridgeRuntime` as a peer. The **sidecar is peer #0**; Rust peers join in **discovery scan order** (project → agent → CLI, alphabetical within each dir) as peers #1..N.
+- Each Rust peer is given the SAME v7 `init` (it ignores the sidecar-only `extensions` field) and must answer `ready` before the session starts; the core waits for it (bounded by the init timeout). A peer that fails init or never readies is a clean diagnostic + skip (crash isolation: the run and the other extensions continue).
+- **Trust gate (WP-1102 resolution, reused — no fork)**: a **project-scope** Rust extension (under `<cwd>/.pi/extensions`) is **inert unless the project is trusted** — it is never spawned (zero effect: its tools are absent, exactly as if the extension were not there). Agent-scope and CLI-scope Rust extensions are NOT trust-gated (they are user/CLI scope, mirroring the TS side and the sidecar's current behavior). The gate is the WP-1102 `projectTrusted` resolution applied at the core's classification step, so an untrusted project's Rust extensions are skipped **before** any spawn attempt.
+
+### What did NOT change
+
+- The sidecar still loads its built-in extensions (tool-search, etc.) and still applies the `projectTrusted` gate to project-scope entries in the explicit list.
+- The Rust extension subprocess protocol is unchanged (bridge v6 over stdio, `pi-ext/src/process.rs`); v7 is a delta to the **core↔sidecar** `init` only, and the Rust peer's handshake now simply **accepts** `protocolVersion` 6 or 7 (it ignores the `extensions` field either way).
+- The `ready` payload, the message catalog, decision semantics, and the error/lifecycle model are unchanged.
 
 ## Out of scope for the v0 bridge
 

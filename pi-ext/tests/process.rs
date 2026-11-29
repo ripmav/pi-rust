@@ -123,14 +123,32 @@ impl Proc {
     /// Consumes (and answers) the load-time MCP forward, which goes out
     /// BEFORE the init response (sidecar order — pinned here).
     fn init_kb(&mut self, ui: &[&str], timeout_ms: u64, keybindings: Option<&Value>) -> Value {
+        self.init_full(6, ui, timeout_ms, keybindings, None)
+    }
+
+    /// The init handshake with an explicit `protocolVersion` and optional
+    /// extra top-level init fields (WP-1208: the v7 `extensions` list).
+    fn init_full(
+        &mut self,
+        protocol_version: u64,
+        ui: &[&str],
+        timeout_ms: u64,
+        keybindings: Option<&Value>,
+        extra: Option<&Value>,
+    ) -> Value {
         let mut init = json!({
             "id": "init-1",
             "type": "init",
-            "protocolVersion": 6,
+            "protocolVersion": protocol_version,
             "capabilities": { "ui": ui, "timeoutMs": timeout_ms },
         });
         if let Some(kb) = keybindings {
             init["keybindings"] = kb.clone();
+        }
+        if let Some(x) = extra {
+            for (k, v) in x.as_object().unwrap() {
+                init[k] = v.clone();
+            }
         }
         self.send(&init);
         // Wire order (sidecar): the load-time MCP forward lines go out
@@ -493,6 +511,34 @@ fn wrong_protocol_version_rejected() {
         .unwrap()
         .contains("Unsupported protocolVersion: 5"));
     p.wait_exit(1);
+}
+
+/// WP-1208 (bridge v7): a `protocolVersion: 7` init carrying the core's
+/// sidecar-only `extensions` list is ACCEPTED by the Rust peer — the v6→v7
+/// delta is backward-compatible: the handshake completes exactly as v6
+/// (the peer ignores `extensions` — it is the sidecar's TS list).
+#[test]
+fn v7_init_with_extensions_field_accepted() {
+    let mut p = Proc::spawn_demo();
+    let ready = p.init_full(
+        7,
+        &[],
+        2000,
+        None,
+        Some(&json!({ "extensions": [{ "path": "/x/a.ts", "kind": "ts" }] })),
+    );
+    assert_eq!(ready["apiVersion"], json!(0));
+    // The peer's own catalog is intact (the extensions field changed
+    // nothing: `ready.extensions` is the peer's own binary).
+    assert_eq!(
+        ready["extensions"][0]["path"].as_str().unwrap(),
+        env!("CARGO_BIN_EXE_pi-ext-demo")
+    );
+    // And it still serves commands.
+    p.send(&json!({ "id": "g7", "type": "command", "name": "greet", "args": "v7" }));
+    let resp = p.next_line("command response");
+    assert_eq!(resp["success"], json!(true));
+    assert_eq!(resp["data"]["args"], "v7");
 }
 
 /// Panic safety: a panicking command handler → a clean error response

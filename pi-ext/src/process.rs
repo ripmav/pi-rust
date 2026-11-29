@@ -13,8 +13,10 @@
 //! }
 //! ```
 //!
-//! 1. **Handshake** — wait for `init`, reject a non-six
-//!    `protocolVersion` (init error response + non-zero exit), run
+//! 1. **Handshake** — wait for `init`, reject an unknown
+//!    `protocolVersion` (6 and 7 are accepted — v7 is the v6 protocol
+//!    plus the core's `init.extensions` sidecar-only list, which a Rust
+//!    peer ignores; init error response + non-zero exit), run
 //!    [`Extension::init`] (a panic → init error + exit 1), answer
 //!    `apiVersion: 0`, emit `ready` with the catalog collected during
 //!    `init` (tools/commands/shortcuts — resolved against
@@ -768,10 +770,12 @@ async fn handshake<E: Extension>(
     };
 
     let id = init_v.get("id").and_then(Value::as_str).map(str::to_string);
-    // 2. validate protocolVersion (sidecar rule: reject non-six, exit
-    //    non-zero).
+    // 2. validate protocolVersion (sidecar rule: reject an unknown version,
+    //    exit non-zero). v7 (WP-1208) is the v6 protocol + the core's
+    //    explicit `init.extensions` TS list (a sidecar-only field — a Rust
+    //    peer ignores it); everything the peer sends/receives is the same.
     let version = init_v.get("protocolVersion").and_then(Value::as_u64);
-    if version != Some(6) {
+    if version != Some(6) && version != Some(7) {
         let shown = version
             .map(|v| v.to_string())
             .unwrap_or_else(|| "absent".into());
@@ -781,7 +785,7 @@ async fn handshake<E: Extension>(
             false,
             None,
             Some(format!(
-                "Unsupported protocolVersion: {shown} (this extension speaks 6)"
+                "Unsupported protocolVersion: {shown} (this extension speaks 6/7)"
             )),
         ));
         b.exit_flush(1).await;
