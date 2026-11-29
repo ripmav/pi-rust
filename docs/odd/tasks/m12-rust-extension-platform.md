@@ -1019,4 +1019,4 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   the 2 new tests), `cargo fmt` clean, clippy
   `--workspace --all-targets` 0 errors / no new warnings (the output is
   exactly the pre-existing set). Delivered on PR #197 (stack #192, on the
-  WP-1209 branch): CI re-run after the gap fixes.
+  WP-1209 branch): CI 7/7 green (run 46315000880).
