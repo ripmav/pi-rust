@@ -116,6 +116,14 @@ pub trait CoreHost: Send + Sync {
     /// `next_key`.
     fn pane_update(&self, _ext: &str, _pane_id: &str, _first: bool, _desc: &Value) {}
     fn pane_close(&self, _ext: &str, _pane_id: &str) {}
+    /// A host-side diagnostic line (the fault mark, the collision and
+    /// init-unwind lines): the host's LOGGING seam. The core routes it to
+    /// its own diagnostic sink (stderr headless, log file in TUI mode);
+    /// the default `eprintln!` is for non-TUI hosts — a raw stderr write
+    /// mid-session would corrupt the TUI frame.
+    fn log(&self, line: &str) {
+        eprintln!("{line}");
+    }
 }
 
 // =====================================================================
@@ -162,6 +170,9 @@ pub struct CoreExt {
     /// callback table's function pointers live in.
     #[allow(dead_code)]
     lib: Library,
+    /// The registry's host (the diagnostic seam — `mark_faulted`'s line
+    /// goes through `CoreHost::log`, never raw stderr).
+    host: Arc<dyn CoreHost>,
     /// The installed callback table (set during init).
     callbacks: Mutex<Option<PiCoreExtCallbacks>>,
     /// The extension state pointer `install_callbacks` was called with.
@@ -191,11 +202,12 @@ pub struct CoreExt {
 }
 
 impl CoreExt {
-    fn new(name: String, path: PathBuf, lib: Library) -> Self {
+    fn new(name: String, path: PathBuf, lib: Library, host: Arc<dyn CoreHost>) -> Self {
         Self {
             name,
             path,
             lib,
+            host,
             callbacks: Mutex::new(None),
             user_data: AtomicPtr::new(std::ptr::null_mut()),
             events: Mutex::new(Vec::new()),
@@ -253,11 +265,11 @@ impl CoreExt {
             return;
         }
         let detail = detail.map(|d| format!(": {d}")).unwrap_or_default();
-        eprintln!(
+        self.host.log(&format!(
             "[pi-ext] core extension {} ({}): faulted ({what}{detail}) — skipped for the rest of the session (the other extensions continue)",
             self.name,
             self.path.display(),
-        );
+        ));
     }
 
     /// The host-side fault boundary (the ADR backstop half): run the
@@ -700,7 +712,10 @@ impl CoreExt {
 /// in name order — the FIRST architecture-order slot (before the
 /// sidecar and the user peers).
 pub struct CoreExtRegistry {
-    host: Box<dyn CoreHost>,
+    /// The host (an `Arc` — every loaded extension holds a clone so the
+    /// diagnostics seam (`CoreHost::log`) is reachable from
+    /// `mark_faulted` without a registry back-pointer).
+    host: Arc<dyn CoreHost>,
     exts: Mutex<Vec<Arc<CoreExt>>>,
     /// The extension whose init is running (the registration vtable
     /// calls land through this slot: they carry the extension's
@@ -729,7 +744,7 @@ impl CoreExtRegistry {
     /// swap must never race the startup `load` either).
     pub fn empty(host: Box<dyn CoreHost>) -> Arc<Self> {
         Arc::new(Self {
-            host,
+            host: host.into(),
             exts: Mutex::new(Vec::new()),
             initing: Mutex::new(None),
         })
@@ -743,8 +758,9 @@ impl CoreExtRegistry {
     /// Returns the registry + the startup report lines (loaded /
     /// refused / skipped — the core logs each; none is fatal).
     pub fn load(dir: &Path, host: Box<dyn CoreHost>, seed: &Value) -> (Arc<Self>, Vec<String>) {
+        let host: Arc<dyn CoreHost> = host.into();
         let reg = Arc::new(Self {
-            host,
+            host: Arc::clone(&host),
             exts: Mutex::new(Vec::new()),
             initing: Mutex::new(None),
         });
@@ -862,7 +878,12 @@ impl CoreExtRegistry {
             // calls (registration, install_callbacks) resolve through
             // the registry by `user_data`. A failed init is popped —
             // anything registered during it is discarded.
-            let ext = Arc::new(CoreExt::new(name.clone(), path.clone(), lib));
+            let ext = Arc::new(CoreExt::new(
+                name.clone(),
+                path.clone(),
+                lib,
+                Arc::clone(&host),
+            ));
             {
                 reg.exts
                     .lock()
@@ -901,10 +922,10 @@ impl CoreExtRegistry {
             // down.
             let rc = catch_unwind(AssertUnwindSafe(|| unsafe { entry(&api) })).unwrap_or_else(
                 |payload| {
-                    eprintln!(
+                    reg.host.log(&format!(
                         "[pi-ext] core extension {name}: init unwound into the host: {} — skipped",
                         core::panic_message(&*payload)
-                    );
+                    ));
                     1
                 },
             );
@@ -1050,9 +1071,9 @@ impl CoreExtRegistry {
                     continue;
                 };
                 if !seen.insert(name.to_string()) {
-                    eprintln!(
+                    self.host.log(&format!(
                         "[pi-ext] core flag collision: '{name}' from an earlier extension is kept; the later one is dropped"
-                    );
+                    ));
                     continue;
                 }
                 out.push(f);
@@ -1077,9 +1098,9 @@ impl CoreExtRegistry {
             }
             for (name, description) in e.commands() {
                 if !seen.insert(name.clone()) {
-                    eprintln!(
+                    self.host.log(&format!(
                         "[pi-ext] core command collision: '{name}' from an earlier extension is kept; the later one is dropped"
-                    );
+                    ));
                     continue;
                 }
                 out.push((name, description));
@@ -1101,9 +1122,9 @@ impl CoreExtRegistry {
             }
             for (key, description) in e.shortcuts() {
                 if !seen.insert(key.clone()) {
-                    eprintln!(
+                    self.host.log(&format!(
                         "[pi-ext] core shortcut collision: '{key}' from an earlier extension is kept; the later one is dropped"
-                    );
+                    ));
                     continue;
                 }
                 out.push((key, description));
@@ -1696,6 +1717,11 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
         assert_eq!(ext.commands()[0].0, "stubcmd");
         assert_eq!(ext.flags()[0]["name"], "stubflag");
         assert!(ext.provider_models().contains_key("stubprov/m1"));
+        // The REGISTRY-level seam the TUI's model picker merges (the
+        // WP-1210 bug fix 1): after load, the core-ext's model is in the
+        // registry's `ext_models()` aggregation — the value the cli
+        // merges into the picker's `extra_models` after `set_core`.
+        assert!(reg.ext_models().contains_key("stubprov/m1"));
         assert!(ext.subscribed("tool_call"));
         // The active-set rule: no exposure/defaultActive → active.
         assert_eq!(ext.active_tools().len(), 2);
@@ -1927,6 +1953,98 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
                 .any(|l| l.contains("zzbad") && l.contains("init failed")),
             "{report:?}"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The WP-1210 bug fix 2 seam: the host-side diagnostics (the fault
+    /// mark, the collision lines) go through the `CoreHost::log` seam —
+    /// NEVER raw `eprintln!` (in TUI mode the process stderr targets the
+    /// terminal the TUI renders into; a mid-session fault line would
+    /// corrupt the frame). The capturing host asserts the lines arrive
+    /// via `log`.
+    #[derive(Clone)]
+    struct CapturingHost {
+        lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl CoreHost for CapturingHost {
+        fn register_mcp_server(&self, _ext: &str, _name: &str, _cfg: &Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn log(&self, line: &str) {
+            self.lines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(line.to_string());
+        }
+    }
+
+    #[test]
+    fn fault_line_goes_through_the_host_log_seam() {
+        let _g = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tmpdir("diagfault");
+        let _s = compile_stub(&tmp, "stub", STUB);
+        let p = tmp.join(format!("libpi-ext-stub.{}", lib_ext()));
+        write_manifest(&tmp, &[("stub", PI_EXT_CORE_API_VERSION, &sha256_of(&p))]);
+        let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (reg, _report) = CoreExtRegistry::load(
+            &tmp,
+            Box::new(CapturingHost {
+                lines: lines.clone(),
+            }),
+            &seed(),
+        );
+        let ext = &reg.extensions()[0];
+        // `boomtool` panics (the cdylib catches it → the FAULT_MARKER
+        // error) → the host marks the extension faulted.
+        ext.invoke_tool("boomtool", &json!({}));
+        assert!(ext.is_faulted(), "the host must mark the extension faulted");
+        let got = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            got.iter()
+                .any(|l| l.contains("faulted") && l.contains("stub")),
+            "the fault line must go through CoreHost::log: {got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collision_lines_go_through_the_host_log_seam() {
+        let _g = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Two libraries, the SAME flag name (and command + shortcut
+        // names — one line per collision category).
+        let tmp = tmpdir("diagcol");
+        let a = compile_stub(&tmp, "alpha", STUB);
+        let b = compile_stub(&tmp, "beta", STUB);
+        write_manifest(
+            &tmp,
+            &[
+                ("alpha", PI_EXT_CORE_API_VERSION, &sha256_of(&a)),
+                ("beta", PI_EXT_CORE_API_VERSION, &sha256_of(&b)),
+            ],
+        );
+        let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (reg, _report) = CoreExtRegistry::load(
+            &tmp,
+            Box::new(CapturingHost {
+                lines: lines.clone(),
+            }),
+            &seed(),
+        );
+        assert_eq!(reg.extensions().len(), 2);
+        // The aggregations log the collisions (the earlier extension
+        // wins each one).
+        assert_eq!(reg.flags().len(), 1);
+        assert_eq!(reg.commands().len(), 1);
+        assert_eq!(reg.shortcuts().len(), 0, "the stub registers no shortcuts");
+        let got = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for what in ["core flag collision", "core command collision"] {
+            assert!(
+                got.iter().any(|l| l.contains(what)),
+                "'{what}' must go through CoreHost::log: {got:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

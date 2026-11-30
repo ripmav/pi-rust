@@ -23,6 +23,11 @@ pub fn reset() {
     *SINK.lock().unwrap() = None;
 }
 
+/// Serialize tests that swap the process-global sink (any test writing
+/// corelog lines while another holds the file sink would lose them).
+#[cfg(test)]
+pub static SINK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub fn line(msg: &str) {
     let mut g = SINK.lock().unwrap();
     match g.as_mut() {

@@ -1020,3 +1020,86 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `--workspace --all-targets` 0 errors / no new warnings (the output is
   exactly the pre-existing set). Delivered on PR #197 (stack #192, on the
   WP-1209 branch): CI 7/7 green (run 46315000880).
+- **L24** (2026-11-30): WP-1210 bug-review fixes 1–3 (PR #197 bug
+  review: 3 low, no high/med). All three fixed on the same branch/PR.
+  1. **Bug 1 — the TUI model picker never listed core-ext provider
+     models (the WP's own comment was wrong).** `cli.rs` computed
+     `extra_models` (the picker's `with_extra_models` feed — a static
+     `Vec` set once) BEFORE `load_core_exts`/`set_core`: at that moment
+     `rt.ext_models()` could only see the placeholder's EMPTY core slot,
+     so the core-ext merge was always empty and a core extension's
+     registered provider models never appeared in the picker. Fix:
+     `extra_models` is now built in two stages — the core-native
+     models.json + plugin models first, and the `rt.ext_models()` merge
+     (the runtime's architecture-order aggregation, the same seam as
+     commands/shortcuts) moved to immediately AFTER the `set_core`
+     startup step — the TUI is constructed after that, so the picker
+     sees them. The stale comment claiming the pre-load order was fine
+     is replaced by the corrected note. Test pins: (a) the pi-ext
+     `loads_manifest_verified_library_in_name_order` (matrix
+     `docs/tests/pi-ext-host.md` T-01) now asserts the REGISTRY-level
+     seam — after load, `reg.ext_models()` carries the stub's
+     `stubprov/m1` (the value the cli merges); (b) NEW
+     `core_ext_provider_model_reaches_the_model_picker` (matrix
+     `docs/tests/bridge.md` T-15) — a REAL core-ext stub cdylib
+     registering provider model `stubprov/m1` (with `api` — the merge
+     parses against the registry `Model` shape), manifest-verified +
+     dlopened; the runtime (placeholder core slot + dead sidecar) gets
+     `rt.set_core(reg)` and the cli's exact merge expression, read
+     AFTER `set_core`, must contain the model; a `TuiApp` fed with those
+     `extra_models` lists `stubprov/m1` in the opened model picker.
+  2. **Bug 2 — host-side fault diagnostics printed to raw stderr (TUI
+     frame corruption on a mid-session fault).** The `mark_faulted`
+     line, the init-unwind line and the three collision lines
+     (`flags`/`commands`/`shortcuts`) used `eprintln!`; in TUI mode the
+     process stderr targets the terminal the TUI renders into. Fix: a
+     new `CoreHost::log(&self, line)` seam on the trait (default
+     `eprintln!` — non-TUI hosts); `CoreExtRegistry` now holds the host
+     as an `Arc` (every loaded `CoreExt` keeps a clone, so
+     `mark_faulted` needs no registry back-pointer); ALL FIVE host-side
+     diagnostic lines route through `host.log`; the core's
+     `CoreExtHost` overrides `log` to `crate::corelog` (the core's log
+     line sink — stderr headless, the TUI log file in TUI mode, the
+     same path the sidecar/peer diagnostics take). Eprintln sweep of
+     the host/loader path: `pi-ext/src/host.rs` 5/5 routed (256,
+     904, 1053, 1080, 1104 — pre-fix line numbers), `src/coreext.rs`
+     had none (already all `corelog::line`). Test pins: NEW
+     `fault_line_goes_through_the_host_log_seam` +
+     `collision_lines_go_through_the_host_log_seam` (matrix T-10/T-11)
+     — a capturing `CoreHost` asserts the fault line (the panicking
+     `boomtool` → `FAULT_MARKER` → `mark_faulted`) and the
+     flag+command collision lines arrive via `log`, never raw stderr.
+  3. **Bug 3 — a broken `PI_RUST_CORE_EXT_DIR` override was silently
+     ignored.** `find_core_ext_dir` was `pb.is_dir().then_some(pb)` — a
+     nonexistent/typo'd dir yielded `None` (empty registry, ZERO
+     diagnostics, and the normal discovery was skipped entirely, since
+     the env-var branch returned early). Fix: when the var is SET but
+     the path is not a usable dir, emit ONE corelog line
+     (`PI_RUST_CORE_EXT_DIR=… is not a directory — no core extensions
+     loaded` — the `find_sidecar` diagnostic style: the fact + the var
+     name) and let the normal discovery (cwd-upward, executable dir)
+     proceed below. Test pins: (a) NEW in-crate
+     `coreext::tests::broken_core_ext_dir_override_logs_and_falls_back`
+     — bad env var + a captured corelog file (the sink swap serialized
+     on a new shared `corelog::SINK_LOCK`, which also replaced the
+     bridge test module's local lock): asserts the diagnostic AND that
+     discovery STILL PROCEEDS (it returns the repo dev tree's
+     `core-ext/` dir from the cwd-upward walk); (b) NEW e2e
+     `broken_core_ext_dir_override_logs_and_run_continues` (matrix
+     `docs/tests/core_ext.md` T-05) — the real binary with the var
+     pointed at a nonexistent dir + a clean cwd: exit 0 (the run
+     continues without core extensions) and the diagnostic on stderr.
+  Docs: `docs/core-extension-abi.md` — the `CoreHost` list gains the
+  `log` seam (fault/collision/init-unwind lines via the seam; the
+  core's corelog routing, the TUI-frame rationale); the
+  `PI_RUST_CORE_EXT_DIR` bullet gains the set-but-broken diagnostic +
+  fallback-to-discovery behavior; the TUI-surface paragraph gains the
+  model picker's `ext_models` after-`set_core` merge. Matrices:
+  T-01/T-10/T-11 (`docs/tests/pi-ext-host.md`), T-15
+  (`docs/tests/bridge.md`), T-05 (`docs/tests/core_ext.md`).
+  Tests: full workspace `cargo test` green (587 passed / 0 failed — the
+  582 baseline + the 5 new tests), `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors / no new warnings (the output is
+  exactly the pre-existing set: the `pi-ext` core.rs/wire let-else +
+  size warnings and the trust-test unused-mut). Delivered on PR #197
+  (stack #192, on the WP-1209 branch): CI running.

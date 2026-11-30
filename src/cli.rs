@@ -993,19 +993,12 @@ pub async fn run() -> Result<i32> {
     // WP-1401/E3S1: the core-native models.json models for the TUI model
     // picker (the effective registry itself is built lazily — see
     // `Core::registry`; the bundled catalog must not parse at startup,
-    // WP-905 idle-RSS baseline).
-    let extra_models = {
-        let mut extra = models_json.core_models();
-        extra.extend(plugins.all_models());
-        // WP-1210: the core-ext-registered models (the picker lists them;
-        // the runtime serves their streams in-process).
-        extra.extend(
-            rt.ext_models()
-                .values()
-                .filter_map(|m| serde_json::from_value::<crate::registry::Model>(m.clone()).ok()),
-        );
-        extra
-    };
+    // WP-905 idle-RSS baseline). The WP-1210 core-ext-registered models
+    // join AFTER `load_core_exts`/`set_core` below (they only exist once
+    // the in-process registry is installed — the TUI is constructed
+    // after that, so the picker sees them).
+    let mut extra_models = models_json.core_models();
+    extra_models.extend(plugins.all_models());
     let ctx = Arc::new(Core {
         rt: rt.clone(),
         session: session.clone(),
@@ -1093,6 +1086,17 @@ pub async fn run() -> Result<i32> {
             crate::corelog::line(&format!("[core] {line}"));
         }
     }
+    // WP-1210 (bug fix): the core-ext-registered models join the TUI
+    // model picker NOW — after `set_core`, the moment the in-process
+    // registry is installed (the pre-load merge could only see the
+    // placeholder's empty core slot, so a core-ext provider model never
+    // appeared in the picker). The runtime's architecture-order
+    // aggregation, the same seam as commands/shortcuts.
+    extra_models.extend(
+        rt.ext_models()
+            .values()
+            .filter_map(|m| serde_json::from_value::<crate::registry::Model>(m.clone()).ok()),
+    );
     // WP-1207: one event task for all peers; the runtime's per-peer pumps
     // feed it tagged (peer, line) events.
     tokio::spawn(crate::agent::event_task(

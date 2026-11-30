@@ -319,3 +319,28 @@ fn sha256_mismatch_refuses_the_library() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// E5: a set-but-broken `PI_RUST_CORE_EXT_DIR` (WP-1210 bug fix 3):
+/// ONE diagnostic (a typo'd/missing dir no longer yields a silent empty
+/// registry) and the run continues — the normal discovery proceeds (this
+/// clean cwd has no `core-ext/`, so the session simply runs without core
+/// extensions).
+#[test]
+fn broken_core_ext_dir_override_logs_and_run_continues() {
+    let tmp = tmp_dir("badenv");
+    let bad = tmp.join("does-not-exist");
+    let scenario = json!({
+        "user_messages": ["hi"],
+        "model_scripts": [[{ "text": "ok" }]]
+    });
+    let (code, _stdout, stderr) = run_packed(&tmp, &scenario, &bad, &[]);
+    assert_eq!(
+        code, 0,
+        "a broken override must not break the run; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("PI_RUST_CORE_EXT_DIR=") && stderr.contains("is not a directory"),
+        "missing broken-override diagnostic: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1625,13 +1625,6 @@ mod tests {
         CoreExtRegistry::empty(Box::new(NullHost))
     }
 
-    /// Serializes the in-crate tests that route `corelog` to a file (the
-    /// sink is process-global; only one test may own it at a time). Other
-    /// tests' lines may still land in the file — the per-peer needles are
-    /// unique names, so they are filtered out by the counts. (A `tokio`
-    /// mutex: the guard is held across the test's await points.)
-    static CORELOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// Count the per-peer DEGRADED diagnostic lines for one peer's path in
     /// a captured `corelog` file (bug #4: the diagnostic must be total —
     /// exactly one per Running→Degraded transition).
@@ -2486,7 +2479,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let _guard = CORELOG_LOCK.lock().await;
+        let _guard = crate::corelog::SINK_LOCK.lock().await;
         let log_path = tmp.join("corelog.txt");
         crate::corelog::set_log_file(&log_path);
 
@@ -2545,6 +2538,15 @@ mod tests {
         drop(_guard);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// Serializes the tests that `dlopen` a core-ext stub cdylib: the
+    /// process-global vtable slot (`install_active`) is clobbered by a
+    /// CONCURRENT `CoreExtRegistry::load` mid-init (the in-flight
+    /// extension's registrations would resolve against the other
+    /// registry and be dropped — the L23 flake). The guard is a `std`
+    /// mutex held over the synchronous compile+load only (never across
+    /// an await).
+    static COREEXT_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// The core-ext stub cdylib source (raw ABI, std only — the pi-ext
     /// host-test pattern): registers ONE command (`corecmd`) and ONE
@@ -2614,10 +2616,9 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
 
         // 1. A REAL core-ext stub cdylib (rustc raw ABI, the pi-ext
         //    host-test pattern) in the packed layout, manifest-verified and
-        //    dlopened through `CoreExtRegistry::load` — the only test in
-        //    this binary that loads, so no process-global ACTIVE lock is
-        //    needed (the other bridge tests use `test_core()`, an empty
-        //    registry that never installs).
+        //    dlopened through `CoreExtRegistry::load` (serialized on
+        //    `COREEXT_LOAD_LOCK` — the process-global vtable slot).
+        let _load_guard = COREEXT_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp.join("core-ext");
         std::fs::create_dir_all(&dir).unwrap();
         let lib_ext = if cfg!(windows) {
@@ -2661,6 +2662,7 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
             &json!({ "mode": "headless", "cwd": "/tmp" }),
         );
         assert_eq!(core_reg.extensions().len(), 1, "{report:?}");
+        drop(_load_guard);
 
         // 2. The runtime: the stub registry as the core slot + a fake
         //    sidecar (its own command + shortcut, the key in mixed case —
@@ -2804,6 +2806,148 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
             Some(TuiAction::BridgeShortcut {
                 key: "ctrl+shift+k".into()
             })
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The WP-1210 bug fix 1 stub: registers ONE provider model
+    /// (`stubprov/m1` — with `api`, so the picker merge's `Model`
+    /// parse keeps it) and nothing else.
+    const MODEL_STUB: &str = r#"
+use std::ffi::c_void;
+
+#[repr(C)]
+struct Api {
+    abi_version: u32,
+    initial_ctx: *const u8,
+    register_tool: extern "C" fn(*mut c_void, *const u8),
+    on: extern "C" fn(*mut c_void, *const u8),
+    register_command: extern "C" fn(*mut c_void, *const u8),
+    register_shortcut: extern "C" fn(*mut c_void, *const u8),
+    register_flag: extern "C" fn(*mut c_void, *const u8),
+    register_provider: extern "C" fn(*mut c_void, *const u8),
+}
+
+static PROV: &[u8] = b"{\"name\":\"stubprov\",\"models\":[{\"provider\":\"stubprov\",\"id\":\"m1\",\"api\":\"openai\"}]}\0";
+static MARK: u8 = 0;
+
+#[no_mangle]
+pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
+    if api.is_null() { return 1; }
+    if (*api).abi_version != 1 { return 1; }
+    ((*api).register_provider)(&MARK as *const u8 as *mut c_void, PROV.as_ptr() as *const u8);
+    0
+}
+"#;
+
+    /// WP-1210 bug fix 1: a core extension's REGISTERED PROVIDER MODEL
+    /// reaches the TUI model picker — the SAME seam the TUI uses: the
+    /// cli merges the runtime's `ext_models()` aggregation (the
+    /// architecture-order read over the INSTALLED core registry) into
+    /// the picker's `extra_models` AFTER `load_core_exts`/`set_core`, and
+    /// the TUI is constructed after that. Before the fix the merge ran
+    /// BEFORE `set_core` (the placeholder's empty core slot) — a core-ext
+    /// model never appeared in the picker.
+    #[tokio::test]
+    async fn core_ext_provider_model_reaches_the_model_picker() {
+        use crate::tui::TuiApp;
+        use sha2::{Digest, Sha256};
+
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1210-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. A REAL core-ext stub cdylib registering one provider model
+        //    (rustc raw ABI, the pi-ext host-test pattern), manifest-
+        //    verified + dlopened through `CoreExtRegistry::load`.
+        let _load_guard = COREEXT_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp.join("core-ext");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_ext = if cfg!(windows) {
+            "dll"
+        } else if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let lib = dir.join(format!("libpi-ext-modelstub.{lib_ext}"));
+        std::fs::write(dir.join("modelstub.rs"), MODEL_STUB).unwrap();
+        let st = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--crate-type", "cdylib", "-O", "-o"])
+            .arg(&lib)
+            .arg(dir.join("modelstub.rs"))
+            .output()
+            .expect("running rustc");
+        assert!(
+            st.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let mut h = Sha256::new();
+        h.update(std::fs::read(&lib).unwrap());
+        let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({ "extensions": [{ "name": "modelstub", "apiVersion": 1, "sha256": sha }] })
+                .to_string(),
+        )
+        .unwrap();
+        struct NullHost;
+        impl pi_ext::host::CoreHost for NullHost {
+            fn register_mcp_server(&self, _e: &str, _n: &str, _c: &Value) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let (core_reg, report) = CoreExtRegistry::load(
+            &dir,
+            Box::new(NullHost),
+            &json!({ "mode": "headless", "cwd": "/tmp" }),
+        );
+        assert_eq!(core_reg.extensions().len(), 1, "{report:?}");
+        drop(_load_guard);
+
+        // 2. The runtime as the cli has it at load time: the placeholder
+        //    core slot + a dead sidecar (no peer work here).
+        let (dead, ev) = BridgeClient::dead();
+        let (rt, _events, _sidecar_ready) = BridgeRuntime::new(
+            test_core(),
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            Vec::new(),
+        );
+        let rt = Arc::new(rt);
+        // The cli's startup step (AFTER the load): install the registry.
+        rt.set_core(core_reg);
+
+        // 3. THE PIN — the picker merge the cli now runs AFTER `set_core`
+        //    (the same expression the cli uses):
+        let mut extra_models: Vec<crate::registry::Model> = Vec::new();
+        extra_models.extend(
+            rt.ext_models()
+                .values()
+                .filter_map(|m| serde_json::from_value::<crate::registry::Model>(m.clone()).ok()),
+        );
+        assert!(
+            extra_models
+                .iter()
+                .any(|m| m.provider == "stubprov" && m.id == "m1"),
+            "the core-ext model must be in the merged extra models: {extra_models:?}"
+        );
+        // …and the picker surface the TUI renders: the model shows up in
+        // the picker items (`provider/model` labels).
+        let mut app = TuiApp::new("m", "cwd", "s").with_extra_models(extra_models);
+        app.open_model_picker();
+        let items = app
+            .picker
+            .as_ref()
+            .expect("the picker must be open")
+            .items
+            .clone();
+        assert!(
+            items.iter().any(|i| i.value == "stubprov/m1"),
+            "the picker must list the core-ext model: {:?}",
+            items.iter().map(|i| i.value.as_str()).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

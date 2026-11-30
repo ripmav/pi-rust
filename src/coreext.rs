@@ -38,8 +38,17 @@ use crate::model::DEFAULT_COMPACT_SUMMARY;
 /// no `libpi-ext-*` libraries, so even a dev-tree hit loads nothing).
 pub fn find_core_ext_dir(cwd: &Path) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PI_RUST_CORE_EXT_DIR") {
-        let pb = PathBuf::from(p);
-        return pb.is_dir().then_some(pb);
+        let pb = PathBuf::from(&p);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+        // A set-but-broken override must not vanish silently (one
+        // diagnostic — the fact + the var name, the `find_sidecar`
+        // style); the normal discovery (cwd-upward, executable dir)
+        // still proceeds below.
+        crate::corelog::line(&format!(
+            "PI_RUST_CORE_EXT_DIR={p} is not a directory — no core extensions loaded"
+        ));
     }
     let mut roots = vec![cwd.to_path_buf()];
     if let Ok(exe) = std::env::current_exe() {
@@ -242,6 +251,14 @@ impl CoreExtHost {
 }
 
 impl CoreHost for CoreExtHost {
+    /// The host-side diagnostics (the fault mark, the collision and
+    /// init-unwind lines): the core's log sink — stderr headless, the TUI
+    /// log file in TUI mode (a raw `eprintln!` mid-session would corrupt
+    /// the TUI frame, which is exactly where a mid-session fault lands).
+    fn log(&self, line: &str) {
+        crate::corelog::line(line);
+    }
+
     /// A load-time MCP forward: the core hosts the server itself (D13) —
     /// the sidecar's registration path is gone, so the core-ext path is
     /// the same `register_server` (the typed error is the vtable's error
@@ -406,5 +423,37 @@ impl CoreHost for CoreExtHost {
             .ctx
             .ui_tx
             .send(json!({"type":"pane_close","id":pane_id}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_core_ext_dir;
+    use std::path::Path;
+    /// WP-1210 bug fix 3: a set-but-broken `PI_RUST_CORE_EXT_DIR` (the
+    /// silent-empty-registry state is gone): ONE diagnostic, and the
+    /// NORMAL discovery still proceeds — from this test's cwd (the repo
+    /// root) the cwd-upward walk finds the dev tree's `core-ext/` dir.
+    #[tokio::test]
+    async fn broken_core_ext_dir_override_logs_and_falls_back() {
+        let _guard = crate::corelog::SINK_LOCK.lock().await;
+        let tmp =
+            std::env::temp_dir().join(format!("pi-rust-coreext-baddir-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let log_path = tmp.join("corelog.txt");
+        crate::corelog::set_log_file(&log_path);
+        std::env::set_var("PI_RUST_CORE_EXT_DIR", tmp.join("does-not-exist"));
+        let dir =
+            find_core_ext_dir(Path::new(".")).expect("the normal discovery must still proceed");
+        assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new("core-ext")));
+        let got = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            got.contains("PI_RUST_CORE_EXT_DIR=") && got.contains("is not a directory"),
+            "the broken override must log one diagnostic: {got:?}"
+        );
+        std::env::remove_var("PI_RUST_CORE_EXT_DIR");
+        crate::corelog::reset();
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

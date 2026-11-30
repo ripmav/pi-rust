@@ -403,7 +403,12 @@ default), `ui_response`, `send_user_message`, `append_entry`,
 `set_session_name`, `set_model`, `set_thinking_level`, `execute_tool`,
 `exec`, `set_active_tools` (reserved in v1 — the core's `CoreExtHost`
 no-ops it), `pane_update`, `pane_close`, `get_flag` (default `None` —
-no CLI flag surface exists yet, so the core returns "no occurrence").
+no CLI flag surface exists yet, so the core returns "no occurrence"),
+and `log` (the host's diagnostic seam — the fault mark, the collision
+and init-unwind lines route through it instead of raw stderr; default
+`eprintln!` for non-TUI hosts, the core's `CoreExtHost` overrides it to
+the core's log sink: stderr headless, log file in TUI mode — a raw
+stderr write mid-session would corrupt the TUI frame).
 The threading contract: a target runs on the **calling** thread (a tokio
 worker for tool/command/stream paths, the TUI thread for pane keys);
 targets that need the async core spawn a task on the captured runtime
@@ -448,6 +453,11 @@ library per core extension:
   normal no-core-extension state); `install.sh`'s whole-tree copy
   unpacks it next to the binary.
 - `PI_RUST_CORE_EXT_DIR` overrides the dir (mirrors `PI_RUST_SIDECAR`).
+  A set-but-broken value (missing path or not a directory) logs ONE
+  diagnostic (`PI_RUST_CORE_EXT_DIR=… is not a directory — no core
+  extensions loaded`) and the normal discovery (cwd-upward, then the
+  executable's dir) still proceeds — it never silently yields an empty
+  registry.
 
 ### Decision order & the TUI surface
 
@@ -471,7 +481,10 @@ The **TUI consumers** see core-ext registrations through the same path
 as a peer's: the slash menu's extension commands and the shortcut
 keybinding loop are fed from the runtime's architecture-order
 aggregations (`BridgeRuntime::commands()` / `shortcuts()` — core
-extensions first, then the peers), and dispatch of both goes through
+extensions first, then the peers), the model picker's extra models are
+the runtime's `ext_models()` aggregation merged AFTER the registry is
+installed (`set_core` — the core-ext's registered provider models
+appear in the picker), and dispatch of both goes through
 `BridgeRuntime::request` (core-first, in-process). Core panes render on
 the TUI's pane surface (`pane_open`/`pane_update`/`pane_close` — the core
 vtable has no `pane_open` slot; the first `pane_update` is the open
