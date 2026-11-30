@@ -1097,6 +1097,19 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   model picker's `ext_models` after-`set_core` merge. Matrices:
   T-01/T-10/T-11 (`docs/tests/pi-ext-host.md`), T-15
   (`docs/tests/bridge.md`), T-05 (`docs/tests/core_ext.md`).
+  **CI flake fix (found on the first run, 46326463170):** the macOS job
+  went red in the PRE-EXISTING `hello_e2e_through_the_real_core` — each
+  of the four `packed_hello` e2e tests spawns its own `cargo build -p
+  hello` child into the SHARED target dir, and a sibling cargo
+  mid-rebuild left `target/debug` without the cdylib while the other
+  tests checked it (their build exits 0, the artifact momentarily
+  absent — the sibling builds settled it ~0.4 s later; the same suite
+  shape flaked before: the L22-era windows run 46299372298 hit the
+  family on all four tests). Fix (test hygiene, no behavior change):
+  the ensure-build in `packed_hello` is now serialized on a process
+  lock (at the check-after-build no sibling cargo can be mid-rebuild)
+  with ONE retry if the artifact is still missing after a successful
+  build.
   Tests: full workspace `cargo test` green (587 passed / 0 failed — the
   582 baseline + the 5 new tests), `cargo fmt` clean, clippy
   `--workspace --all-targets` 0 errors / no new warnings (the output is

@@ -17,3 +17,9 @@ N-peer runtime, the peer paths unchanged), `tests/extension_bridge.rs`
 (the sidecar e2e), the `pi-ext` unit suite incl. the host loader
 (`docs/tests/pi-ext-host.md`), and the release smoke (the packed
 `core-ext/` dlopens in the staged artifact — `.github/workflows/release.yml`).
+Test-hygiene note (WP-1210 bug fix 3): the four `packed_hello` e2e tests
+run in parallel and each ensured the `hello` cdylib with its own
+`cargo build -p hello` child into the shared target dir — a sibling
+cargo mid-rebuild could hold the cdylib away from `target/debug` (CI
+flake, run 46326463170); the ensure-build is now serialized on a
+process lock with one retry.

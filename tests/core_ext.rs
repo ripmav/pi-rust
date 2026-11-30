@@ -50,32 +50,57 @@ fn make_executable(p: &Path) {
     }
 }
 
+/// The four `packed_hello` e2e tests run in PARALLEL and each would spawn
+/// its own `cargo build -p hello` child into the SHARED target dir: a
+/// sibling cargo mid-rebuild can hold the cdylib away from `target/debug`
+/// (a CI flake observed it — build exits 0, artifact momentarily absent),
+/// so the ensure-build is serialized here (cargo's own file lock already
+/// serializes the builds; this keeps the check-after-build inside the
+/// window where no sibling cargo can be mid-rebuild).
+static HELLO_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Build the real `hello` cdylib (dev profile — the same build the test
 /// harness uses) and pack it into a `core-ext/`-layout dir. Returns the
 /// dir; `manifest` is filled unless `sha_override`/`api` say otherwise
 /// (the refusal tests corrupt one field).
 fn packed_hello(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
-    let st = Command::new("cargo")
-        .args(["build", "-p", "hello"])
-        .current_dir(repo())
-        .output()
-        .expect("cargo build hello");
-    assert!(
-        st.status.success(),
-        "cargo build hello: {}",
-        String::from_utf8_lossy(&st.stderr)
-    );
-    // The cargo cdylib name: `libhello.<ext>` on unix, `hello.<ext>` on
-    // Windows (no lib prefix).
-    let built = ["libhello", "hello"]
-        .iter()
-        .map(|stem| {
-            repo()
-                .join("target/debug")
-                .join(format!("{stem}.{}", lib_ext()))
+    let _guard = HELLO_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let candidates = || {
+        // The cargo cdylib name: `libhello.<ext>` on unix, `hello.<ext>`
+        // on Windows (no lib prefix).
+        ["libhello", "hello"]
+            .iter()
+            .map(|stem| {
+                repo()
+                    .join("target/debug")
+                    .join(format!("{stem}.{}", lib_ext()))
+            })
+            .find(|p| p.exists())
+    };
+    let build = || {
+        let st = Command::new("cargo")
+            .args(["build", "-p", "hello"])
+            .current_dir(repo())
+            .output()
+            .expect("cargo build hello");
+        assert!(
+            st.status.success(),
+            "cargo build hello: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+    };
+    build();
+    // The artifact can be momentarily absent right after a successful
+    // build (a sibling cargo mid-rebuild rewrote it — the flake above);
+    // one retry settles it.
+    let built = candidates()
+        .or_else(|| {
+            build();
+            candidates()
         })
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("hello cdylib missing in target/debug (libhello|hello)"));
+        .unwrap_or_else(|| {
+            panic!("hello cdylib missing in target/debug (libhello|hello) after retry")
+        });
     let dir = tmp.join("core-ext");
     std::fs::create_dir_all(&dir).unwrap();
     let packed = dir.join(format!("libpi-ext-hello.{}", lib_ext()));
