@@ -425,6 +425,7 @@ library per core extension:
 
 ```
 <install>/core-ext/libpi-ext-hello.so            # .so / .dylib / .dll
+<install>/core-ext/libpi-ext-permission-gate.so  # WP-1212 (one per core extension)
 <install>/core-ext/manifest.json
 ```
 
@@ -434,7 +435,8 @@ library per core extension:
 ```json
 {
   "extensions": [
-    { "name": "hello", "apiVersion": 1, "sha256": "<sha256 hex of the packed library>" }
+    { "name": "hello", "apiVersion": 1, "sha256": "<sha256 hex of the packed library>" },
+    { "name": "permission-gate", "apiVersion": 1, "sha256": "<sha256 hex of the packed library>" }
   ]
 }
 ```

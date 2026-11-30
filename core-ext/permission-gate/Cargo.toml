@@ -1,0 +1,18 @@
+[package]
+name = "permission-gate"
+version = "0.1.0"
+edition = "2021"
+description = "The `permission-gate` core extension (WP-1212, ADR 0005): the upstream `permission-gate.ts` ported to a cdylib — the blocking-decision + UI-dialog reference port"
+publish = false
+
+[lib]
+# cdylib: what the core `dlopen`s (ADR 0006); rlib: so the integration
+# tests (the dlopen host) can link against the same workspace.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pi-ext = { path = "../../pi-ext" }
+serde_json = "1"
+
+[dev-dependencies]
+libloading = "0.9"

@@ -56,36 +56,65 @@ fn make_executable(p: &Path) {
 /// (a CI flake observed it — build exits 0, artifact momentarily absent),
 /// so the ensure-build is serialized here (cargo's own file lock already
 /// serializes the builds; this keeps the check-after-build inside the
-/// window where no sibling cargo can be mid-rebuild).
+/// window where no sibling cargo can be mid-rebuild). The `packed_gate`
+/// tests share the same hazard with a sibling hello build and use their
+/// own lock (the locks are per test-FILE: cargo's global file lock does
+/// the cross-lock serialization).
 static HELLO_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GATE_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Build the real `hello` cdylib (dev profile — the same build the test
 /// harness uses) and pack it into a `core-ext/`-layout dir. Returns the
 /// dir; `manifest` is filled unless `sha_override`/`api` say otherwise
 /// (the refusal tests corrupt one field).
 fn packed_hello(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
-    let _guard = HELLO_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    packed_ext("hello", &HELLO_BUILD_LOCK, tmp, sha_override, api)
+}
+
+/// WP-1212: the real `permission-gate` cdylib, packed the same way
+/// (its own build lock — see the lock comment above).
+fn packed_gate(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
+    packed_ext("permission-gate", &GATE_BUILD_LOCK, tmp, sha_override, api)
+}
+
+/// Build the real core-extension cdylib for `pkg` (dev profile — the
+/// same build the test harness uses) and pack it into a `core-ext/`-
+/// layout dir. Returns the dir; the manifest is filled unless
+/// `sha_override`/`api` say otherwise (the refusal tests corrupt one
+/// field).
+fn packed_ext(
+    pkg: &str,
+    build_lock: &std::sync::Mutex<()>,
+    tmp: &Path,
+    sha_override: Option<&str>,
+    api: u32,
+) -> PathBuf {
+    let _guard = build_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Cargo names the cdylib after the crate with dashes as underscores
+    // (`libpermission_gate.<ext>` for the `permission-gate` crate).
+    let stem = pkg.replace('-', "_");
     let candidates = || {
-        // The cargo cdylib name: `libhello.<ext>` on unix, `hello.<ext>`
+        // The cargo cdylib name: `lib<stem>.<ext>` on unix, `<stem>.<ext>`
         // on Windows (no lib prefix).
-        ["libhello", "hello"]
+        ["lib", ""]
             .iter()
-            .map(|stem| {
+            .map(|pre| format!("{pre}{stem}"))
+            .map(|s| {
                 repo()
                     .join("target/debug")
-                    .join(format!("{stem}.{}", lib_ext()))
+                    .join(format!("{s}.{}", lib_ext()))
             })
             .find(|p| p.exists())
     };
     let build = || {
         let st = Command::new("cargo")
-            .args(["build", "-p", "hello"])
+            .args(["build", "-p", pkg])
             .current_dir(repo())
             .output()
-            .expect("cargo build hello");
+            .expect("cargo build of the core extension");
         assert!(
             st.status.success(),
-            "cargo build hello: {}",
+            "cargo build {pkg}: {}",
             String::from_utf8_lossy(&st.stderr)
         );
     };
@@ -98,18 +127,15 @@ fn packed_hello(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
             build();
             candidates()
         })
-        .unwrap_or_else(|| {
-            panic!("hello cdylib missing in target/debug (libhello|hello) after retry")
-        });
+        .unwrap_or_else(|| panic!("{pkg} cdylib missing in target/debug after retry"));
     let dir = tmp.join("core-ext");
     std::fs::create_dir_all(&dir).unwrap();
-    let packed = dir.join(format!("libpi-ext-hello.{}", lib_ext()));
+    let packed = dir.join(format!("libpi-ext-{pkg}.{}", lib_ext()));
     std::fs::copy(&built, &packed).unwrap();
     let sha = sha_override.unwrap_or(&sha256_of(&packed)).to_string();
     std::fs::write(
         dir.join("manifest.json"),
-        json!({ "extensions": [{ "name": "hello", "apiVersion": api, "sha256": sha }] })
-            .to_string(),
+        json!({ "extensions": [{ "name": pkg, "apiVersion": api, "sha256": sha }] }).to_string(),
     )
     .unwrap();
     dir
@@ -367,5 +393,108 @@ fn broken_core_ext_dir_override_logs_and_run_continues() {
         stderr.contains("PI_RUST_CORE_EXT_DIR=") && stderr.contains("is not a directory"),
         "missing broken-override diagnostic: {stderr}"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// G1 (WP-1212, ADR 0005): the `permission-gate` e2e in the REAL core —
+/// the same headless scenario as the unmodified TS original
+/// (`bridge_scenario_end_to_end`: the `sudo true` step, through the
+/// sidecar — the A/B baseline this stays green against): the dangerous
+/// bash commands are BLOCKED with the original's exact no-UI reason and
+/// NEVER EXECUTED. The not-executed probe: a `rm -rf <victim>` that, if
+/// the bash tool had run it, would have deleted the victim dir (with its
+/// marker file) — the dir must survive the run. The TUI/dialog half of
+/// the original's scenario (confirm via `ui.select` → the command runs)
+/// is the dlopen host's scripted-dialog cycle
+/// (`core-ext/permission-gate/tests/host.rs`): the seam the real core
+/// drives (`CoreExtHost::ui_request` blocks on the TUI answer), so the
+/// dialog is proven at the seam rather than through a PTY.
+#[test]
+fn permission_gate_headless_blocks_dangerous_bash_and_does_not_execute() {
+    let tmp = tmp_dir("gate");
+    let dir = packed_gate(&tmp, None, 1);
+    // The not-executed probe (contained in the test tmp dir: even a
+    // failed gate would only `rm -rf` this path).
+    let victim = tmp.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("marker"), "do not delete").unwrap();
+    let scenario = json!({
+        "user_messages": ["run the gate checks"],
+        "model_scripts": [[
+            { "tool_call": { "name": "bash", "input": { "command": "sudo true" } } },
+            { "tool_call": { "name": "bash", "input": { "command": format!("rm -rf {}", victim.display()) } } },
+            { "text": "done" }
+        ]]
+    });
+    let (code, _stdout, stderr) = run_packed(&tmp, &scenario, &dir, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    // Startup report: the real cdylib loaded through the manifest gate.
+    assert!(
+        stderr.contains("core extension permission-gate loaded: 0 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    // NOT executed: the blocked `rm -rf` never ran.
+    assert!(
+        victim.join("marker").exists(),
+        "the blocked bash command must not execute"
+    );
+    // The session transcript: BOTH dangerous calls recorded as blocked
+    // toolResults with the original's exact no-UI reason (the core
+    // records `Blocked by extension: <reason>`, `isError: true`).
+    let results = tool_results(&tmp.join("session.jsonl"), "bash");
+    assert_eq!(
+        results.len(),
+        2,
+        "both bash calls must be recorded; stderr: {stderr}"
+    );
+    for (texts, is_err) in &results {
+        assert_eq!(
+            texts,
+            &vec![
+                "Blocked by extension: Dangerous command blocked (no UI for confirmation)"
+                    .to_string()
+            ],
+            "the original's exact block reason"
+        );
+        assert!(*is_err, "a blocked call is an error toolResult");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// G2 (WP-1212): a SAFE bash command passes the gate in the real core
+/// (the other half of the original's scoping — only the dangerous
+/// patterns block): it executes, the session carries the real output,
+/// and no block reason appears anywhere.
+#[test]
+fn permission_gate_safe_bash_proceeds_in_the_real_core() {
+    let tmp = tmp_dir("gate-safe");
+    let dir = packed_gate(&tmp, None, 1);
+    let marker = tmp.join("gate-safe-marker");
+    let scenario = json!({
+        "user_messages": ["run the safe check"],
+        "model_scripts": [[
+            { "tool_call": { "name": "bash", "input": { "command": format!("touch {}", marker.display()) } } },
+            { "text": "done" }
+        ]]
+    });
+    let (code, _stdout, stderr) = run_packed(&tmp, &scenario, &dir, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stderr.contains("core extension permission-gate loaded: 0 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    // Executed (the safe command ran for real) and not blocked.
+    assert!(marker.exists(), "the safe bash command must execute");
+    let results = tool_results(&tmp.join("session.jsonl"), "bash");
+    assert_eq!(results.len(), 1, "one bash toolResult; stderr: {stderr}");
+    assert!(
+        !results[0]
+            .0
+            .iter()
+            .any(|t| t.contains("Blocked by extension")),
+        "the safe command must not be blocked: {:?}",
+        results[0].0
+    );
+    assert!(!results[0].1, "the safe command must not be an error");
     let _ = std::fs::remove_dir_all(&tmp);
 }

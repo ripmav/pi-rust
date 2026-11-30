@@ -52,8 +52,9 @@ jobs:
       - name: Build
         # WP-1209 review fix: --workspace — the bare commands covered
         # only the root package (the root Cargo.toml is a non-virtual
-        # manifest); `pi-ext`, `core-ext/hello` and the example cdylib
-        # never built or tested in CI (the dlopen e2e ran locally only).
+        # manifest); `pi-ext`, the `core-ext/` cdylibs and the example
+        # cdylib never built or tested in CI (the dlopen e2e ran locally
+        # only).
         run: cargo build --workspace
 
       - name: Test

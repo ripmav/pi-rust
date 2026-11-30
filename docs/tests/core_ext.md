@@ -1,8 +1,10 @@
 # In-core core-extension e2e (WP-1210)
 
 Test files: `tests/core_ext.rs` (integration — the real binary, the real
-`core-ext/hello` cdylib packed into a `core-ext/` layout)
-Issue: WP-1210 (`docs/roadmap/m12-rust-extension-platform/wp-1210-core-ext-loading.md`)
+`core-ext/hello` + `core-ext/permission-gate` cdylibs packed into a
+`core-ext/` layout)
+Issue: WP-1210 (`docs/roadmap/m12-rust-extension-platform/wp-1210-core-ext-loading.md`),
+WP-1212 (`docs/roadmap/m12-rust-extension-platform/wp-1212-port-permission-gate.md`)
 
 | ID   | Scenario                                  | Input / setup                                                                                                                        | Expected result                                                                                                                                     | Test name                                      |
 | ---- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
@@ -11,15 +13,18 @@ Issue: WP-1210 (`docs/roadmap/m12-rust-extension-platform/wp-1210-core-ext-loadi
 | T-03 | A faulted library is skipped, others work | packed dir with `libpi-ext-broken.<ext>` (a rustc raw-ABI stub whose `pi_ext_core_init_v1` returns 1) + the real hello; manifest lists both with valid shas; `broken` sorts first (name order)     | exit 0; the report shows `core extension broken … init failed … skipped` AND `core extension hello loaded: 1 tool(s)` (the session continues past the fault); the `hello` tool call still returns `Hello, bridge!`                                    | `faulted_library_is_skipped_and_others_continue` |
 | T-04 | A sha256 mismatch refuses the library     | the real hello packed, but the manifest carries a wrong sha256 (`000…0`)                                                                                                       | the run exits non-zero (the model script calls the now-absent `hello` tool → the typed model-script error); the report shows `sha256 mismatch … refused`; NO `core extension hello loaded` line (nothing loads silently)                                  | `sha256_mismatch_refuses_the_library`          |
 | T-05 | A set-but-broken `PI_RUST_CORE_EXT_DIR` is not silent (WP-1210 bug fix 3) | the env var points at a nonexistent dir; clean project cwd (no `core-ext/` anywhere the discovery can find) + a one-message scenario | exit 0 (the run continues — the normal discovery proceeds, finds nothing here, no core extensions); ONE diagnostic on stderr: `PI_RUST_CORE_EXT_DIR=… is not a directory — no core extensions loaded` (before the fix a broken override silently yielded an empty registry with zero diagnostics) | `broken_core_ext_dir_override_logs_and_run_continues` |
+| G-01 | `permission-gate` headless block, NOT executed (WP-1212 — the same headless scenario as the unmodified TS original, the A/B baseline) | the real `permission-gate` cdylib packed as `core-ext/libpi-ext-permission-gate.<ext>` + valid manifest; scenario fake model calls `bash` with `sudo true` (the original scenario's command) and `rm -rf <victim-dir>` (a marker file inside the victim dir, contained in the test tmp); `PI_RUST_CORE_EXT_DIR` set, clean project dir | exit 0; the report `core extension permission-gate loaded: 0 tool(s)` on stderr; BOTH bash calls recorded in the session file as `isError: true` toolResults with the exact text `Blocked by extension: Dangerous command blocked (no UI for confirmation)` (the core's block record — the original's exact no-UI reason); the victim dir + marker STILL exist (the blocked `rm -rf` never executed) | `permission_gate_headless_blocks_dangerous_bash_and_does_not_execute` |
+| G-02 | A SAFE bash command passes the gate in the real core (WP-1212 — the other half of the original's scoping) | the same packed dir; the scenario calls `bash` with `touch <marker>` (no dangerous pattern) | exit 0; the report `core extension permission-gate loaded: 0 tool(s)`; the marker EXISTS (the safe command executed for real); one bash toolResult, not `Blocked by extension`, `isError: false` | `permission_gate_safe_bash_proceeds_in_the_real_core` |
 
 Regression net: the existing suites stay green — `src/bridge.rs` (the
 N-peer runtime, the peer paths unchanged), `tests/extension_bridge.rs`
 (the sidecar e2e), the `pi-ext` unit suite incl. the host loader
 (`docs/tests/pi-ext-host.md`), and the release smoke (the packed
 `core-ext/` dlopens in the staged artifact — `.github/workflows/release.yml`).
-Test-hygiene note (WP-1210 bug fix 3): the four `packed_hello` e2e tests
-run in parallel and each ensured the `hello` cdylib with its own
-`cargo build -p hello` child into the shared target dir — a sibling
-cargo mid-rebuild could hold the cdylib away from `target/debug` (CI
-flake, run 46326463170); the ensure-build is now serialized on a
-process lock with one retry.
+Test-hygiene note (WP-1210 bug fix 3, extended by WP-1212): the
+`packed_hello`/`packed_gate` e2e tests run in parallel and each ensures
+the cdylib with its own `cargo build` child into the shared target dir —
+a sibling cargo mid-rebuild could hold the cdylib away from
+`target/debug` (CI flake, run 46326463170); the ensure-build is
+serialized on a per-test-file process lock (hello / gate) with one
+retry (cargo's own file lock does the cross-lock serialization).
