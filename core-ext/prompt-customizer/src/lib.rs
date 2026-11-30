@@ -2,9 +2,9 @@
 //! fourth port of the six bridge-matrix examples — the upstream
 //! `packages/coding-agent/examples/extensions/prompt-customizer.ts`,
 //! byte-parity on its observable surface. It is the
-//! **`systemPromptOptions.sections` reference port**: the last of the
-//! five E1S4 ports, the first to read the core's
-//! `BuildSystemPromptOptions` snapshot and write a prompt section.
+//! **`systemPromptOptions.sections` reference port**: the first of
+//! the E1S4 ports to read the core's `BuildSystemPromptOptions`
+//! snapshot and write a prompt section.
 //!
 //! - Subscribes `before_agent_start` only (the original's single
 //!   `pi.on`); registers no tools.

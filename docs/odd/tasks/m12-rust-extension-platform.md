@@ -1374,3 +1374,66 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   — the 606 baseline, re-pinned assertions only), `cargo fmt` clean,
   clippy `--workspace --all-targets` 0 errors / no NEW warnings (the
   warning set diffed against the clean HEAD: identical).
+- **L29** (2026-11-30): WP-1214 delivered — `prompt-customizer`
+  ported (the `systemPromptOptions.sections` reference port — the
+  first E1S4 port to read the core's `BuildSystemPromptOptions`
+  snapshot and write a prompt section). Port (`core-ext/prompt-customizer`,
+  cdylib, stateless): the original's EXACT tool→line map (read → 2
+  lines, bash/edit/write → 1 each — byte-for-byte incl. backticks,
+  the original's if-chain order), the skills line
+  (`- Available skills: <names>`, non-empty `skills` only), the
+  SET/DELETE semantics (guidance non-empty → `sections.tool_guidance`
+  assigned — overwrite, never merge; empty → the key DELETED — the
+  wire's `null` value), the per-turn timing (re-computed from the
+  FRESH options on every `before_agent_start` — no session state; a
+  mid-session `set_active_tools` reaches the next turn). Documented
+  divergence (unreachable by a core fixture): a skill without a
+  string `name` is dropped (the original would render an empty slot).
+  Core-side seam (the `systemPromptOptions` surface for core
+  extensions): `BeforeAgentStartEvent` now carries
+  `system_prompt_options` (the command's top-level
+  `systemPromptOptions` field, filled by the shared dispatch core for
+  BOTH transports — the same seam pattern as WP-1213's
+  `system_prompt`); `BeforeAgentStartResult` now carries `sections`
+  (string = SET, `null` = DELETE) — the 1:1 map of the original's
+  in-place `event.systemPromptOptions.sections` mutation (the Rust
+  handler cannot mutate the borrowed event); the agent loop applies
+  the patch (a forced `systemPrompt` is opaque and wins — upstream
+  precedence — otherwise each set section renders into the run's
+  prompt in the upstream custom-section wrap
+  `<name>\ncontent\n</name>`, appended after the base); the core now
+  sends `skills` in `systemPromptOptions` (the upstream Skill shape
+  subset the core has: name/description/filePath/baseDir — previously
+  only cwd/selectedTools/sections); the N-source bridge threads the
+  accumulated section set/delete into each subsequent source's
+  `systemPromptOptions.sections` (upstream: the handlers share the
+  one options object) and accumulates the patches in order in the
+  combined answer. E2E: C-01
+  (`prompt_customizer_renders_tool_guidance_in_the_real_core`,
+  real binary + manifest gate, two turns + one discovered skill —
+  the fresh options on the wire + the byte-exact `tool_guidance`
+  per turn); the DELETED path is unreachable in the real core by
+  construction (the built-ins are always active) — pinned at the
+  dlopen host (H-01..H-04: subscription parity, the byte-exact SET,
+  the per-turn freshness at the ABI boundary, the delete in all
+  three option shapes, the partial selection) + the port's unit
+  tests (T-01..T-06) + `agent.rs`' `wp1214_sections_tests` (the
+  core's set/delete rendering, byte-exact). A/B baseline:
+  `before_agent_start_system_prompt_options` (the unmodified TS
+  original through the sidecar) untouched, green. Release payload:
+  the FOURTH crate in the `core-ext/` payload (release.yml build +
+  staging/manifest loops + the smoke asserts all four load lines;
+  non-musl scope unchanged, D18). Docs: README (the bundled
+  core-ext list), `bridge-protocol.md` (the event's
+  `system_prompt_options`, the result's `sections` patch, the
+  threading, the rendering + precedence), matrices (`core_ext.md`
+  C-01 + the fourth build lock, new
+  `prompt-customizer-core-host.md`). Delivered on PR #201 (stack
+  #192, on the WP-1213 branch): CI 7/7 green (run 46414504646).
+  Tests: full workspace `cargo test --no-fail-fast` 617 passed / 0
+  failed (2 ignored) — the 606 baseline + 11 new (6 port unit, 1
+  port host, 1 real-core e2e, 3 core-rendering unit), `cargo fmt`
+  clean, clippy `--workspace --all-targets` 0 errors / no NEW
+  warnings (the output is exactly the pre-existing set). E1S4 at
+  4/6 (hello + permission-gate + claude-rules + prompt-customizer
+  ported), next: WP-1215 (`plan-mode-guide`).
