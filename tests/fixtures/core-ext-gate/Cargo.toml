@@ -1,0 +1,16 @@
+[package]
+name = "core-ext-gate"
+version = "0.1.0"
+edition = "2021"
+description = "WP-1211 test fixture: a core-extension cdylib that blocks tool calls flagged `gate: \"block\"` (the decision-order half of the mixed-session e2e)"
+publish = false
+
+[lib]
+# cdylib: what the core `dlopen`s (the mixed-session e2e packs it next to
+# the real `hello` cdylib into a `core-ext/` layout); rlib: so the crate
+# stays buildable in the workspace.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pi-ext = { path = "../../../pi-ext" }
+serde_json = "1"
