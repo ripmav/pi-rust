@@ -915,9 +915,15 @@ impl CoreExtRegistry {
                 // The seed string `initial_ctx` points at — it lives in
                 // the box with the vtable (the pointer is computed
                 // before the move; the bytes are never moved again).
+                // `as_bytes_with_nul().as_ptr()` (NOT `CString::as_ptr()`
+                // — its `c_char` is i8 on x86_64 + macOS, u8 on aarch64
+                // + Windows, so the vtable's `*const u8` field would
+                // not type-check on every target): the same bytes,
+                // incl. the NUL terminator, typed as `*const u8` on
+                // all of them.
                 let seed = CString::new(seed.to_string())
                     .unwrap_or_else(|_| CString::new(String::new()).unwrap());
-                let seed_ptr = seed.as_ptr();
+                let seed_ptr = seed.as_bytes_with_nul().as_ptr();
                 CoreExtApi {
                     seed,
                     api: PiCoreApi {
