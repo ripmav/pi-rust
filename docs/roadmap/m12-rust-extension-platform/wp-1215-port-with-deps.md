@@ -1,6 +1,6 @@
 # WP-1215 — Port `with-deps`
 
-**Milestone:** M12 · **Story:** E1S4 · **Size:** S · **Status:** open · **Depends on:** WP-1210
+**Milestone:** M12 · **Story:** E1S4 · **Size:** S · **Status:** done — PR #202 (stack #192, stacked on the WP-1214 branch), CI 7/7 green (run 46455286546) · **Depends on:** WP-1210
 
 ## Goal
 The dependency story: a core extension with its **own external dependency**

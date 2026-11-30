@@ -40,8 +40,11 @@
 //! - PARITY (the scenario inputs): `1h`/`90m`/`5m`/`1.5h`/`2 days`/
 //!   `0`/`1y` parse to the SAME millisecond values (both count a year as
 //!   365.25 days; both accept decimals, spaces and the full unit words),
-//!   and garbage (`not-a-duration`, `1H`) is rejected by BOTH — the SAME
-//!   `Invalid duration` error.
+//!   and garbage (`not-a-duration`) is rejected by BOTH — the SAME
+//!   `Invalid duration` error. (`1H` is NOT parity — one of the documented
+//!   DELTAS below: `ms` ACCEPTS it, matching unit suffixes
+//!   case-insensitively, `1H` = 3600000 — while the port rejects it,
+//!   `humantime` being case-sensitive.)
 //! - DELTAS (documented, acceptable): `humantime` is more permissive —
 //!   multi-component inputs (`1h30m`, `1h 50m`), sub-millisecond units
 //!   (`ns`/`us`/`µs` — absent from `ms`'s parse), months (`1M`,
