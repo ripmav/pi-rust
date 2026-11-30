@@ -63,6 +63,7 @@ fn make_executable(p: &Path) {
 static HELLO_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GATE_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static RULES_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CUSTOMIZER_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Build the real `hello` cdylib (dev profile — the same build the test
 /// harness uses) and pack it into a `core-ext/`-layout dir. Returns the
@@ -82,6 +83,18 @@ fn packed_gate(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
 /// own build lock — see the lock comment above).
 fn packed_rules(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
     packed_ext("claude-rules", &RULES_BUILD_LOCK, tmp, sha_override, api)
+}
+
+/// WP-1214: the real `prompt-customizer` cdylib, packed the same way
+/// (its own build lock — see the lock comment above).
+fn packed_customizer(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
+    packed_ext(
+        "prompt-customizer",
+        &CUSTOMIZER_BUILD_LOCK,
+        tmp,
+        sha_override,
+        api,
+    )
 }
 
 /// Build the real core-extension cdylib for `pkg` (dev profile — the
@@ -178,6 +191,7 @@ fn run_packed(
     scenario: &Value,
     core_ext_dir: &Path,
     extra_env: &[(&str, String)],
+    extra_args: &[&str],
 ) -> (i32, String, String) {
     let scen = tmp.join("scenario.json");
     std::fs::write(&scen, scenario.to_string()).unwrap();
@@ -190,6 +204,7 @@ fn run_packed(
         .arg(tmp.join("session.jsonl"))
         .arg("--agent-dir")
         .arg(&agent)
+        .args(extra_args)
         .current_dir(cwd) // the project dir (no TS extension anywhere)
         .env("PI_RUST_CORE_EXT_DIR", core_ext_dir)
         .envs(extra_env.iter().cloned())
@@ -252,7 +267,7 @@ fn hello_scenario() -> Value {
 fn hello_e2e_through_the_real_core() {
     let tmp = tmp_dir("hello");
     let dir = packed_hello(&tmp, None, 1);
-    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[], &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     // Startup diagnostics: the loaded line (the report the cli logs).
     assert!(
@@ -302,6 +317,7 @@ fn rust_only_run_spawns_no_node() {
         &hello_scenario(),
         &dir,
         &[("PI_RUST_NODE", fake_node.to_string_lossy().into())],
+        &[],
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
@@ -343,7 +359,7 @@ fn faulted_library_is_skipped_and_others_continue() {
         .to_string(),
     )
     .unwrap();
-    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[], &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
         stderr.contains("core extension broken") && stderr.contains("init failed"),
@@ -369,7 +385,7 @@ fn sha256_mismatch_refuses_the_library() {
         Some("0000000000000000000000000000000000000000000000000000000000000000"),
         1,
     );
-    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[], &[]);
     assert_ne!(code, 0, "a refused library must not serve its tool");
     assert!(
         stderr.contains("sha256 mismatch") && stderr.contains("refused"),
@@ -395,7 +411,7 @@ fn broken_core_ext_dir_override_logs_and_run_continues() {
         "user_messages": ["hi"],
         "model_scripts": [[{ "text": "ok" }]]
     });
-    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &bad, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &bad, &[], &[]);
     assert_eq!(
         code, 0,
         "a broken override must not break the run; stderr: {stderr}"
@@ -441,7 +457,7 @@ fn permission_gate_headless_blocks_dangerous_bash_and_does_not_execute() {
             { "text": "done" }
         ]]
     });
-    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[], &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     // Startup report: the real cdylib loaded through the manifest gate.
     assert!(
@@ -494,7 +510,7 @@ fn permission_gate_safe_bash_proceeds_in_the_real_core() {
             { "text": "done" }
         ]]
     });
-    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[], &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
         stderr.contains("core extension permission-gate loaded: 0 tool(s)"),
@@ -555,7 +571,7 @@ fn claude_rules_injects_project_rules_in_the_real_core() {
     )
     .unwrap();
     let scenario = json!({ "user_messages": ["hi"], "model_scripts": [[{ "text": "done" }]] });
-    let (code, stdout, stderr) = run_packed(&tmp, &proj, &scenario, &dir, &[]);
+    let (code, stdout, stderr) = run_packed(&tmp, &proj, &scenario, &dir, &[], &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     // Startup report: the real cdylib loaded through the manifest gate.
     assert!(
@@ -627,7 +643,7 @@ fn claude_rules_absent_dir_no_injection() {
     let proj = tmp.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let scenario = json!({ "user_messages": ["hi"], "model_scripts": [[{ "text": "done" }]] });
-    let (code, stdout, stderr) = run_packed(&tmp, &proj, &scenario, &dir, &[]);
+    let (code, stdout, stderr) = run_packed(&tmp, &proj, &scenario, &dir, &[], &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
         stderr.contains("core extension claude-rules loaded: 0 tool(s)"),
@@ -656,6 +672,109 @@ fn claude_rules_absent_dir_no_injection() {
         bas["response"].get("systemPrompt").is_none(),
         "no injection for an absent dir: {bas}"
     );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.get("kind").and_then(Value::as_str) == Some("extension_error")),
+        "unexpected extension_error\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// C-01 (WP-1214, ADR 0005): the `prompt-customizer` e2e in the REAL
+/// core — the same scenario as the unmodified TS original (the A/B
+/// baseline `tests/extension_bridge.rs`'
+/// `before_agent_start_system_prompt_options` stays green through the
+/// sidecar): on every `before_agent_start` the core sends the FRESH
+/// `systemPromptOptions` (the active built-in tools + the discovered
+/// skills), the port answers the original's EXACT `tool_guidance`
+/// lines (byte for byte), and the core renders the set section into
+/// the run's system prompt (the `<tool_guidance>` wrap — pinned at the
+/// unit level, `agent.rs`' `wp1214_sections_tests`). The two user
+/// turns pin the per-turn re-compute: the core rebuilds the options
+/// fresh each run (a mid-session `set_active_tools` changes the next
+/// run's `selectedTools`) and the handler re-reads them (no session
+/// cache).
+///
+/// The built-in tools (read/bash/edit/write) are always active in the
+/// real core, so the section is always SET here — the DELETED path
+/// (nothing applies) is unreachable by construction and is pinned at
+/// the seam instead (`core-ext/prompt-customizer/tests/host.rs` + the
+/// port's unit tests: `tool_guidance: null`).
+#[test]
+fn prompt_customizer_renders_tool_guidance_in_the_real_core() {
+    let tmp = tmp_dir("customizer");
+    let dir = packed_customizer(&tmp, None, 1);
+    // A project dir with ONE skill (discovered at `<cwd>/.pi/skills`,
+    // trust-gated — `--approve` resolves it headless).
+    let proj = tmp.join("proj");
+    let skill = proj.join(".pi/skills/greet");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: greet\ndescription: say hi back\n---\nGreet the user.\n",
+    )
+    .unwrap();
+    // Two turns (the per-turn re-compute).
+    let scenario = json!({
+        "user_messages": ["hi", "again"],
+        "model_scripts": [[{ "text": "one" }], [{ "text": "two" }]]
+    });
+    let (code, stdout, stderr) = run_packed(&tmp, &proj, &scenario, &dir, &[], &["--approve"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    // Startup report: the real cdylib loaded through the manifest gate.
+    assert!(
+        stderr.contains("core extension prompt-customizer loaded: 0 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    let lines = stdout_lines(&stdout);
+    // One decision per run (the extension is subscribed).
+    let decisions: Vec<&Value> = lines
+        .iter()
+        .filter(|l| {
+            l.get("kind").and_then(Value::as_str) == Some("decision")
+                && l.get("name").and_then(Value::as_str) == Some("before_agent_start")
+        })
+        .collect();
+    assert_eq!(decisions.len(), 2, "one decision per run\n{stdout}");
+    for bas in &decisions {
+        // The FRESH options (the core's BuildSystemPromptOptions
+        // subset): all four built-in tools + the discovered skill.
+        let selected = bas["request"]["systemPromptOptions"]["selectedTools"]
+            .as_array()
+            .expect("request systemPromptOptions.selectedTools missing\n{bas}");
+        for t in ["read", "bash", "edit", "write"] {
+            assert!(
+                selected.iter().any(|x| x == t),
+                "selectedTools must include {t}\n{bas}"
+            );
+        }
+        let skills = bas["request"]["systemPromptOptions"]["skills"]
+            .as_array()
+            .expect("request systemPromptOptions.skills missing\n{bas}");
+        assert_eq!(
+            skills.len(),
+            1,
+            "the project skill must be discovered\n{bas}"
+        );
+        assert_eq!(skills[0]["name"], "greet");
+        // The port's answer: the original's EXACT guidance, byte for
+        // byte (the tool→line map, the order, the skills line) — the
+        // section is SET (a string value).
+        let guidance = bas["response"]["sections"]["tool_guidance"]
+            .as_str()
+            .expect("response sections.tool_guidance missing\n{bas}");
+        assert_eq!(
+            guidance,
+            "- Use `read` for file contents; it supports text and images.\n\
+             - For large files, use `offset` and `limit` to read in chunks.\n\
+             - Use `bash` for file operations such as `ls`, `find`, and `grep`.\n\
+             - Use `edit` for precise text replacements that match existing content exactly.\n\
+             - Use `write` to create new files or replace existing files completely.\n\
+             - Available skills: greet."
+        );
+    }
+    // No extension errors anywhere (the original's guard).
     assert!(
         !lines
             .iter()

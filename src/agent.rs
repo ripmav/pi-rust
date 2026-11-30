@@ -1245,14 +1245,31 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
     if subscribed(ctx, "before_agent_start") {
         let event = json!({"type":"before_agent_start","messageType":"user","prompt":text});
         // BuildSystemPromptOptions subset for the sidecar: core cwd, currently
-        // active built-in tool names, empty sections (handlers mutate in place).
+        // active built-in tool names, the discovered skills, empty sections
+        // (handlers mutate in place). Built FRESH each run: a mid-session
+        // `set_active_tools` changes the next run's `selectedTools` (the
+        // prompt-customizer guidance tracks it — the original's per-turn
+        // `event.systemPromptOptions` read, WP-1214).
         let selected_tools: Vec<String> = merged_tool_defs(ctx)
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
             .collect();
+        // The upstream `Skill` shape subset the core has (the original's
+        // extension reads `name`; the rest keeps the shape for future
+        // ports).
+        let skills: Vec<Value> = ctx
+            .skills
+            .iter()
+            .map(|s| {
+                json!({"name": s.name, "description": s.description,
+                       "filePath": s.file_path.to_string_lossy(),
+                       "baseDir": s.base_dir.to_string_lossy()})
+            })
+            .collect();
         let spon = json!({
             "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             "selectedTools": selected_tools,
+            "skills": skills,
             "sections": {},
         });
         let req =
@@ -1269,8 +1286,14 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             // Pick<CustomMessage>; re-tag them at ingestion.
             custom = ms.iter().map(normalize_custom_message).collect();
         }
+        // WP-1214: a returned systemPrompt (a forced prompt) is opaque and
+        // wins; otherwise the section set/delete patch renders into the
+        // run's prompt (upstream: the structural mutation renders through
+        // the prompt builder, a forced prompt suppresses it).
         if let Some(p) = data.get("systemPrompt").and_then(Value::as_str) {
             system_prompt = p.to_string();
+        } else if let Some(sections) = data.get("sections").and_then(Value::as_object) {
+            system_prompt = apply_prompt_sections(&system_prompt, sections);
         }
         // The MCP extension's before_agent_start handler waits for servers with
         // `direct` tools; its `tools_changed` must be applied before the turn's
@@ -2047,6 +2070,24 @@ fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// WP-1214: apply a `before_agent_start` section set/delete patch to the
+/// run's system prompt. `Some(content)` renders the section (the upstream
+/// `buildSystemPromptSections` custom-section wrap: `<name>\ncontent\n</name>`
+/// — the parts are joined with a blank line, custom sections last, after the
+/// base prompt's sections); `null` deletes (the core's base prompt carries
+/// no custom sections, so a delete renders nothing). The sections render in
+/// map order (the serde_json map order — alphabetical for the core's
+/// single-section case).
+fn apply_prompt_sections(base: &str, sections: &serde_json::Map<String, Value>) -> String {
+    let mut out = base.to_string();
+    for (name, content) in sections {
+        if let Some(c) = content.as_str() {
+            out.push_str(&format!("\n\n<{name}>\n{c}\n</{name}>"));
+        }
+    }
+    out
+}
+
 fn build_conversation(ctx: &Core, system_prompt: &str, custom: &[Value]) -> Vec<Value> {
     let tool_defs = merged_tool_defs(ctx);
     let mut v = vec![
@@ -2610,5 +2651,50 @@ mod convert_to_llm_tests {
             json!({"role":"custom","content":123}),
         ]);
         assert!(out.is_empty(), "filtered: {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod wp1214_sections_tests {
+    use super::apply_prompt_sections;
+    use serde_json::{json, Map, Value};
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().expect("object")
+    }
+
+    /// The set renders the upstream custom-section wrap, appended after
+    /// the base (blank-line join, custom sections last).
+    #[test]
+    fn set_renders_the_upstream_wrap() {
+        let out = apply_prompt_sections(
+            "BASE",
+            &map(
+                json!({"tool_guidance": "- Use `read` for file contents; it supports text and images."}),
+            ),
+        );
+        assert_eq!(
+            out,
+            "BASE\n\n<tool_guidance>\n- Use `read` for file contents; it supports text and images.\n</tool_guidance>"
+        );
+    }
+
+    /// Multiple sections: one blank-line-joined wrap each, in map order.
+    #[test]
+    fn multiple_sections_join_with_blank_lines() {
+        let out = apply_prompt_sections("BASE", &map(json!({"b": "two", "a": "one"})));
+        assert_eq!(out, "BASE\n\n<a>\none\n</a>\n\n<b>\ntwo\n</b>");
+    }
+
+    /// The delete (null) renders nothing; a mixed set+delete renders the
+    /// set section only.
+    #[test]
+    fn delete_renders_nothing() {
+        assert_eq!(
+            apply_prompt_sections("BASE", &map(json!({"tool_guidance": null}))),
+            "BASE"
+        );
+        let out = apply_prompt_sections("BASE", &map(json!({"keep": "yes", "drop": null})));
+        assert_eq!(out, "BASE\n\n<keep>\nyes\n</keep>");
     }
 }

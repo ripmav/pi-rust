@@ -305,6 +305,7 @@ async fn catalog_and_api_parity() {
             images: None,
             message: None,
             system_prompt: None,
+            system_prompt_options: None,
         },
         ctx,
     );
