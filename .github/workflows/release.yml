@@ -186,6 +186,10 @@ jobs:
       # musl: no cdylib on musl, no dlopen in the static core (D18) —
       # the musl artifact ships without core-ext/ (a missing dir = "no
       # core extensions" — the dev-tree state).
+      # WP-1215: with-deps is the first member with its OWN external
+      # dependency (humantime, declared in its own Cargo.toml — the root
+      # manifest is untouched); cargo resolves it per member and the
+      # cdylib statically links it (no extra runtime dependency).
       - name: Build core extensions
         run: |
           for t in ${{ join(matrix.targets, ' ') }}; do
@@ -193,7 +197,7 @@ jobs:
               echo "skip core extensions for $t (no cdylib on musl, no dlopen in the static core — D18)"
               continue
             fi
-            for p in hello permission-gate claude-rules prompt-customizer; do
+            for p in hello permission-gate claude-rules prompt-customizer with-deps; do
               cargo build --release --target "$t" -p "$p"
             done
           done
@@ -257,7 +261,7 @@ jobs:
               # on Windows (no lib prefix), DASHES AS UNDERSCORES
               # (libclaude_rules.<ext> for the claude-rules crate).
               entries=""
-              for p in hello permission-gate claude-rules prompt-customizer; do
+              for p in hello permission-gate claude-rules prompt-customizer with-deps; do
                 stem="${p//-/_}"
                 src="target/${t}/release/lib${stem}.${ext}"
                 [ -f "$src" ] || src="target/${t}/release/${stem}.${ext}"
@@ -337,6 +341,9 @@ jobs:
               }
               grep -q "core extension prompt-customizer loaded: 0 tool(s)" "$err" || {
                 echo "smoke FAIL: core extension prompt-customizer not loaded in $dir"; head -10 "$err"; return 1
+              }
+              grep -q "core extension with-deps loaded: 1 tool(s)" "$err" || {
+                echo "smoke FAIL: core extension with-deps not loaded in $dir"; head -10 "$err"; return 1
               }
             fi
           }
