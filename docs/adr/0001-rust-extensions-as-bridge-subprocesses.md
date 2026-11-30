@@ -31,7 +31,11 @@ Performance is not the deciding factor: the measured anchor is ~180 µs per
 blocking `before_agent_start` round-trip through the **Node** sidecar
 (5,429.8/s, [benches/baseline.json](https://github.com/ripmav/pi-rust/blob/main/benches/baseline.json)), and the critical-path bridge cost per
 agent turn is ~0.5 ms against 0.3–30 s of model latency. The option-1 vs
-option-2 delta is ~0.5 ms/turn plus 3–10 MB per extension.
+option-2 delta is ~0.5 ms/turn plus 3–10 MB per extension. The D1
+re-check (WP-1211, E1S3) measured a Rust v6 peer at 8,675.5/s
+(`rust_peer_bridge_events_per_sec`) — on par with the Node sidecar
+(9,051.6/s) on the shared CI runner, with a far lower cold start (no
+Node process).
 
 Alternatives considered:
 
@@ -82,4 +86,4 @@ No `dlopen`/plugin loading of extension code into the core, ever.
 - **Follow-ups** — E1S2 (crate + standalone test harness), E1S3 (N-peer
   runtime; e2e incl. mixed sessions and crash semantics; the `--bench` loop is
   re-run against a Rust peer and the measured `bridge_events_per_sec` recorded
-  in [benches/baseline.json](https://github.com/ripmav/pi-rust/blob/main/benches/baseline.json)), and [ADR 0002](./0002-mirror-full-upstream-extension-api.md), [ADR 0003](./0003-workspace-with-pi-ext-crate.md) and [ADR 0004](./0004-rust-extensions-share-discovery-and-trust.md).
+  in [benches/baseline.json](https://github.com/ripmav/pi-rust/blob/main/benches/baseline.json)) — E1S3 DELIVERED (WP-1205…WP-1211; the Rust-peer number recorded as `rust_peer_bridge_events_per_sec`, PR #198), and [ADR 0002](./0002-mirror-full-upstream-extension-api.md), [ADR 0003](./0003-workspace-with-pi-ext-crate.md) and [ADR 0004](./0004-rust-extensions-share-discovery-and-trust.md).
