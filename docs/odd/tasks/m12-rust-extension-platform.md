@@ -1115,4 +1115,7 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `--workspace --all-targets` 0 errors / no new warnings (the output is
   exactly the pre-existing set: the `pi-ext` core.rs/wire let-else +
   size warnings and the trust-test unused-mut). Delivered on PR #197
-  (stack #192, on the WP-1209 branch): CI running.
+  (stack #192, on the WP-1209 branch): CI 7/7 green (run 46329181823)
+  — the first run (46326463170) was red on macOS only, the pre-existing
+  hello-e2e shared-target-dir race (fixed in the follow-up test commit,
+  see the flake note above).
