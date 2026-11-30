@@ -1569,3 +1569,21 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   CANCELLED in the runner queue after 15 min (`runner_id: 0`, zero
   steps — an infrastructure gap, not a code failure); the job
   re-run passes in 4m14s, all other checks unchanged).
+- **L33** (2026-11-30): WP-1215 bug review — NO code bugs (handler,
+  error paths, dependency story, linkage, release wiring, e2e all
+  verified); docs-only fix: the documented `humantime` ↔ npm `ms`
+  delta list (crate module doc PARITY section +
+  `docs/tests/with-deps-core-host.md`) was 5 items short of the
+  completeness it claimed — added, all five verified against the real
+  `ms@2.1.3` by the reviewer: (1) whitespace-padded inputs
+  (`" 1h"`/`"1h "`, incl. nbsp — `ms` errors, anchored regex;
+  `humantime` skips the whitespace), (2) leading-dot decimals (`.5s`
+  = 500 in `ms`, error in `humantime`), (3) overflow-sized numbers
+  (e.g. `123456789012345678901234567890s` — `ms` succeeds as JS f64,
+  `humantime`'s checked arithmetic errors), (4) large-value rendering,
+  inputs ≥ ~1e18 s (same value: `ms` JS exponential
+  `1.8446744073709552e+22` for `18446744073709551615s`, port Rust f64
+  Display `18446744073709552000000`), (5) sub-nanosecond
+  `0.0000000001s` (0.1 ns — `ms` `1.0000000000000001e-7
+  milliseconds`, port `0 milliseconds`, integer-ns division drops the
+  sub-ns fraction).

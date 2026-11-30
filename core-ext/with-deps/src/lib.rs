@@ -48,14 +48,26 @@
 //! - DELTAS (documented, acceptable): `humantime` is more permissive —
 //!   multi-component inputs (`1h30m`, `1h 50m`), sub-millisecond units
 //!   (`ns`/`us`/`µs` — absent from `ms`'s parse), months (`1M`,
-//!   `1month`), `wk`/`wks`; and more strict — bare numbers (`123` =
-//!   123 ms in `ms`; an error here), negative values (`-1h`), and it is
+//!   `1month`), `wk`/`wks`, whitespace-padded inputs (`" 1h"` /
+//!   `"1h "`, incl. nbsp variants — `ms`'s anchored regex errors,
+//!   `humantime` skips the whitespace); and more strict — bare numbers
+//!   (`123` = 123 ms in `ms`; an error here), negative values (`-1h`),
+//!   leading-dot decimals (`.5s` = 500 in `ms`; an error here),
+//!   overflow-sized numbers (e.g. `123456789012345678901234567890s` —
+//!   `ms` succeeds as JS f64, e.g. `1.2345678901234569e+32`;
+//!   `humantime`'s checked arithmetic errors), and it is
 //!   case-SENSITIVE on units (`1H` is an error; `ms` matches
 //!   case-insensitively — note `1M` diverges in VALUE: `ms` reads it as
-//!   one minute, `humantime` as one month). Empty input: both error,
-//!   `ms` throws its own `val is not a non-empty string…` before the
-//!   `undefined` check. Inputs >100 chars: `ms` refuses, `humantime`
-//!   parses.
+//!   one minute, `humantime` as one month). Same value, different
+//!   rendering: inputs ≥ ~1e18 s (e.g. `18446744073709551615s`) render
+//!   as JS exponential notation in `ms` (`1.8446744073709552e+22`)
+//!   vs Rust f64 Display in the port (`18446744073709552000000`);
+//!   sub-nanosecond input (`0.0000000001s` = 0.1 ns) renders
+//!   `1.0000000000000001e-7 milliseconds` in `ms` but
+//!   `0 milliseconds` in the port (integer-ns division drops the
+//!   sub-ns fraction). Empty input: both error, `ms` throws its own
+//!   `val is not a non-empty string…` before the `undefined` check.
+//!   Inputs >100 chars: `ms` refuses, `humantime` parses.
 //!
 //! The dlopen test host in `tests/host.rs` runs the same scenario as the
 //! unmodified TS original (`parse_duration` `1h` → `1h = 3600000

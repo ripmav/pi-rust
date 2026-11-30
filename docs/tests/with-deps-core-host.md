@@ -31,8 +31,17 @@ point is the dependency story, not parser byte-parity; the scenario
 inputs are byte-exact) are pinned in the crate module doc
 (`core-ext/with-deps/src/lib.rs`): `humantime` is more permissive
 (multi-component `1h30m`/`1h 50m`, sub-millisecond `ns`/`us`/`µs`,
-months, `wk`/`wks`) and more strict (bare numbers, negative values,
+months, `wk`/`wks`, whitespace-padded `" 1h"`/`"1h "` incl. nbsp —
+`ms`'s anchored regex errors, `humantime` skips the whitespace) and
+more strict (bare numbers, negative values, leading-dot decimals
+`.5s` = 500 in `ms` / an error here, overflow-sized numbers — `ms`
+succeeds as JS f64, `humantime`'s checked arithmetic errors,
 case-sensitive units — `1M` diverges in VALUE: `ms` reads one minute,
-`humantime` one month); empty input errors on both (different
-messages); inputs >100 chars are refused by `ms` but parsed by
-`humantime`.
+`humantime` one month); same value, different rendering (inputs ≥
+~1e18 s — `ms` JS exponential `1.8446744073709552e+22` for
+`18446744073709551615s`, port Rust f64 Display
+`18446744073709552000000`; sub-nanosecond `0.0000000001s` — `ms`
+`1.0000000000000001e-7 milliseconds`, port `0 milliseconds`,
+integer-ns division drops the sub-ns fraction); empty input errors on
+both (different messages); inputs >100 chars are refused by `ms` but
+parsed by `humantime`.
