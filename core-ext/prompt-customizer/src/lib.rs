@@ -13,11 +13,13 @@
 //!   `event.system_prompt_options`, filled from the command's
 //!   top-level `systemPromptOptions` field by the shared dispatch core
 //!   (WP-1214: the core builds it FRESH each run from the current
-//!   tool set + discovered skills, so a mid-session
-//!   `set_active_tools` shows up in the next turn's options). The
-//!   original re-computes from the FRESH options on every
-//!   `before_agent_start` — the port does too (no session cache; the
-//!   handler is stateless).
+//!   tool set + discovered skills, so the snapshot reflects the
+//!   CURRENT active tools — `set_active_tools` is a reserved no-op in
+//!   v1, so the active set cannot change mid-session yet, and a real
+//!   implementation would be picked up by the fresh-snapshot design
+//!   with no port change). The original re-computes from the FRESH
+//!   options on every `before_agent_start` — the port does too (no
+//!   session cache; the handler is stateless).
 //! - **The guidance** (the original's EXACT `buildToolGuidance`): the
 //!   tool→line map, in order — `read` →
 //!   `- Use `read` for file contents; it supports text and images.` +
@@ -295,8 +297,8 @@ mod tests {
     /// The per-turn freshness (the original re-computes from the FRESH
     /// options on every `before_agent_start` — no session cache): the
     /// SAME extension instance answers differently for different
-    /// options, in either order (a mid-session `set_active_tools`
-    /// changes the next turn's guidance).
+    /// options, in either order (the stateless read follows the fresh
+    /// options — nothing latches).
     #[test]
     fn the_handler_reads_fresh_options_every_call() {
         let ext = PromptCustomizer;

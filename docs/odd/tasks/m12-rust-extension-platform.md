@@ -1385,8 +1385,9 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   SET/DELETE semantics (guidance non-empty → `sections.tool_guidance`
   assigned — overwrite, never merge; empty → the key DELETED — the
   wire's `null` value), the per-turn timing (re-computed from the
-  FRESH options on every `before_agent_start` — no session state; a
-  mid-session `set_active_tools` reaches the next turn). Documented
+  FRESH options on every `before_agent_start` — no session state; the
+  snapshot reflects the CURRENT active tools — `set_active_tools` is
+  a reserved no-op in v1). Documented
   divergence (unreachable by a core fixture): a skill without a
   string `name` is dropped (the original would render an empty slot).
   Core-side seam (the `systemPromptOptions` surface for core
@@ -1437,3 +1438,73 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   warnings (the output is exactly the pre-existing set). E1S4 at
   4/6 (hello + permission-gate + claude-rules + prompt-customizer
   ported), next: WP-1215 (`plan-mode-guide`).
+- **L30** (2026-11-30): WP-1214 bug-review fixes 1–2 (PR #201 bug
+  review: 2 low + 1 pre-existing med — the latter recorded as L31,
+  NOT fixed). Both fixed on the same branch/PR.
+  1. **Bug 1 — an empty-string section SET rendered a blank tag.**
+     `apply_prompt_sections` (`src/agent.rs`) rendered ANY string
+     value: a core-ext `sections: {"tool_guidance": ""}` (legal via
+     the typed `BeforeAgentStartResult`) produced a stray
+     `<tool_guidance>\n\n</tool_guidance>` wrap + a doubled blank
+     line in the run's system prompt. Upstream admits only truthy
+     content (`buildSystemPromptSections`: `if (content)
+     promptSections[name] = content`; `getSystemMessageText`
+     filters empty parts). Fix: the SET arm now filters empty
+     strings (`content.as_str().filter(|c| !c.is_empty())`) — an
+     empty SET behaves as upstream (the section is not rendered);
+     null=delete and non-empty=set unchanged. Test: NEW
+     `wp1214_sections_tests::empty_string_set_is_dropped`
+     (`src/agent.rs`) — an empty-string section renders NO tag (not
+     even a blank one); a null still deletes; a non-empty still
+     renders (mixed map, byte-exact).
+  2. **Bug 2 — the "mid-session `set_active_tools` changes the next
+     turn's guidance" doc claim was false.** `set_active_tools` is a
+     reserved no-op in the core today (`src/coreext.rs` — reserved
+     in v1) — the active set does not actually change mid-session.
+     Corrected every occurrence to the truth (the core rebuilds the
+     `systemPromptOptions` snapshot FRESH each run, so the guidance
+     reflects the CURRENT active tools; when `set_active_tools`
+     gets a real implementation, the fresh-snapshot design picks it
+     up with no port change): `src/agent.rs` (the fresh-build
+     comment), `docs/bridge-protocol.md` (the
+     `before_agent_start` note),
+     `core-ext/prompt-customizer/src/lib.rs` (module doc + the
+     freshness test comment),
+     `core-ext/prompt-customizer/tests/host.rs` (the ABI freshness
+     comment), `tests/core_ext.rs` (the C-01 doc),
+     `docs/tests/core_ext.md` (C-01),
+     `docs/tests/prompt-customizer-core-host.md` (T-05), the L29
+     clause, and the PR #201 body (the parity table). The port's
+     parity-relevant claim is unchanged: stateless, reads the FRESH
+     options every turn. No behavior change; `set_active_tools`
+     intentionally NOT implemented (out of scope).
+  Tests: full workspace `cargo test --no-fail-fast` green (618
+  passed / 0 failed — the 617 baseline + 1 new), `cargo fmt`
+  clean, clippy `--workspace --all-targets` 0 errors / no NEW
+  warnings (the warnings are all in `pi-ext` + `tests/trust.rs` —
+  the pre-existing set).
+- **L31** (2026-11-30): KNOWN PRE-EXISTING BUG (found by the
+  WP-1214 bug review; NOT fixed — outside this WP's diff, and the
+  "sidecar unchanged" invariant is load-bearing for the review
+  gate). `sidecar/bridge.mjs:933-937` (the
+  `before_agent_start` `finalPrompt` resolution, from 109a338
+  "GAP A", unchanged by WP-1214): when the threaded
+  `command.systemPrompt` is an extension-FORCED prompt (e.g. the
+  claude-rules core-ext's returned `systemPrompt`, which the
+  N-source bridge threads as the next source's `systemPrompt` —
+  `decision_before_agent_start`, `src/bridge.rs`) and a sidecar TS
+  handler MUTATES the options structurally
+  (`sections`/`selectedTools`/`skills`), the forced prompt is
+  DROPPED — the sidecar merges the forced string into
+  `forceSystemPrompt` (bridge.mjs:904-911), and the
+  structural-mutation arm re-renders via
+  `buildSystemPrompt({ ...opts, forceSystemPrompt: undefined })`
+  (bridge.mjs:937), replacing the forced string with the freshly
+  built base prompt + sections. Impact: in a multi-source
+  `before_agent_start` where a sidecar TS extension also mutates
+  prompt structure, a forced system prompt is lost (scenario:
+  claude-rules forcing the prompt + a prompt-customizer-style TS
+  section mutation in the same run). Recorded in the PR #201 body
+  ("Known issues"). Suggested follow-up: a dedicated small fix WP
+  (sidecar prompt-threading) once the current stack settles — the
+  orchestrator's call.

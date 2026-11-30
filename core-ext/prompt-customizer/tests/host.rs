@@ -375,9 +375,9 @@ fn dlopen_host_drives_the_prompt_customizer_extension() {
             // The per-turn freshness, at the ABI level: the SAME init
             // answers differently for different options, in either
             // order (the original re-computes from the FRESH
-            // `event.systemPromptOptions` every turn — a mid-session
-            // `set_active_tools` changes the next turn's guidance;
-            // there is no session cache to latch on).
+            // `event.systemPromptOptions` every turn — the stateless
+            // read follows the options; there is no session cache to
+            // latch on).
             let none = json!({ "cwd": "/tmp", "selectedTools": [], "skills": [], "sections": {} });
             let data = before_agent_start(ud, Some("BASE PROMPT"), Some(none));
             assert_section(&data, None);

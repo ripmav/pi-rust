@@ -692,9 +692,9 @@ fn claude_rules_absent_dir_no_injection() {
 /// the run's system prompt (the `<tool_guidance>` wrap — pinned at the
 /// unit level, `agent.rs`' `wp1214_sections_tests`). The two user
 /// turns pin the per-turn re-compute: the core rebuilds the options
-/// fresh each run (a mid-session `set_active_tools` changes the next
-/// run's `selectedTools`) and the handler re-reads them (no session
-/// cache).
+/// fresh each run (the snapshot reflects the CURRENT active tools —
+/// `set_active_tools` is a reserved no-op in v1) and the handler
+/// re-reads them (no session cache).
 ///
 /// The built-in tools (read/bash/edit/write) are always active in the
 /// real core, so the section is always SET here — the DELETED path

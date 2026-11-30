@@ -1246,10 +1246,12 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         let event = json!({"type":"before_agent_start","messageType":"user","prompt":text});
         // BuildSystemPromptOptions subset for the sidecar: core cwd, currently
         // active built-in tool names, the discovered skills, empty sections
-        // (handlers mutate in place). Built FRESH each run: a mid-session
-        // `set_active_tools` changes the next run's `selectedTools` (the
-        // prompt-customizer guidance tracks it — the original's per-turn
-        // `event.systemPromptOptions` read, WP-1214).
+        // (handlers mutate in place). Built FRESH each run, so the snapshot
+        // reflects the CURRENT active tools (the original's per-turn
+        // `event.systemPromptOptions` read, WP-1214). `set_active_tools` is
+        // a reserved no-op in v1 (the active set cannot change mid-session
+        // yet); a real implementation would be picked up by the fresh
+        // snapshot with no port change.
         let selected_tools: Vec<String> = merged_tool_defs(ctx)
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
@@ -2071,17 +2073,20 @@ fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
 }
 
 /// WP-1214: apply a `before_agent_start` section set/delete patch to the
-/// run's system prompt. `Some(content)` renders the section (the upstream
-/// `buildSystemPromptSections` custom-section wrap: `<name>\ncontent\n</name>`
-/// — the parts are joined with a blank line, custom sections last, after the
-/// base prompt's sections); `null` deletes (the core's base prompt carries
-/// no custom sections, so a delete renders nothing). The sections render in
-/// map order (the serde_json map order — alphabetical for the core's
-/// single-section case).
+/// run's system prompt. A non-empty string renders the section (the
+/// upstream `buildSystemPromptSections` custom-section wrap:
+/// `<name>\ncontent\n</name>` — the parts are joined with a blank line,
+/// custom sections last, after the base prompt's sections); an EMPTY
+/// string is dropped (upstream admits only truthy content: `if (content)
+/// promptSections[name] = content`, and `getSystemMessageText` filters
+/// empty parts — no tag, not even a blank one); `null` deletes (the
+/// core's base prompt carries no custom sections, so a delete renders
+/// nothing). The sections render in map order (the serde_json map order —
+/// alphabetical for the core's single-section case).
 fn apply_prompt_sections(base: &str, sections: &serde_json::Map<String, Value>) -> String {
     let mut out = base.to_string();
     for (name, content) in sections {
-        if let Some(c) = content.as_str() {
+        if let Some(c) = content.as_str().filter(|c| !c.is_empty()) {
             out.push_str(&format!("\n\n<{name}>\n{c}\n</{name}>"));
         }
     }
@@ -2695,6 +2700,22 @@ mod wp1214_sections_tests {
             "BASE"
         );
         let out = apply_prompt_sections("BASE", &map(json!({"keep": "yes", "drop": null})));
+        assert_eq!(out, "BASE\n\n<keep>\nyes\n</keep>");
+    }
+
+    /// An empty-string SET is dropped (upstream admits only truthy
+    /// content): no tag, not even a blank one; a null still deletes, a
+    /// non-empty still renders (mixed map, byte-exact).
+    #[test]
+    fn empty_string_set_is_dropped() {
+        assert_eq!(
+            apply_prompt_sections("BASE", &map(json!({"tool_guidance": ""}))),
+            "BASE"
+        );
+        let out = apply_prompt_sections(
+            "BASE",
+            &map(json!({"empty": "", "drop": null, "keep": "yes"})),
+        );
         assert_eq!(out, "BASE\n\n<keep>\nyes\n</keep>");
     }
 }
