@@ -1325,7 +1325,12 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   list), `core-extension-abi.md` (the vtable lifetime contract),
   `bridge-protocol.md` (the `event.system_prompt` map), matrices
   (`core_ext.md` R-01/R-02, new `claude-rules-core-host.md`).
-  Delivered on PR #200 (stack #192, on the WP-1212 branch). Tests:
+  Delivered on PR #200 (stack #192, on the WP-1212 branch): CI 7/7
+  green (run 46377734723) — the first run (46377158841) was red on
+  build (x86_64 + macOS): `CString::as_ptr()` is `*const c_char` —
+  i8 on x86_64, u8 on aarch64/Windows — so the vtable's `*const u8`
+  `initial_ctx` field only type-checked on the aarch64 dev box; fixed
+  with `as_bytes_with_nul().as_ptr()` (target-independent). Tests:
   full workspace `cargo test` green, `cargo fmt` clean, clippy
   `--workspace --all-targets` 0 errors / no NEW warnings (the output
   is the pre-existing set). E1S4 at 3/6 (hello + permission-gate +
