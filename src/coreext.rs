@@ -282,7 +282,25 @@ impl CoreHost for CoreExtHost {
             .to_string();
         let is_dialog = matches!(method, "select" | "confirm" | "input" | "editor");
         if !is_dialog {
-            if self.ctx.tui && self.ctx.ui_tx.send(req.clone()).is_err() {
+            if method == "notify" {
+                // The F&F display seam (parity with the sidecar's
+                // `extension_ui_request` handling, `agent.rs`): the
+                // event log IS the TUI's transcript (`ℹ <message>`,
+                // the `apply_event` `notify` branch) and the headless
+                // NDJSON stdout — a core-ext notify reaches the user
+                // through the same event, both modes.
+                self.ctx.log.emit(json!({
+                    "kind": "notify",
+                    "id": id,
+                    "method": method,
+                    "title": Value::Null,
+                    "message": req.get("message").cloned().unwrap_or(Value::Null),
+                    "statusKey": Value::Null,
+                    "statusText": Value::Null,
+                    "text": Value::Null,
+                    "response": Value::Null,
+                }));
+            } else if self.ctx.tui && self.ctx.ui_tx.send(req.clone()).is_err() {
                 crate::corelog::line("[core] core-ext ui fire-and-forget dropped: TUI gone");
             }
             return None;

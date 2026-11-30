@@ -62,6 +62,7 @@ fn make_executable(p: &Path) {
 /// the cross-lock serialization).
 static HELLO_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GATE_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RULES_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Build the real `hello` cdylib (dev profile — the same build the test
 /// harness uses) and pack it into a `core-ext/`-layout dir. Returns the
@@ -75,6 +76,12 @@ fn packed_hello(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
 /// (its own build lock — see the lock comment above).
 fn packed_gate(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
     packed_ext("permission-gate", &GATE_BUILD_LOCK, tmp, sha_override, api)
+}
+
+/// WP-1213: the real `claude-rules` cdylib, packed the same way (its
+/// own build lock — see the lock comment above).
+fn packed_rules(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
+    packed_ext("claude-rules", &RULES_BUILD_LOCK, tmp, sha_override, api)
 }
 
 /// Build the real core-extension cdylib for `pkg` (dev profile — the
@@ -162,9 +169,12 @@ fn compile_stub(dir: &Path, stem: &str, src: &str) -> PathBuf {
 }
 
 /// Run the binary headless with the scenario + a packed core-ext dir;
-/// returns (status, stdout, stderr).
+/// `cwd` is the project dir the scan-driven extensions see as
+/// `ctx.cwd` (usually `tmp` itself — a clean project dir with no TS
+/// extension anywhere). Returns (status, stdout, stderr).
 fn run_packed(
     tmp: &Path,
+    cwd: &Path,
     scenario: &Value,
     core_ext_dir: &Path,
     extra_env: &[(&str, String)],
@@ -180,7 +190,7 @@ fn run_packed(
         .arg(tmp.join("session.jsonl"))
         .arg("--agent-dir")
         .arg(&agent)
-        .current_dir(tmp) // a clean project dir: no TS extension anywhere
+        .current_dir(cwd) // the project dir (no TS extension anywhere)
         .env("PI_RUST_CORE_EXT_DIR", core_ext_dir)
         .envs(extra_env.iter().cloned())
         .output()
@@ -242,7 +252,7 @@ fn hello_scenario() -> Value {
 fn hello_e2e_through_the_real_core() {
     let tmp = tmp_dir("hello");
     let dir = packed_hello(&tmp, None, 1);
-    let (code, _stdout, stderr) = run_packed(&tmp, &hello_scenario(), &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     // Startup diagnostics: the loaded line (the report the cli logs).
     assert!(
@@ -288,6 +298,7 @@ fn rust_only_run_spawns_no_node() {
     };
     let (code, _stdout, stderr) = run_packed(
         &tmp,
+        &tmp,
         &hello_scenario(),
         &dir,
         &[("PI_RUST_NODE", fake_node.to_string_lossy().into())],
@@ -332,7 +343,7 @@ fn faulted_library_is_skipped_and_others_continue() {
         .to_string(),
     )
     .unwrap();
-    let (code, _stdout, stderr) = run_packed(&tmp, &hello_scenario(), &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
         stderr.contains("core extension broken") && stderr.contains("init failed"),
@@ -358,7 +369,7 @@ fn sha256_mismatch_refuses_the_library() {
         Some("0000000000000000000000000000000000000000000000000000000000000000"),
         1,
     );
-    let (code, _stdout, stderr) = run_packed(&tmp, &hello_scenario(), &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[]);
     assert_ne!(code, 0, "a refused library must not serve its tool");
     assert!(
         stderr.contains("sha256 mismatch") && stderr.contains("refused"),
@@ -384,7 +395,7 @@ fn broken_core_ext_dir_override_logs_and_run_continues() {
         "user_messages": ["hi"],
         "model_scripts": [[{ "text": "ok" }]]
     });
-    let (code, _stdout, stderr) = run_packed(&tmp, &scenario, &bad, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &bad, &[]);
     assert_eq!(
         code, 0,
         "a broken override must not break the run; stderr: {stderr}"
@@ -430,7 +441,7 @@ fn permission_gate_headless_blocks_dangerous_bash_and_does_not_execute() {
             { "text": "done" }
         ]]
     });
-    let (code, _stdout, stderr) = run_packed(&tmp, &scenario, &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     // Startup report: the real cdylib loaded through the manifest gate.
     assert!(
@@ -483,7 +494,7 @@ fn permission_gate_safe_bash_proceeds_in_the_real_core() {
             { "text": "done" }
         ]]
     });
-    let (code, _stdout, stderr) = run_packed(&tmp, &scenario, &dir, &[]);
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
         stderr.contains("core extension permission-gate loaded: 0 tool(s)"),
@@ -507,5 +518,138 @@ fn permission_gate_safe_bash_proceeds_in_the_real_core() {
         results[0].0
     );
     assert!(!results[0].1, "the safe command must not be an error");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The stdout event-log lines (one JSON object per line — the
+/// headless NDJSON contract).
+fn stdout_lines(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str(l).unwrap_or_else(|e| panic!("stdout line not JSON: {l}: {e}"))
+        })
+        .collect()
+}
+
+/// R-01 (WP-1213, ADR 0005): the `claude-rules` e2e in the REAL core
+/// — the same scenario as the unmodified TS original (T5,
+/// `tests/extension_bridge.rs`' `claude_rules_system_prompt_injection`
+/// — the A/B baseline this stays green against): the original's
+/// fixture (one `.claude/rules/testing.md`) is scanned on
+/// `session_start` (the notify lands on the event log through the
+/// core-ext UI seam) and the `before_agent_start` decision carries
+/// the byte-exact `## Project Rules` append in the rendered
+/// `systemPrompt`.
+#[test]
+fn claude_rules_injects_project_rules_in_the_real_core() {
+    let tmp = tmp_dir("rules");
+    let dir = packed_rules(&tmp, None, 1);
+    // The original T5 fixture, byte for byte.
+    let proj = tmp.join("proj");
+    std::fs::create_dir_all(proj.join(".claude/rules")).unwrap();
+    std::fs::write(
+        proj.join(".claude/rules/testing.md"),
+        "# Testing\nAlways run tests.\n",
+    )
+    .unwrap();
+    let scenario = json!({ "user_messages": ["hi"], "model_scripts": [[{ "text": "done" }]] });
+    let (code, stdout, stderr) = run_packed(&tmp, &proj, &scenario, &dir, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    // Startup report: the real cdylib loaded through the manifest gate.
+    assert!(
+        stderr.contains("core extension claude-rules loaded: 0 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    let lines = stdout_lines(&stdout);
+    // The scan's notify (the core-ext UI seam: headless → the event
+    // log's NDJSON stdout), the original's exact text.
+    let notify = lines
+        .iter()
+        .find(|l| l.get("kind").and_then(Value::as_str) == Some("notify"))
+        .expect("notify line missing\n{stdout}");
+    assert_eq!(
+        notify["message"], "Found 1 rule(s) in .claude/rules/",
+        "the original's exact notify"
+    );
+    // The injection: the rendered systemPrompt (the decision's
+    // response — the same observation point the original T5 uses) is
+    // the base prompt + the original's section, byte for byte.
+    let bas = lines
+        .iter()
+        .find(|l| {
+            l.get("kind").and_then(Value::as_str) == Some("decision")
+                && l.get("name").and_then(Value::as_str) == Some("before_agent_start")
+        })
+        .expect("before_agent_start decision missing\n{stdout}");
+    let sp = bas["response"]["systemPrompt"]
+        .as_str()
+        .expect("rendered systemPrompt missing\n{bas}");
+    assert!(
+        sp.contains("## Project Rules"),
+        "rules section missing\n{sp}"
+    );
+    assert!(
+        sp.ends_with(
+            "\n\n## Project Rules\n\nThe following project rules are available in .claude/rules/:\n\n- .claude/rules/testing.md\n\nWhen working on tasks related to these rules, use the read tool to load the relevant rule files for guidance.\n"
+        ),
+        "byte-exact section missing\n{sp}"
+    );
+    // No extension errors anywhere (the original T5's guard).
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.get("kind").and_then(Value::as_str) == Some("extension_error")),
+        "unexpected extension_error\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// R-02 (WP-1213): NO rules dir → no notify, NO injection (the WP
+/// acceptance: "no injection when the directory is absent") — the
+/// `before_agent_start` decision answers the empty object and the
+/// prompt is unchanged.
+#[test]
+fn claude_rules_absent_dir_no_injection() {
+    let tmp = tmp_dir("rules-absent");
+    let dir = packed_rules(&tmp, None, 1);
+    // A project dir WITHOUT any `.claude` tree.
+    let proj = tmp.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let scenario = json!({ "user_messages": ["hi"], "model_scripts": [[{ "text": "done" }]] });
+    let (code, stdout, stderr) = run_packed(&tmp, &proj, &scenario, &dir, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stderr.contains("core extension claude-rules loaded: 0 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    let lines = stdout_lines(&stdout);
+    // No notify (the original fires one only when rules are found).
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.get("kind").and_then(Value::as_str) == Some("notify")),
+        "no notify when the rules dir is absent\n{stdout}"
+    );
+    // The decision still happens (the extension is subscribed) but
+    // contributes nothing: no `systemPrompt` in the response.
+    let bas = lines
+        .iter()
+        .find(|l| {
+            l.get("kind").and_then(Value::as_str) == Some("decision")
+                && l.get("name").and_then(Value::as_str) == Some("before_agent_start")
+        })
+        .expect("before_agent_start decision missing\n{stdout}");
+    assert!(
+        bas["response"].get("systemPrompt").is_none(),
+        "no injection for an absent dir: {bas}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.get("kind").and_then(Value::as_str) == Some("extension_error")),
+        "unexpected extension_error\n{stdout}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

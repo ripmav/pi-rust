@@ -1,10 +1,11 @@
 # In-core core-extension e2e (WP-1210)
 
 Test files: `tests/core_ext.rs` (integration — the real binary, the real
-`core-ext/hello` + `core-ext/permission-gate` cdylibs packed into a
+`core-ext/hello` + `core-ext/permission-gate` + `core-ext/claude-rules` cdylibs packed into a
 `core-ext/` layout)
 Issue: WP-1210 (`docs/roadmap/m12-rust-extension-platform/wp-1210-core-ext-loading.md`),
-WP-1212 (`docs/roadmap/m12-rust-extension-platform/wp-1212-port-permission-gate.md`)
+WP-1212 (`docs/roadmap/m12-rust-extension-platform/wp-1212-port-permission-gate.md`),
+WP-1213 (`docs/roadmap/m12-rust-extension-platform/wp-1213-port-claude-rules.md`)
 
 | ID   | Scenario                                  | Input / setup                                                                                                                        | Expected result                                                                                                                                     | Test name                                      |
 | ---- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
@@ -15,16 +16,18 @@ WP-1212 (`docs/roadmap/m12-rust-extension-platform/wp-1212-port-permission-gate.
 | T-05 | A set-but-broken `PI_RUST_CORE_EXT_DIR` is not silent (WP-1210 bug fix 3) | the env var points at a nonexistent dir; clean project cwd (no `core-ext/` anywhere the discovery can find) + a one-message scenario | exit 0 (the run continues — the normal discovery proceeds, finds nothing here, no core extensions); ONE diagnostic on stderr: `PI_RUST_CORE_EXT_DIR=… is not a directory — no core extensions loaded` (before the fix a broken override silently yielded an empty registry with zero diagnostics) | `broken_core_ext_dir_override_logs_and_run_continues` |
 | G-01 | `permission-gate` headless block, NOT executed (WP-1212 — the same headless scenario as the unmodified TS original, the A/B baseline) | the real `permission-gate` cdylib packed as `core-ext/libpi-ext-permission-gate.<ext>` + valid manifest; scenario fake model calls `bash` with `sudo true` (the original scenario's command) and `rm -rf <victim-dir>` (a marker file inside the victim dir, contained in the test tmp); `PI_RUST_CORE_EXT_DIR` set, clean project dir | exit 0; the report `core extension permission-gate loaded: 0 tool(s)` on stderr; BOTH bash calls recorded in the session file as `isError: true` toolResults with the exact text `Blocked by extension: Dangerous command blocked (no UI for confirmation)` (the core's block record — the original's exact no-UI reason); the victim dir + marker STILL exist (the blocked `rm -rf` never executed) | `permission_gate_headless_blocks_dangerous_bash_and_does_not_execute` |
 | G-02 | A SAFE bash command passes the gate in the real core (WP-1212 — the other half of the original's scoping) | the same packed dir; the scenario calls `bash` with `echo gate-safe-ok` (no dangerous pattern; no path in the command — the bash tool runs Git Bash on Windows, which would not translate a backslashed path) | exit 0; the report `core extension permission-gate loaded: 0 tool(s)`; one bash toolResult that records the real output (`gate-safe-ok` — the command executed for real), is not `Blocked by extension`, `isError: false` | `permission_gate_safe_bash_proceeds_in_the_real_core` |
+| R-01 | The `claude-rules` e2e in the real core (WP-1213 — the SAME scenario as the unmodified TS original, the A/B baseline) | the real `claude-rules` cdylib packed as `core-ext/libpi-ext-claude-rules.<ext>` + valid manifest; the original T5 fixture byte-for-byte (one `.claude/rules/testing.md` = `# Testing\nAlways run tests.\n`) under the process cwd; the original T5 scenario (`hi` / `done`); `PI_RUST_CORE_EXT_DIR` set | exit 0; the report `core extension claude-rules loaded: 0 tool(s)` on stderr; a `kind: "notify"` event-log line with the original's EXACT text `Found 1 rule(s) in .claude/rules/` (the core-ext UI seam: headless → the NDJSON stdout); the `before_agent_start` decision's response `systemPrompt` ENDS with the original's byte-exact section (`\n\n## Project Rules\n\nThe following project rules are available in .claude/rules/:\n\n- .claude/rules/testing.md\n\nWhen working on tasks related to these rules, use the read tool to load the relevant rule files for guidance.\n` — the same observation point the original T5 uses); NO `extension_error` line | `claude_rules_injects_project_rules_in_the_real_core` |
+| R-02 | NO rules dir → no notify, NO injection (WP-1213 — the WP acceptance "no injection when the directory is absent") | the same packed dir; a project dir WITHOUT any `.claude` tree as the process cwd; the same scenario | exit 0; the report `core extension claude-rules loaded: 0 tool(s)`; NO `kind: "notify"` line (the original notifies only when rules are found); the `before_agent_start` decision still happens (the extension is subscribed) but its response has NO `systemPrompt` (the prompt is unchanged); NO `extension_error` line | `claude_rules_absent_dir_no_injection` |
 
 Regression net: the existing suites stay green — `src/bridge.rs` (the
 N-peer runtime, the peer paths unchanged), `tests/extension_bridge.rs`
 (the sidecar e2e), the `pi-ext` unit suite incl. the host loader
 (`docs/tests/pi-ext-host.md`), and the release smoke (the packed
 `core-ext/` dlopens in the staged artifact — `.github/workflows/release.yml`).
-Test-hygiene note (WP-1210 bug fix 3, extended by WP-1212): the
-`packed_hello`/`packed_gate` e2e tests run in parallel and each ensures
+Test-hygiene note (WP-1210 bug fix 3, extended by WP-1212 + WP-1213): the
+`packed_hello`/`packed_gate`/`packed_rules` e2e tests run in parallel and each ensures
 the cdylib with its own `cargo build` child into the shared target dir —
 a sibling cargo mid-rebuild could hold the cdylib away from
 `target/debug` (CI flake, run 46326463170); the ensure-build is
-serialized on a per-test-file process lock (hello / gate) with one
+serialized on a per-test-file process lock (hello / gate / rules) with one
 retry (cargo's own file lock does the cross-lock serialization).

@@ -295,7 +295,13 @@ swallows it).
 
 1. Host `dlopen`s the library, `dlsym`s `pi_ext_core_init_v1`.
 2. Host fills `PiCoreApi` (`abi_version` = 1, `initial_ctx` = the
-   context-seed JSON or NULL, the vtable function pointers).
+   context-seed JSON or NULL, the vtable function pointers). The host
+   keeps the `PiCoreApi` STRUCT valid for the extension's whole
+   lifetime — the extension stores a `&'static` reference into it
+   (it must NOT be a `load`-stack local: the first post-init vtable
+   call would read freed stack — the WP-1213 segfault). The
+   `initial_ctx` POINTER itself need only stay valid for the init
+   call (the seed is copied during init).
 3. `pi_ext_core_init_v1(api)`:
    - checks `api != NULL` (NULL → log + return 1),
    - checks `abi_version` (mismatch → log + return 1),

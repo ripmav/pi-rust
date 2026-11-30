@@ -34,7 +34,7 @@ use libloading::{Library, Symbol};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::ffi::c_void;
+use std::ffi::{c_void, CString};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -159,6 +159,23 @@ fn install_active(reg: &Arc<CoreExtRegistry>) {
 /// The registry owns this; the `user_data` pointer is set by
 /// `install_callbacks` during init and identifies the extension in
 /// every vtable call.
+/// This extension's host vtable + the seed string its `initial_ctx`
+/// pointer references. The ABI contract (docs/core-extension-abi.md):
+/// the host keeps the vtable valid for the extension's WHOLE lifetime
+/// — both are owned by the `CoreExt` the registry holds (process-
+/// lifetime), never by a `load` stack frame (a local there dangles
+/// when `load` returns — the WP-1213 post-init vtable-call segfault).
+struct CoreExtApi {
+    /// The seed JSON `api.initial_ctx` points at (its bytes live here
+    /// from the `Box::new` and are never moved or reallocated — the
+    /// field is read by the CDYLIB through the pointer, never by the
+    /// host, so it is "dead" to rustc).
+    #[allow(dead_code)]
+    seed: CString,
+    /// The vtable passed to `pi_ext_core_init_v1`.
+    api: PiCoreApi,
+}
+
 pub struct CoreExt {
     /// The extension name (the manifest/library file name minus the
     /// `libpi-ext-` prefix).
@@ -199,15 +216,31 @@ pub struct CoreExt {
     faulted: AtomicBool,
     /// The one fault line logged (the fault is logged exactly once).
     fault_logged: AtomicBool,
+    /// The vtable the extension holds a `&'static` reference to (the
+    /// ABI contract, docs/core-extension-abi.md: the host keeps it
+    /// valid for the extension's whole lifetime, not just init). Owned
+    /// here — with the extension the registry owns (process-lifetime),
+    /// never in `load`'s stack frame: a local there would dangle when
+    /// `load` returns, and the first post-init vtable call (e.g. a
+    /// `session_start` handler's `ui.notify`) would read freed stack
+    /// (the WP-1213 segfault that found this).
+    api: Box<CoreExtApi>,
 }
 
 impl CoreExt {
-    fn new(name: String, path: PathBuf, lib: Library, host: Arc<dyn CoreHost>) -> Self {
+    fn new(
+        name: String,
+        path: PathBuf,
+        lib: Library,
+        host: Arc<dyn CoreHost>,
+        api: Box<CoreExtApi>,
+    ) -> Self {
         Self {
             name,
             path,
             lib,
             host,
+            api,
             callbacks: Mutex::new(None),
             user_data: AtomicPtr::new(std::ptr::null_mut()),
             events: Mutex::new(Vec::new()),
@@ -811,7 +844,6 @@ impl CoreExtRegistry {
         // The trampolines must resolve the registry DURING init (the
         // init-time vtable calls land through it).
         install_active(&reg);
-        let seed_c = to_cstr(&seed.to_string());
         for (name, path) in libs {
             match manifest.extensions.iter().find(|e| e.name == name) {
                 None => {
@@ -874,6 +906,46 @@ impl CoreExtRegistry {
                 }
             };
             let entry = *entry;
+            // The vtable the cdylib holds a `&'static` reference to —
+            // built BEFORE the extension and stored in it (the registry
+            // keeps it alive for the whole session; a stack local in
+            // `load` would dangle after `load` returns — the WP-1213
+            // post-init vtable-call segfault).
+            let api = Box::new({
+                // The seed string `initial_ctx` points at — it lives in
+                // the box with the vtable (the pointer is computed
+                // before the move; the bytes are never moved again).
+                let seed = CString::new(seed.to_string())
+                    .unwrap_or_else(|_| CString::new(String::new()).unwrap());
+                let seed_ptr = seed.as_ptr();
+                CoreExtApi {
+                    seed,
+                    api: PiCoreApi {
+                        abi_version: PI_EXT_CORE_API_VERSION,
+                        initial_ctx: seed_ptr,
+                        register_tool: v_register_tool,
+                        on: v_on,
+                        register_command: v_register_command,
+                        register_shortcut: v_register_shortcut,
+                        register_flag: v_register_flag,
+                        register_provider: v_register_provider,
+                        register_mcp_server: v_register_mcp_server,
+                        install_callbacks: v_install_callbacks,
+                        get_flag: v_get_flag,
+                        ui_request: v_ui_request,
+                        send_user_message: v_send_user_message,
+                        append_entry: v_append_entry,
+                        set_session_name: v_set_session_name,
+                        set_model: v_set_model,
+                        set_thinking_level: v_set_thinking_level,
+                        execute_tool: v_execute_tool,
+                        exec: v_exec,
+                        set_active_tools: v_set_active_tools,
+                        pane_update: v_pane_update,
+                        pane_close: v_pane_close,
+                    },
+                }
+            });
             // Register the extension BEFORE init: the init-time vtable
             // calls (registration, install_callbacks) resolve through
             // the registry by `user_data`. A failed init is popped —
@@ -883,6 +955,7 @@ impl CoreExtRegistry {
                 path.clone(),
                 lib,
                 Arc::clone(&host),
+                api,
             ));
             {
                 reg.exts
@@ -890,37 +963,14 @@ impl CoreExtRegistry {
                     .unwrap_or_else(|e| e.into_inner())
                     .push(Arc::clone(&ext));
             }
-            let api = PiCoreApi {
-                abi_version: PI_EXT_CORE_API_VERSION,
-                initial_ctx: seed_c.as_ptr(),
-                register_tool: v_register_tool,
-                on: v_on,
-                register_command: v_register_command,
-                register_shortcut: v_register_shortcut,
-                register_flag: v_register_flag,
-                register_provider: v_register_provider,
-                register_mcp_server: v_register_mcp_server,
-                install_callbacks: v_install_callbacks,
-                get_flag: v_get_flag,
-                ui_request: v_ui_request,
-                send_user_message: v_send_user_message,
-                append_entry: v_append_entry,
-                set_session_name: v_set_session_name,
-                set_model: v_set_model,
-                set_thinking_level: v_set_thinking_level,
-                execute_tool: v_execute_tool,
-                exec: v_exec,
-                set_active_tools: v_set_active_tools,
-                pane_update: v_pane_update,
-                pane_close: v_pane_close,
-            };
+            let api = &ext.api.api;
             // The registration-slot window: open before the entry
             // call, close after it (a failed init registers nothing).
             *reg.initing.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&ext));
             // The host-side backstop: a panic that escapes the cdylib's
             // own catch (a foreign exception) must not take the core
             // down.
-            let rc = catch_unwind(AssertUnwindSafe(|| unsafe { entry(&api) })).unwrap_or_else(
+            let rc = catch_unwind(AssertUnwindSafe(|| unsafe { entry(api) })).unwrap_or_else(
                 |payload| {
                     reg.host.log(&format!(
                         "[pi-ext] core extension {name}: init unwound into the host: {} — skipped",

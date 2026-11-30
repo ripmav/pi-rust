@@ -34,8 +34,12 @@ pub struct SessionStartEvent {
 }
 
 /// `before_agent_start` trigger (upstream
-/// `BeforeAgentStartUserEvent` / `BeforeAgentStartCustomEvent` minus the
-/// `systemPrompt` getter, which crosses as a top-level command field).
+/// `BeforeAgentStartUserEvent` / `BeforeAgentStartCustomEvent`). The
+/// upstream `systemPrompt` getter crosses as a TOP-LEVEL command field
+/// (the core's line: `{ event, systemPrompt, systemPromptOptions }`) —
+/// the dispatch core fills it into [`system_prompt`] before the handler
+/// runs, so a port can append to the current prompt the way the
+/// original reads `event.systemPrompt` (the claude-rules injection).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BeforeAgentStartEvent {
@@ -52,6 +56,14 @@ pub struct BeforeAgentStartEvent {
     /// `CustomMessage` pick) — opaque JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Value>,
+    /// The currently rendered system prompt (upstream's `systemPrompt`
+    /// getter: "rendered from systemPromptOptions and earlier handler
+    /// changes" — the bridge threads each peer's returned prompt into
+    /// the next peer's line). Filled from the command's top-level
+    /// `systemPrompt` field by the dispatch core; `None` when the
+    /// command carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
 }
 
 /// `BuildSystemPromptOptions` JSON subset the core sends with
