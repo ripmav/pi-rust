@@ -1335,3 +1335,42 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `--workspace --all-targets` 0 errors / no NEW warnings (the output
   is the pre-existing set). E1S4 at 3/6 (hello + permission-gate +
   claude-rules ported), next: WP-1214 (`prompt-customizer`).
+- **L28** (2026-11-30): WP-1213 bug-review fix 1 — the HEADLESS
+  `notify` event shape. Bug (from the WP-1213 bug review): the
+  core-ext `notify` seam (L27) emitted `kind: "notify"` in BOTH
+  modes, but the sidecar's `extension_ui_request` handling is
+  MODE-DEPENDENT — the TUI arm → `kind: "notify"` (the transcript
+  line), the headless arm → `ui_default`'s generic no-UI request
+  line (`kind: "extension_ui_request"`, `response: null`) — so the
+  SAME logical event (an extension notified) had TWO shapes on the
+  headless NDJSON surface depending on the source (TS ext via the
+  sidecar → `extension_ui_request`, core-ext → `notify`). Shape
+  decision — OPTION (a), change the smaller side: the sidecar's
+  headless arm is the EXISTING wire surface (the 59+ test e2e matrix
+  + user tooling parsing the NDJSON; the WP-1210 "sidecar unchanged"
+  territory) — the sidecar stays untouched. Instead the NEW core-ext
+  seam's headless arm (`src/coreext.rs` `ui_request`) now logs the
+  SAME line the sidecar's headless arm emits — the parity-correct
+  answer, because the sidecar's headless arm is itself just the
+  generic F&F request log (a `ui_request` with no UI to answer; the
+  core-ext notify is the same thing): `kind: "extension_ui_request"`,
+  `method: "notify"`, `response: null` — ONE headless shape for "an
+  extension UI request with no UI to answer" (a TS or a core
+  extension). The TUI arm keeps `kind: "notify"` (the transcript's
+  `ℹ <message>` — the sidecar's TUI arm emits the same shape; the
+  TUI path is unaffected, `ff_events_render_in_tui` green). Re-pinned:
+  R-01 (the `kind: "extension_ui_request"` + `method: "notify"` +
+  `response: null` line with the exact message), R-02 (the no-notify
+  guard against the new shape), the `core_ext.md` matrix R-01/R-02,
+  the ABI doc's `ui_request` line, the PR #200 body (no deliberate
+  divergence — the headless surface is now one shape). Note (env,
+  not code): the worktree's `upstream/` (gitignored, untracked) had
+  been cleaned up by an earlier session — the real-sidecar tests
+  failed locally on the CLEAN HEAD (`sidecar init failed` —
+  `upstream/packages/coding-agent/dist` missing; CI clones its own,
+  unaffected); restored with a symlink to the main repo's built tree
+  (dev-box local only, gitignored, never committed). Tests: full
+  workspace `cargo test --no-fail-fast` green (606 passed / 0 failed
+  — the 606 baseline, re-pinned assertions only), `cargo fmt` clean,
+  clippy `--workspace --all-targets` 0 errors / no NEW warnings (the
+  warning set diffed against the clean HEAD: identical).

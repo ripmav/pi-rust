@@ -564,14 +564,23 @@ fn claude_rules_injects_project_rules_in_the_real_core() {
     );
     let lines = stdout_lines(&stdout);
     // The scan's notify (the core-ext UI seam: headless → the event
-    // log's NDJSON stdout), the original's exact text.
+    // log's NDJSON stdout) — the sidecar's headless no-UI request
+    // shape (`ui_default`, `agent.rs`), the original's exact text.
     let notify = lines
         .iter()
-        .find(|l| l.get("kind").and_then(Value::as_str) == Some("notify"))
+        .find(|l| {
+            l.get("kind").and_then(Value::as_str) == Some("extension_ui_request")
+                && l.get("method").and_then(Value::as_str) == Some("notify")
+        })
         .expect("notify line missing\n{stdout}");
     assert_eq!(
         notify["message"], "Found 1 rule(s) in .claude/rules/",
         "the original's exact notify"
+    );
+    assert_eq!(
+        notify["response"],
+        Value::Null,
+        "F&F: no reply line (the sidecar parity)"
     );
     // The injection: the rendered systemPrompt (the decision's
     // response — the same observation point the original T5 uses) is
@@ -625,11 +634,13 @@ fn claude_rules_absent_dir_no_injection() {
         "missing load report: {stderr}"
     );
     let lines = stdout_lines(&stdout);
-    // No notify (the original fires one only when rules are found).
+    // No notify (the original fires one only when rules are found) —
+    // headless, the no-UI request shape (the sidecar parity).
     assert!(
-        !lines
-            .iter()
-            .any(|l| l.get("kind").and_then(Value::as_str) == Some("notify")),
+        !lines.iter().any(|l| {
+            l.get("kind").and_then(Value::as_str) == Some("extension_ui_request")
+                && l.get("method").and_then(Value::as_str) == Some("notify")
+        }),
         "no notify when the rules dir is absent\n{stdout}"
     );
     // The decision still happens (the extension is subscribed) but

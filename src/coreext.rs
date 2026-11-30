@@ -271,8 +271,11 @@ impl CoreHost for CoreExtHost {
     }
 
     /// `ui_request`: dialog methods block on the TUI answer (or the
-    /// timeout → the upstream default); fire-and-forget methods are
-    /// rendered (TUI) or dropped (headless) and answer NULL.
+    /// timeout → the upstream default); fire-and-forget methods answer
+    /// NULL — `notify` lands in the event log in BOTH modes (the
+    /// sidecar's shape per mode — the TUI transcript line / the
+    /// headless no-UI request line), the rest are dropped headless
+    /// and ignored by the dialog channel in TUI.
     fn ui_request(&self, req: &Value) -> Option<Value> {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let id = req
@@ -283,23 +286,40 @@ impl CoreHost for CoreExtHost {
         let is_dialog = matches!(method, "select" | "confirm" | "input" | "editor");
         if !is_dialog {
             if method == "notify" {
-                // The F&F display seam (parity with the sidecar's
-                // `extension_ui_request` handling, `agent.rs`): the
-                // event log IS the TUI's transcript (`ℹ <message>`,
-                // the `apply_event` `notify` branch) and the headless
-                // NDJSON stdout — a core-ext notify reaches the user
-                // through the same event, both modes.
-                self.ctx.log.emit(json!({
-                    "kind": "notify",
-                    "id": id,
-                    "method": method,
-                    "title": Value::Null,
-                    "message": req.get("message").cloned().unwrap_or(Value::Null),
-                    "statusKey": Value::Null,
-                    "statusText": Value::Null,
-                    "text": Value::Null,
-                    "response": Value::Null,
-                }));
+                // The F&F display seam, parity with the sidecar's
+                // `extension_ui_request` handling (`agent.rs`) in
+                // BOTH modes: TUI — the event log IS the transcript
+                // (`ℹ <message>`, the `apply_event` `notify` branch),
+                // the sidecar's TUI arm emits the same
+                // `kind: "notify"` line; headless — the sidecar's arm
+                // is the generic no-UI request log (`ui_default`), so
+                // the same line shape: ONE headless surface for "an
+                // extension UI request with no UI to answer" (a TS
+                // or a core extension).
+                if self.ctx.tui {
+                    self.ctx.log.emit(json!({
+                        "kind": "notify",
+                        "id": id,
+                        "method": method,
+                        "title": Value::Null,
+                        "message": req.get("message").cloned().unwrap_or(Value::Null),
+                        "statusKey": Value::Null,
+                        "statusText": Value::Null,
+                        "text": Value::Null,
+                        "response": Value::Null,
+                    }));
+                } else {
+                    // The `ui_default` line (`agent.rs`): F&F answer
+                    // is null (no reply line over the bridge).
+                    self.ctx.log.emit(json!({
+                        "kind": "extension_ui_request",
+                        "id": id,
+                        "method": method,
+                        "title": Value::Null,
+                        "message": req.get("message").cloned().unwrap_or(Value::Null),
+                        "response": Value::Null,
+                    }));
+                }
             } else if self.ctx.tui && self.ctx.ui_tx.send(req.clone()).is_err() {
                 crate::corelog::line("[core] core-ext ui fire-and-forget dropped: TUI gone");
             }

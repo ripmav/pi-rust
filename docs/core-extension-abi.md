@@ -405,7 +405,13 @@ lookups
 The `CoreHost` trait is the host's half of the vtable (the extension→host
 calls land here through the trampolines): `register_mcp_server`,
 `ui_request` (dialog methods block on the TUI answer or the headless
-default), `ui_response`, `send_user_message`, `append_entry`,
+default; the fire-and-forget `notify` lands in the event log in BOTH
+modes with the sidecar's shape per mode — TUI: the transcript line
+`kind: "notify"` (rendered `ℹ <message>`), headless: the generic no-UI
+request line `kind: "extension_ui_request"` + `response: null` (the
+`ui_default` parity — one headless NDJSON shape for "an extension UI
+request with no UI to answer", TS or core extension)),
+`ui_response`, `send_user_message`, `append_entry`,
 `set_session_name`, `set_model`, `set_thinking_level`, `execute_tool`,
 `exec`, `set_active_tools` (reserved in v1 — the core's `CoreExtHost`
 no-ops it), `pane_update`, `pane_close`, `get_flag` (default `None` —
