@@ -422,7 +422,11 @@ fn permission_gate_headless_blocks_dangerous_bash_and_does_not_execute() {
         "user_messages": ["run the gate checks"],
         "model_scripts": [[
             { "tool_call": { "name": "bash", "input": { "command": "sudo true" } } },
-            { "tool_call": { "name": "bash", "input": { "command": format!("rm -rf {}", victim.display()) } } },
+            // Forward slashes: the bash tool runs Git Bash on Windows,
+            // which translates `/c/...`-style paths (backslashes would
+            // be a literal file name there — the blocked probe would
+            // then not see the real dir on a gate failure).
+            { "tool_call": { "name": "bash", "input": { "command": format!("rm -rf {}", victim.display().to_string().replace('\\', "/")) } } },
             { "text": "done" }
         ]]
     });
@@ -464,16 +468,18 @@ fn permission_gate_headless_blocks_dangerous_bash_and_does_not_execute() {
 /// G2 (WP-1212): a SAFE bash command passes the gate in the real core
 /// (the other half of the original's scoping — only the dangerous
 /// patterns block): it executes, the session carries the real output,
-/// and no block reason appears anywhere.
+/// and no block reason appears anywhere. The execution proof is the
+/// recorded command output (cross-platform: a path in the command
+/// string breaks on Windows, where the bash tool runs Git Bash — the
+/// same reason the scenario commands above carry no paths).
 #[test]
 fn permission_gate_safe_bash_proceeds_in_the_real_core() {
     let tmp = tmp_dir("gate-safe");
     let dir = packed_gate(&tmp, None, 1);
-    let marker = tmp.join("gate-safe-marker");
     let scenario = json!({
         "user_messages": ["run the safe check"],
         "model_scripts": [[
-            { "tool_call": { "name": "bash", "input": { "command": format!("touch {}", marker.display()) } } },
+            { "tool_call": { "name": "bash", "input": { "command": "echo gate-safe-ok" } } },
             { "text": "done" }
         ]]
     });
@@ -483,10 +489,15 @@ fn permission_gate_safe_bash_proceeds_in_the_real_core() {
         stderr.contains("core extension permission-gate loaded: 0 tool(s)"),
         "missing load report: {stderr}"
     );
-    // Executed (the safe command ran for real) and not blocked.
-    assert!(marker.exists(), "the safe bash command must execute");
+    // Executed (the safe command ran for real — its output is recorded)
+    // and not blocked.
     let results = tool_results(&tmp.join("session.jsonl"), "bash");
     assert_eq!(results.len(), 1, "one bash toolResult; stderr: {stderr}");
+    assert!(
+        results[0].0.iter().any(|t| t.contains("gate-safe-ok")),
+        "the safe bash command must execute for real: {:?}",
+        results[0].0
+    );
     assert!(
         !results[0]
             .0
