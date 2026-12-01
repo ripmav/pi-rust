@@ -77,7 +77,22 @@ upstream extension API ([ADR 0002](adr/0002-mirror-full-upstream-extension-api.m
   handler signature and use it for the captured-API calls (the earlier
   ports needed only the parameter added; plan-mode uses it). Breaking
   under the 0.x minor-breaks policy (the stability *level* is 0.x, even
-  though the crate number tracks the repo release).
+  though the crate number tracks the repo release). WP-1216 bug fix —
+  the core-extension C ABI moved to **v2** (`PI_EXT_CORE_API_VERSION`
+  1 → 2, entry symbol `pi_ext_core_init_v1` → `pi_ext_core_init_v2`):
+  the `PiCoreApi` vtable gains the `get_active_tools` slot, so
+  `pi.getActiveTools` reads the host's LIVE active set (the v1
+  load-time `activeTools` seed could not see tools added after load,
+  e.g. late MCP `direct` tools, or another extension's set — a
+  mid-session snapshot like plan-mode's `toolsBeforePlanMode` was
+  stale). Per the ABI's strict evolution policy the slot addition
+  required the version + entry-suffix bump together; all in-tree ports
+  were rebuilt for v2. Migration: rebuild the cdylib against the
+  updated `pi-ext` (the entry symbol + `PiCoreApi` literal change is
+  the only source edit; the `activeTools` seed is still sent — it is
+  now the port mirror's fallback when a host returns NULL).
+  Breaking under the 0.x minor-breaks policy (the stability *level* is
+  0.x, even though the crate number tracks the repo release).
 - **The mirror is the contract**: the surface is the 1:1 wire-expressible
   mirror of the upstream `pi` + `ctx` API. The catalog ↔ API parity test
   (`pi-ext/tests/parity.rs` against `pi-ext/tests/fixtures/v6-catalog.jsonl`)

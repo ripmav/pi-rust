@@ -10,7 +10,7 @@
 //!   threads through and the user peer's null contributes nothing — the
 //!   WP-1207 combination rule).
 //!
-//! The entry is the ABI symbol `pi_ext_core_init_v1` (see
+//! The entry is the ABI symbol `pi_ext_core_init_v2` (see
 //! `docs/core-extension-abi.md`).
 
 use pi_ext::core::{PiCoreApi, PI_EXT_CORE_API_VERSION};
@@ -46,8 +46,8 @@ impl Extension for Gate {
 /// The host must pass a NULL or valid `PiCoreApi` it keeps valid for the
 /// init call (the `pi_ext::core::init` contract).
 #[no_mangle]
-pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
-    debug_assert_eq!(PI_EXT_CORE_API_VERSION, 1);
+pub unsafe extern "C" fn pi_ext_core_init_v2(api: *const PiCoreApi) -> i32 {
+    debug_assert_eq!(PI_EXT_CORE_API_VERSION, 2);
     // SAFETY: the caller's contract (see the `# Safety` section).
     pi_ext::core::init(api, Gate)
 }

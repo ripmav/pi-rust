@@ -19,7 +19,7 @@
 //! - flag `who`, shortcut `Ctrl+X`, provider `faketest` (provider
 //!   streams), MCP forward `docs` (a load-time `register_mcp_server`).
 //!
-//! The entry is the ABI symbol `pi_ext_core_init_v1` (see
+//! The entry is the ABI symbol `pi_ext_core_init_v2` (see
 //! `docs/core-extension-abi.md`).
 
 use pi_ext::core::{PiCoreApi, ENTRY_SYMBOL, PI_EXT_CORE_API_VERSION};
@@ -280,8 +280,8 @@ impl Extension for Example {
 /// The host must pass a NULL or valid `PiCoreApi` it keeps valid for the
 /// init call (the `pi_ext::core::init` contract).
 #[no_mangle]
-pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
-    debug_assert_eq!(PI_EXT_CORE_API_VERSION, 1);
+pub unsafe extern "C" fn pi_ext_core_init_v2(api: *const PiCoreApi) -> i32 {
+    debug_assert_eq!(PI_EXT_CORE_API_VERSION, 2);
     let _ = ENTRY_SYMBOL;
     // SAFETY: the caller's contract (see the `# Safety` section).
     pi_ext::core::init(

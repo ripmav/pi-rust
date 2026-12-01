@@ -148,8 +148,8 @@ fn packed_core_exts(tmp: &Path) -> PathBuf {
     std::fs::write(
         dir.join("manifest.json"),
         json!({ "extensions": [
-            { "name": "gate", "apiVersion": 1, "sha256": sha256_of(&gate_packed) },
-            { "name": "hello", "apiVersion": 1, "sha256": sha256_of(&hello_packed) },
+            { "name": "gate", "apiVersion": 2, "sha256": sha256_of(&gate_packed) },
+            { "name": "hello", "apiVersion": 2, "sha256": sha256_of(&hello_packed) },
         ] })
         .to_string(),
     )

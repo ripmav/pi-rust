@@ -18,7 +18,11 @@
 //! 2. TUI (resume): the `plan-mode` entry restore + the
 //!    post-`plan-mode-execute` completion re-scan;
 //! 3. TUI (resumed plan mode, new plan): the "Refine the plan"
-//!    editor path.
+//!    editor path;
+//! 4. TUI + `--plan` (live `get_active_tools`, the v2 slot): a late
+//!    MCP `direct` tool joins the host's live set after load — the
+//!    plan-mode snapshot captures it, and the restore returns it
+//!    (the stale-snapshot bug fix).
 //!
 //! The in-core e2e (loading through the real core, the
 //! `set_active_tools` host target for real, the `session_start`
@@ -51,6 +55,7 @@ static HOST: Host = Host {
     sent_messages: Mutex::new(Vec::new()),
     appended_entries: Mutex::new(Vec::new()),
     active_tools_sets: Mutex::new(Vec::new()),
+    live_tools: Mutex::new(Vec::new()),
     flag_values: Mutex::new(std::collections::BTreeMap::new()),
 };
 
@@ -75,6 +80,10 @@ struct Host {
     appended_entries: Mutex<Vec<(String, Value)>>,
     /// Every `set_active_tools` payload (the names array).
     active_tools_sets: Mutex<Vec<Value>>,
+    /// The host's LIVE active tool set (the v2 `get_active_tools` slot
+    /// reads it — the core's `merged_tool_defs` names; a test mutates it
+    /// to simulate tools added after load, e.g. late MCP `direct` tools).
+    live_tools: Mutex<Vec<String>>,
     /// The scripted `get_flag` values (per cycle).
     flag_values: Mutex<std::collections::BTreeMap<String, Value>>,
 }
@@ -280,6 +289,24 @@ extern "C" fn h_set_active_tools(_ud: *mut c_void, payload: *const u8) {
         .unwrap_or_else(|e| e.into_inner())
         .push(serde_json::from_str(&read(payload)).unwrap_or(Value::Null));
 }
+extern "C" fn h_get_active_tools(_ud: *mut c_void) -> *const u8 {
+    let names = HOST
+        .live_tools
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let s = serde_json::to_string(&names).unwrap_or_else(|_| "[]".into());
+    LIVE_BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.clear();
+        b.extend_from_slice(s.as_bytes());
+        b.push(0);
+        b.as_ptr()
+    })
+}
+thread_local! {
+    static LIVE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 extern "C" fn h_pane_update(_ud: *mut c_void, _pane_id: *const u8, _desc: *const u8) {}
 extern "C" fn h_pane_close(_ud: *mut c_void, _pane_id: *const u8) {}
 
@@ -309,6 +336,7 @@ fn vtable(seed: &str) -> (PiCoreApi, Cstr8) {
             set_active_tools: h_set_active_tools,
             pane_update: h_pane_update,
             pane_close: h_pane_close,
+            get_active_tools: h_get_active_tools,
         },
         seed_c,
     )
@@ -360,10 +388,24 @@ fn dylib_path() -> PathBuf {
 /// the state is released by `shutdown`, a fresh `user_data` re-inits).
 fn drive_cycle(lib: &Library, seed: &str, scenarios: impl FnOnce()) {
     let entry: Symbol<InitFn> =
-        unsafe { lib.get(b"pi_ext_core_init_v1\0") }.expect("the ABI entry symbol");
+        unsafe { lib.get(b"pi_ext_core_init_v2\0") }.expect("the ABI entry symbol");
     let init = *entry;
     let (api, seed_c) = vtable(seed);
     assert_eq!(unsafe { init(&api) }, 0, "init must succeed");
+    // The host's LIVE active set starts as the seed's `activeTools` (the
+    // core sends its live set; at load time the two coincide — a test
+    // mutates it afterwards to simulate tools added after load).
+    let seed_v: Value = serde_json::from_str(seed).unwrap_or(Value::Null);
+    *HOST.live_tools.lock().unwrap_or_else(|e| e.into_inner()) = seed_v
+        .get("activeTools")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let _ = seed_c; // keep the string alive (it outlives the call)
     let cbs = HOST
         .callbacks
@@ -415,6 +457,12 @@ fn clear_records() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     HOST.active_tools_sets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    // The live set starts EMPTY; each cycle seeds it (the core sends
+    // the live set as the `activeTools` seed at load).
+    HOST.live_tools
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
@@ -908,6 +956,83 @@ fn dlopen_host_drives_the_plan_mode_extension() {
         let entries = HOST.appended_entries.lock().unwrap().clone();
         assert_eq!(entries.last().unwrap().1["enabled"], true);
         assert_eq!(entries.last().unwrap().1["executing"], false);
+    });
+
+    // =================================================================
+    // Cycle 4 — TUI + `--plan` (v2 LIVE `get_active_tools`): the stale-
+    // snapshot bug fix. A late MCP `direct` tool joins the host's live
+    // set AFTER load; the plan-mode snapshot must capture it (the v1
+    // load-time seed could not), and the restore must return it.
+    // =================================================================
+    clear_records();
+    drive_cycle(&lib, TUI_SEED, || {
+        let cbs = HOST
+            .callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("install_callbacks");
+        let ud = HOST.user_data.load(Ordering::Acquire);
+        // After load: a late MCP `direct` tool joins the live set.
+        HOST.live_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push("mcp_late_tool".to_string());
+        HOST.flag_values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("plan".to_string(), json!(true));
+
+        // session_start (--plan): plan mode ON — the snapshot reads the
+        // LIVE set (seed + the late tool), the plan set is recorded.
+        fire_event(
+            &cbs,
+            ud,
+            "session_start",
+            json!({ "event": { "type": "session_start", "reason": "startup", "entries": [] } }),
+        );
+        let sets = HOST.active_tools_sets.lock().unwrap().clone();
+        assert_eq!(sets.len(), 1, "the plan-mode set: {sets:?}");
+        // The plan set keeps the late tool (an active tool that plan
+        // mode doesn't manage) + the plan tools — the plan set is built
+        // FROM the snapshot, so this is the snapshot saw-it proof.
+        assert_eq!(
+            sets[0],
+            json!([
+                "read",
+                "bash",
+                "mcp_late_tool",
+                "grep",
+                "find",
+                "ls",
+                "questionnaire"
+            ]),
+            "the live snapshot feeds the plan set"
+        );
+        // Toggle OFF (`plan` command): the restore returns the TRUE
+        // pre-plan set — including the late tool. (session_start never
+        // persists — upstream parity; the toggle does, with the CLEARED
+        // state after the restore.)
+        let r = (cbs.invoke_command)(ud, cstr("plan").as_ptr(), cstr("{}").as_ptr());
+        assert!(r.is_null() || !read(r).is_empty(), "the command ran");
+        let sets = HOST.active_tools_sets.lock().unwrap().clone();
+        assert_eq!(sets.len(), 2, "enable + restore: {sets:?}");
+        assert_eq!(
+            sets[1],
+            json!(["read", "bash", "edit", "write", "mcp_late_tool"]),
+            "the restored set includes the late tool (the v1 seed would have dropped it)"
+        );
+        let entries = HOST.appended_entries.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "the toggle persists once: {entries:?}");
+        assert_eq!(entries.last().unwrap().1["enabled"], false);
+        assert!(
+            entries
+                .last()
+                .unwrap()
+                .1
+                .get("toolsBeforePlanMode")
+                .is_none(),
+            "the restored snapshot is cleared from the state"
+        );
     });
 }
 

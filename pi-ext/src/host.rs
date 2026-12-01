@@ -109,6 +109,16 @@ pub trait CoreHost: Send + Sync {
     /// the core host implements it (WP-1216: the core filters the
     /// model's tool declarations by the names).
     fn set_active_tools(&self, _ext: &str, _tools: &Value) {}
+    /// `get_active_tools` — the host's LIVE active tool names
+    /// (WP-1216 bug fix: the port's `pi.getActiveTools` reads the live
+    /// set — the v1 load-time seed could not see tools added after
+    /// load, e.g. late MCP `direct` tools). `None` = the host has no
+    /// live-set mechanism (the vtable returns NULL; the extension keeps
+    /// its local mirror — the v1 behavior). The core host returns the
+    /// `merged_tool_defs` names (minus any override in flight).
+    fn get_active_tools(&self, _ext: &str) -> Option<Vec<String>> {
+        None
+    }
     /// A core pane update. `first` = the pane's first host call — the
     /// OPEN (the core vtable has no `pane_open` slot; the host opens
     /// lazily on it and tracks that). The descriptor carries the
@@ -172,7 +182,7 @@ struct CoreExtApi {
     /// host, so it is "dead" to rustc).
     #[allow(dead_code)]
     seed: CString,
-    /// The vtable passed to `pi_ext_core_init_v1`.
+    /// The vtable passed to `pi_ext_core_init_v2`.
     api: PiCoreApi,
 }
 
@@ -951,6 +961,7 @@ impl CoreExtRegistry {
                         set_active_tools: v_set_active_tools,
                         pane_update: v_pane_update,
                         pane_close: v_pane_close,
+                        get_active_tools: v_get_active_tools,
                     },
                 }
             });
@@ -1490,6 +1501,21 @@ extern "C" fn v_set_active_tools(ud: *mut c_void, payload: *const u8) {
     reg.host().set_active_tools(&ext.name, &v);
 }
 
+extern "C" fn v_get_active_tools(ud: *mut c_void) -> *const u8 {
+    let Some(reg) = active() else {
+        return out_null();
+    };
+    let Some(ext) = ext_for(&reg, ud) else {
+        return out_null();
+    };
+    // The host's LIVE active set (WP-1216 bug fix); `None` = no
+    // live-set mechanism (NULL → the extension keeps its local mirror).
+    match reg.host().get_active_tools(&ext.name) {
+        Some(names) => out(&serde_json::to_string(&names).unwrap_or_else(|_| "[]".into())),
+        None => out_null(),
+    }
+}
+
 extern "C" fn v_pane_update(ud: *mut c_void, pane_id: *const u8, desc: *const u8) {
     let Some(reg) = active() else { return };
     let Some(ext) = ext_for(&reg, ud) else { return };
@@ -1676,9 +1702,9 @@ extern "C" fn cb_shutdown(_ud: *mut c_void) {
 static CBS: Cbs = Cbs { on_event: cb_on_event, invoke_tool: cb_invoke_tool, invoke_command: cb_invoke_command, invoke_shortcut: cb_invoke_shortcut, provider_stream_open: cb_stream_open, provider_stream_next: cb_stream_next, provider_stream_close: cb_stream_close, on_pane_key: cb_pane_key, shutdown: cb_shutdown };
 
 #[no_mangle]
-pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
+pub unsafe extern "C" fn pi_ext_core_init_v2(api: *const Api) -> i32 {
     if api.is_null() { return 1; }
-    if (*api).abi_version != 1 { return 1; }
+    if (*api).abi_version != 2 { return 1; }
     let u = &INITED as *const AtomicBool as *mut c_void;
     ((*api).register_tool)(u, TOOL.as_ptr() as *const u8);
     ((*api).register_tool)(u, TOOL2.as_ptr() as *const u8);
@@ -1987,7 +2013,7 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
     fn init_failure_is_a_skip_and_others_survive() {
         let _g = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // A stub with a failing abi check (init returns non-zero).
-        let bad = STUB.replace("(*api).abi_version != 1", "(*api).abi_version != 42");
+        let bad = STUB.replace("(*api).abi_version != 2", "(*api).abi_version != 42");
         let tmp = tmpdir("initfail");
         let _a = compile_stub(&tmp, "good", STUB);
         let _b = compile_stub(&tmp, "zzbad", &bad);

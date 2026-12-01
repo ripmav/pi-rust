@@ -319,6 +319,10 @@ extern "C" fn h_pane_close(_ud: *mut c_void, pane_id: *const u8) {
     push(&HOST.panes_closed, read(pane_id));
 }
 
+extern "C" fn h_get_active_tools(_ud: *mut c_void) -> *const u8 {
+    std::ptr::null() // no live-set mechanism (the port keeps its mirror)
+}
+
 fn vtable(version: u32, seed: &str) -> (PiCoreApi, Cstr8) {
     let seed_c = cstr(seed);
     (
@@ -345,6 +349,7 @@ fn vtable(version: u32, seed: &str) -> (PiCoreApi, Cstr8) {
             set_active_tools: h_set_active_tools,
             pane_update: h_pane_update,
             pane_close: h_pane_close,
+            get_active_tools: h_get_active_tools,
         },
         seed_c,
     )
@@ -425,7 +430,7 @@ fn dlopen_host_drives_the_example_extension() {
     // The entry symbol loads; an unknown symbol is a clean error.
     assert!(unsafe { lib.get::<Symbol<InitFn>>(b"definitely_not_here\0") }.is_err());
     let entry: Symbol<InitFn> =
-        unsafe { lib.get(b"pi_ext_core_init_v1\0") }.expect("the ABI entry symbol");
+        unsafe { lib.get(b"pi_ext_core_init_v2\0") }.expect("the ABI entry symbol");
     let init = *entry;
 
     let seed = json!({

@@ -172,7 +172,7 @@ scaffolding (WP-1217).
   unlisted library or a wrong `apiVersion` refuses that library — never
   a silent load), `dlopen` in name order; a faulted library is skipped
   + logged, the session continues.
-- **C ABI:** one entry point, `pi_ext_core_init_v1(const PiCoreApi*) -> int`.
+- **C ABI:** one entry point, `pi_ext_core_init_v2(const PiCoreApi*) -> int`.
   `PiCoreApi` is a fixed C struct of function pointers mirroring the bridge
   command surface: `register_tool`, `on(event)`, `register_command`,
   `register_shortcut`, `register_flag`/`get_flag`, `ui_request`,

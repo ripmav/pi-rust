@@ -2091,6 +2091,17 @@ pub(crate) fn merged_tool_names(ctx: &Core) -> Vec<String> {
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect()
 }
+
+/// WP-1216 bug fix 2: a NEW SESSION starts with the built-in tool set —
+/// the previous session's core-ext `set_active_tools` override (e.g. a
+/// plan-mode filter, or a set left in flight by a faulted extension)
+/// does not leak into it. The cli calls this at every session start
+/// (the startup `session_start` fan-out point and the in-process TUI
+/// resume) BEFORE the extensions run their `session_start` handlers, so
+/// a core-ext's resume-restore runs on a clean slate.
+pub(crate) fn reset_active_tools(ctx: &Core) {
+    *ctx.active_tools.lock().unwrap() = None;
+}
 /// Upstream agent-session.ts before_agent_start ingestion: the handler
 /// result is `Pick<CustomMessage, "customType" | "content" | "display" |
 /// "details">` (no role); tag it `role: "custom"`, normalize
@@ -2892,5 +2903,116 @@ mod wp1216_tool_call_tests {
         // Already-stored blocks are untouched.
         assert_eq!(convo[2]["content"][0]["input"], json!({"x": 2}));
         assert!(convo[2]["content"][0].get("arguments").is_none());
+    }
+}
+
+#[cfg(test)]
+mod wp1216_session_reset_tests {
+    use super::*;
+    use pi_ext::host::CoreHost;
+
+    /// A minimal `Core` for unit-driving the active-set mechanism: dead
+    /// sidecar (no peers), a fresh session, no MCP servers — the model's
+    /// tool universe is the built-in schemas alone. Returns the core +
+    /// its scratch dir (the test cleans it up).
+    fn minimal_core() -> (Arc<Core>, std::path::PathBuf) {
+        let (dead, ev) = crate::client::BridgeClient::dead();
+        let (rt, _events, _ready) = crate::bridge::BridgeRuntime::new(
+            crate::coreext::placeholder_registry(),
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            Vec::new(),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "pi-rust-core-reset-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tools_sync_tx, _tools_sync_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mcp, _) = crate::mcp::McpHost::new(None, &dir);
+        let ctx = Arc::new(Core {
+            rt: Arc::new(rt),
+            out_mode: OutputMode::Ndjson,
+            text_final: Arc::default(),
+            json_tx: None,
+            session: Arc::new(Session::create(dir.join("s.jsonl"), "/w").unwrap()),
+            models_json: Arc::default(),
+            plugins: Arc::default(),
+            registry_slot: Arc::default(),
+            skills: Arc::new(Vec::new()),
+            log: EventLog::start(false),
+            fail: Arc::default(),
+            model: Arc::new(Mutex::new((
+                json!({"provider":"fake","id":"fake-model"}),
+                None,
+            ))),
+            msg_tx,
+            done: Mutex::new(None),
+            provider: Arc::new(Mutex::new(None)),
+            agent_dir: Arc::new(std::path::PathBuf::from("/")),
+            usage_total: Arc::default(),
+            run_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cost_total: Arc::default(),
+            tui: false,
+            project_trusted: true,
+            mcp: Arc::new(mcp),
+            ui_tx,
+            tools_sync_tx,
+            compact_override: None,
+            active_tools: Mutex::new(None),
+        });
+        (ctx, dir)
+    }
+
+    /// WP-1216 bug fix 2 (pins a + b): session 1's core-ext
+    /// `set_active_tools` override (the plan-mode pattern) must NOT leak
+    /// into session 2 — the session-start reset restores the FULL
+    /// built-in set. The reset is the CORE's (it runs at every session
+    /// start, before the extensions' `session_start` handlers), so it
+    /// holds even when the extension FAULTS while its filtered set is in
+    /// flight (trigger b: no restore call ever comes).
+    #[tokio::test]
+    async fn session_start_reset_clears_the_previous_sessions_override() {
+        let (ctx, dir) = minimal_core();
+        let full = tools::schemas()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect::<Vec<_>>();
+        assert!(
+            full.iter().any(|n| *n == "write"),
+            "the built-ins include write"
+        );
+        // Session 1: the core-ext (the plan-mode pattern) filters the
+        // model's tool set through the REAL host target.
+        let host = crate::coreext::CoreExtHost::new(ctx.clone(), std::collections::BTreeMap::new());
+        let plan_set = json!(["bash", "read", "grep", "find", "ls", "questionnaire"]);
+        host.set_active_tools("plan-mode", &plan_set);
+        let filtered = merged_tool_names(&ctx);
+        assert!(filtered.iter().any(|n| n == "bash"), "{filtered:?}");
+        assert!(
+            !filtered.iter().any(|n| n == "write" || n == "edit"),
+            "the plan filter is in flight: {filtered:?}"
+        );
+        // The extension faults while the filter is in flight (trigger b):
+        // its restore never runs.
+        //
+        // Session 2 starts: the core resets before the `session_start`
+        // fan-out — the model's declarations go back to the FULL
+        // built-in set (no plan-mode residue).
+        reset_active_tools(&ctx);
+        let resumed = merged_tool_names(&ctx);
+        assert_eq!(
+            resumed, full,
+            "the full built-in set, in the core's built-in order"
+        );
+        assert!(
+            resumed.iter().any(|n| n == "write" || n == "edit"),
+            "the plan-disabled tools are back: {resumed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

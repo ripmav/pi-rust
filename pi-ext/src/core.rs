@@ -1,7 +1,7 @@
 //! The core extension target (WP-1206,
 //! [ADR 0006](../docs/adr/0006-core-extensions-load-in-process-as-so.md)):
 //! the in-process cdylib binding of the same [`pi`] API. The host (core)
-//! `dlopen`s the extension's `.so`, calls its `pi_ext_core_init_v1` entry
+//! `dlopen`s the extension's `.so`, calls its `pi_ext_core_init_v2` entry
 //! with a [`PiCoreApi`] vtable, and drives it afterwards — JSON payloads
 //! across the boundary, extension state behind an opaque `user_data`
 //! pointer.
@@ -10,13 +10,13 @@
 //!
 //! ```ignore
 //! #[no_mangle]
-//! pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const pi_ext::core::PiCoreApi) -> i32 {
+//! pub unsafe extern "C" fn pi_ext_core_init_v2(api: *const pi_ext::core::PiCoreApi) -> i32 {
 //!     // SAFETY: the host passes a valid vtable for the init call.
 //!     pi_ext::core::init(api, MyExtension::default())
 //! }
 //! ```
 //!
-//! **Contract** (v1, [`PI_EXT_CORE_API_VERSION`]): the full payload
+//! **Contract** (v2, [`PI_EXT_CORE_API_VERSION`]): the full payload
 //! shapes, the string-ownership convention and the error convention are
 //! documented in `docs/core-extension-abi.md` — the in-process
 //! counterpart of `docs/bridge-protocol.md`, over the same
@@ -59,10 +59,16 @@ use tokio::sync::{mpsc, oneshot};
 /// The core extension ABI version (`PI_EXT_CORE_API_VERSION`). A host
 /// with any other `abi_version` is rejected at init (clean failure,
 /// never a crash).
-pub const PI_EXT_CORE_API_VERSION: u32 = 1;
+///
+/// v2 (WP-1216 bug fix): the `get_active_tools` slot — the extension's
+/// `pi.getActiveTools` reads the host's LIVE active set (the load-time
+/// `activeTools` seed could not see tools added after load, e.g. late
+/// MCP `direct` tools). Per the evolution policy the entry suffix moved
+/// with the version (`pi_ext_core_init_v2`).
+pub const PI_EXT_CORE_API_VERSION: u32 = 2;
 
 /// The entry symbol every core-extension cdylib must export.
-pub const ENTRY_SYMBOL: &str = "pi_ext_core_init_v1";
+pub const ENTRY_SYMBOL: &str = "pi_ext_core_init_v2";
 
 /// The prefix of the error a faulted extension returns for every
 /// call (the host's fault marker: match this prefix to mark the
@@ -155,6 +161,15 @@ pub struct PiCoreApi {
     /// `pane_close` — pane id (the component called `done`; the result
     /// resolves extension-side and does not cross).
     pub pane_close: extern "C" fn(*mut c_void, *const u8),
+    /// `get_active_tools` — the host's LIVE active tool names (a JSON
+    /// array — the core's `merged_tool_defs` universe, minus any
+    /// `set_active_tools` override in flight). v1's load-time
+    /// `activeTools` seed was the extension's view; v2 reads the live
+    /// set, so a mid-session snapshot captures tools added after load
+    /// (late MCP `direct` tools) and another extension's set. NULL =
+    /// the host has no live-set mechanism (the extension keeps its
+    /// local mirror — the v1 behavior).
+    pub get_active_tools: extern "C" fn(*mut c_void) -> *const u8,
 }
 
 // SAFETY: the vtable is a table of `extern "C" fn` pointers (Send +
@@ -276,10 +291,13 @@ struct CoreState {
     /// Correlation ids (dialogs / panes / tool calls).
     next_id: AtomicU64,
     /// The active tool set the extension's view holds (`pi.getActiveTools`):
-    /// the `activeTools` seed, replaced by each of the extension's own
-    /// `setActiveTools` calls (the host's live set is authoritative for
-    /// the model's declarations — this cache is the port's view of the
-    /// upstream `getActiveTools()` round-trip).
+    /// the `activeTools` seed, refreshed by the host's LIVE set on every
+    /// `getActiveTools` (v2 — the port queries the host, so tools added
+    /// after load and other extensions' sets are visible), and replaced
+    /// by each of the extension's own `setActiveTools` calls. The host's
+    /// live set is authoritative for the model's declarations; this
+    /// mirror is the port's view + the fallback when the host's
+    /// `get_active_tools` slot returns NULL (no live-set mechanism).
     active_tools: Mutex<Vec<String>>,
 }
 
@@ -395,7 +413,7 @@ impl Drop for InitTakedown {
     }
 }
 
-/// The cdylib entry helper: what `pi_ext_core_init_v1` calls. Runs
+/// The cdylib entry helper: what `pi_ext_core_init_v2` calls. Runs
 /// `Extension::init` with a [`Pi`] bound to the vtable, registers the
 /// collected registrations with the host (the `ready` snapshot in one
 /// pass, incl. the load-time MCP forwards), and installs the callback
@@ -467,9 +485,10 @@ struct CoreInitContext {
     /// (the core target has no handshake).
     pane_timeout_ms: Option<u64>,
     /// The core's active tool names at load time (the `activeTools`
-    /// seed — `pi.getActiveTools`'s starting point: the port shadows it
-    /// with its own `setActiveTools` calls; the host's live set is
-    /// authoritative on the host side).
+    /// seed — the port mirror's STARTING point; v2: `pi.getActiveTools`
+    /// reads the host's live set on every call, the seed is the
+    /// fallback view only — the host's live set is authoritative on
+    /// both sides).
     active_tools: Option<Vec<String>>,
 }
 
@@ -1189,10 +1208,25 @@ impl ExtensionTransport for CoreTransport {
         let Some(st) = state_of(&self.slot) else {
             return Vec::new();
         };
-        st.active_tools
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        // WP-1216 bug fix: the LIVE set from the host (the same source
+        // the core's `merged_tool_defs` filters from) — the load-time
+        // seed + the port's own `setActiveTools` calls cannot see tools
+        // added after load (late MCP `direct` tools) or another
+        // extension's set. NULL = the host has no live-set mechanism
+        // (the local mirror stays the view — the v1 behavior).
+        let r = (st.api.get_active_tools)(ud(st));
+        if r.is_null() {
+            return st
+                .active_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+        }
+        let s = read_cstr(r);
+        let names: Vec<String> = serde_json::from_str(&s).unwrap_or_default();
+        // The port's view tracks the host's live set.
+        *st.active_tools.lock().unwrap_or_else(|e| e.into_inner()) = names.clone();
+        names
     }
 
     fn set_active_tools(&self, names: &[String]) {
@@ -1805,6 +1839,9 @@ mod tests {
     extern "C" fn nul(_a: *mut c_void, _b: *const u8) -> *const u8 {
         std::ptr::null()
     }
+    extern "C" fn nul1(_a: *mut c_void) -> *const u8 {
+        std::ptr::null()
+    }
     extern "C" fn nul3(_a: *mut c_void, _b: *const u8, _c: *const u8) -> *const u8 {
         std::ptr::null()
     }
@@ -1837,6 +1874,7 @@ mod tests {
             set_active_tools: void2,
             pane_update: void3,
             pane_close: void2,
+            get_active_tools: nul1,
         }
     }
 

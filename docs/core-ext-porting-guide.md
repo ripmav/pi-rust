@@ -100,7 +100,7 @@ Two event-shape notes:
 2. **Scaffold the crate** (copy `core-ext/hello`): `[lib] crate-type =
    ["cdylib", "rlib"]`, `pi-ext` (path) + `serde_json` in
    `[dependencies]`, `libloading` in `[dev-dependencies]`; the ABI entry:
-   `#[no_mangle] pub unsafe extern "C" fn pi_ext_core_init_v1(api) -> i32 {
+   `#[no_mangle] pub unsafe extern "C" fn pi_ext_core_init_v2(api) -> i32 {
    pi_ext::core::init(api, MyExt) }`. Add the crate to the workspace
    `members`, the `release.yml` `for p in …` loops + manifest (ADR 0006),
    and a `tests/host.rs` (the dlopen host).

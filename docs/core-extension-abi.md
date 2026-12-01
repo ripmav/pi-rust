@@ -20,24 +20,27 @@ as it is bound to the stdio v6 transport (WP-1205, `pi-ext/src/dispatch`).
 
 ```c
 // exported by every core-extension cdylib
-int pi_ext_core_init_v1(const PiCoreApi* api);
+int pi_ext_core_init_v2(const PiCoreApi* api);
 ```
 
 - **Returns `0` on success, non-zero on failure** (NULL `api`, ABI version
   mismatch, an already-initialized library, or a panicking `init` — all
   logged, none fatal to the host; the host must skip the extension and
   discard anything registered during the failed init).
-- **`PI_EXT_CORE_API_VERSION = 1`** (`pi_ext::core::PI_EXT_CORE_API_VERSION`).
+- **`PI_EXT_CORE_API_VERSION = 2`** (`pi_ext::core::PI_EXT_CORE_API_VERSION`).
   The extension checks `api->abi_version` before doing anything; a mismatch
   is a **clean init failure** (log + non-zero return), never a crash.
-  **Evolution policy (v1)**: the version check is **strict** — there is no
-  append-only compatibility promise. Any change to a struct (a field added,
-  removed or moved — even at the end) requires a version bump (bump
-  `PI_EXT_CORE_API_VERSION` and the entry suffix `pi_ext_core_init_vN`
-  together); a v1 extension refuses a host with any other `abi_version`, and
-  a v1 host must only load extensions whose entry it was built for. A host
+  **Evolution policy (v1, unchanged in v2)**: the version check is **strict**
+  — there is no append-only compatibility promise. Any change to a struct (a
+  field added, removed or moved — even at the end) requires a version bump
+  (bump `PI_EXT_CORE_API_VERSION` and the entry suffix `pi_ext_core_init_vN`
+  together); a v2 extension refuses a host with any other `abi_version`, and
+  a v2 host must only load extensions whose entry it was built for. A host
   that wants to support several versions probes the entry symbols by version
-  suffix, highest first.
+  suffix, highest first. **v2** (WP-1216 bug fix): added the
+  `get_active_tools` slot — `pi.getActiveTools` reads the host's LIVE active
+  set (the v1 load-time `activeTools` seed could not see tools added after
+  load, e.g. late MCP `direct` tools, or another extension's set).
 
 ## The `PiCoreApi` vtable
 
@@ -73,6 +76,7 @@ struct PiCoreApi {
   void        (*set_active_tools)(void* user_data, const char* tools_json);
   void        (*pane_update)(void* user_data, const char* pane_id, const char* pane_json);
   void        (*pane_close)(void* user_data, const char* pane_id);
+  const char* (*get_active_tools)(void* user_data);
 };
 ```
 
@@ -136,6 +140,15 @@ The payload per field (the code's doc comments, verbatim):
   line).
 - `pane_close` — pane id (the component called `done`; the result
   resolves extension-side and does not cross).
+- `get_active_tools` — a JSON array of names: the host's LIVE active tool
+  set (the core's `merged_tool_defs` universe — built-ins + MCP `direct`
+  tools + the extensions' model-visible tools — minus any
+  `set_active_tools` override in flight). v2 (WP-1216 bug fix): the v1
+  load-time `activeTools` seed was the extension's view and could not see
+  tools added after load (late MCP `direct` tools) or another extension's
+  set; a mid-session snapshot (e.g. plan-mode's `toolsBeforePlanMode`) now
+  captures the true current set. NULL = the host has no live-set mechanism
+  (the extension keeps its local mirror — the v1 behavior).
 
 Extension→host calls happen **during `init`** (the `ready` snapshot,
 `get_flag`, `ui.*` dialogs from init-time handler code) and later from any
@@ -297,8 +310,8 @@ swallows it).
 
 ## Init sequence & lifecycle
 
-1. Host `dlopen`s the library, `dlsym`s `pi_ext_core_init_v1`.
-2. Host fills `PiCoreApi` (`abi_version` = 1, `initial_ctx` = the
+1. Host `dlopen`s the library, `dlsym`s `pi_ext_core_init_v2`.
+2. Host fills `PiCoreApi` (`abi_version` = 2, `initial_ctx` = the
    context-seed JSON or NULL, the vtable function pointers). The host
    keeps the `PiCoreApi` STRUCT valid for the extension's whole
    lifetime — the extension stores a `&'static` reference into it
@@ -306,7 +319,7 @@ swallows it).
    call would read freed stack — the WP-1213 segfault). The
    `initial_ctx` POINTER itself need only stay valid for the init
    call (the seed is copied during init).
-3. `pi_ext_core_init_v1(api)`:
+3. `pi_ext_core_init_v2(api)`:
    - checks `api != NULL` (NULL → log + return 1),
    - checks `abi_version` (mismatch → log + return 1),
    - checks one-shot (a second init on an already-initialized library →
@@ -383,7 +396,7 @@ that no extension is ever loaded from).
    `documented_manifest_shape_parses_and_rejects_drift` test pins it).
 3. **Per library, in NAME order** (the packed file names
    `libpi-ext-<name>.<ext>`): the entry must exist in the manifest,
-   `apiVersion` must equal `PI_EXT_CORE_API_VERSION` (1), and the file's
+   `apiVersion` must equal `PI_EXT_CORE_API_VERSION` (2), and the file's
    sha256 must match the manifest (case-insensitive). Each failure is a
    **refusal** of that library (logged; the others continue) — never a
    silent load. Then `dlopen` + the entry-point `init` above.
@@ -419,6 +432,10 @@ request with no UI to answer", TS or core extension)),
 `set_session_name`, `set_model`, `set_thinking_level`, `execute_tool`,
 `exec`, `set_active_tools` (the core's `CoreExtHost` replaces the
 active set — the model's tool declarations are filtered by it),
+`get_active_tools` (the core's `CoreExtHost` returns the LIVE active set
+— the `merged_tool_defs` names, minus any override in flight — so a
+mid-session snapshot captures tools added after load; default `None`
+= no live-set mechanism, the port keeps its mirror),
 `pane_update`, `pane_close`, `get_flag` (default `None` —
 no CLI flag surface exists yet, so the core returns "no occurrence"),
 and `log` (the host's diagnostic seam — the fault mark, the collision
@@ -452,8 +469,8 @@ library per core extension:
 ```json
 {
   "extensions": [
-    { "name": "hello", "apiVersion": 1, "sha256": "<sha256 hex of the packed library>" },
-    { "name": "permission-gate", "apiVersion": 1, "sha256": "<sha256 hex of the packed library>" }
+    { "name": "hello", "apiVersion": 2, "sha256": "<sha256 hex of the packed library>" },
+    { "name": "permission-gate", "apiVersion": 2, "sha256": "<sha256 hex of the packed library>" }
   ]
 }
 ```

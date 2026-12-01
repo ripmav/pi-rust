@@ -1729,3 +1729,73 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   the WP-1216 "REAL since WP-1216" wording; full-repo grep for
   reserved/no-op/inert near `set_active_tools` clean afterwards (only
   historical task-log lines remain, left as history).
+- **L36** (2026-12-01): WP-1216 bug review — 2 MED bugs, both fixed at
+  the root cause (this is the FIRST functional fix of the WP — L34/L35
+  were port + completeness only):
+  (1) **`custom_message` entries dropped from the resume transcript**
+  (`src/session.rs`): `entry_message` returned a message only for
+  `type == "message"`, so the load-time projection (`project_messages` →
+  `load`) silently dropped `custom_message` entries — while
+  `append_custom_message` pushes the equivalent message IN MEMORY (the
+  stated intent: "participates in the LLM context of later runs").
+  Fix: `entry_message` (now `Option<Value>`, owned) reconstructs the
+  `role:"custom"` message from a `custom_message` entry (the exact
+  field set `append_custom_message` stores: `customType`, `content`,
+  `display`, `timestamp` — only when a `content` key is present), so
+  resume == live transcript; the projection stays entry-typed
+  (message + custom_message only — `custom` STATE entries and
+  plan-mode entries are still not messages). Pins:
+  `custom_message_projects_into_the_resume_transcript` (append a
+  custom message + a plan-mode state entry, close, `load`, assert the
+  resumed transcript is field-identical to the live one and the plan
+  entry projected nothing) + `entry_message_discrimination_is_exact`
+  (5 raw entry shapes, only the two message forms project).
+  (2) **the core `active_tools` override is never reset / the
+  `get_active_tools` read is a stale load-time snapshot** (real
+  triggers: (a) cross-session leak — a plan-mode session's filtered
+  set survives into a later session in the same process; (b) fault
+  persistence — the extension faulting mid-plan-mode leaves the
+  filtered set in flight forever; (c) stale snapshot —
+  `pi.getActiveTools` returned the load-time seed, so a mid-session
+  `toolsBeforePlanMode` snapshot missed tools added after load, e.g.
+  late MCP `direct` tools, or another extension's set). Fix:
+  (a/b) `reset_active_tools` (the core's `active_tools` → `None`)
+  runs at EVERY core-level `session_start` (fresh start + TUI
+  `--resume`), before the extensions' `session_start` handlers — the
+  resume path re-scans plan-mode state and re-applies, so an
+  in-flight filtered set is never carried over and a faulted
+  extension can never wedge a later session; (c) the core-extension
+  C ABI moved to **v2** (`PI_EXT_CORE_API_VERSION` 1 → 2, entry
+  `pi_ext_core_init_v1` → `pi_ext_core_init_v2`, per the strict
+  evolution policy — a vtable slot was added): the new
+  `PiCoreApi.get_active_tools` slot lets the host answer with its
+  LIVE active set (the core's `CoreExtHost` returns
+  `active_tool_names` — the same source `merged_tool_defs` filters
+  from); `CoreTransport::get_active_tools` consults it and falls back
+  to the local mirror only when a host returns NULL (older hosts /
+  simple test hosts); `pi.getActiveTools` now returns the live set.
+  The v2 host's `CoreHost` trait gains `get_active_tools` (default
+  `None` = no live-set mechanism). All in-tree ports + the raw-ABI
+  test stubs + manifests rebuilt to v2 (entry symbol, `abi_version`
+  checks, `apiVersion` 2). Pin: `session_start_reset_clears_the_
+  previous_sessions_override` (real `CoreExtHost::set_active_tools`
+  filters `merged_tool_names` → `reset_active_tools` → the full
+  built-in set is back) + plan-mode dlopen-host **cycle 4**
+  (`mcp_late_tool` joins the live set after load → the snapshot and
+  the restore both include it — the v1 seed could not).
+  Docs: `docs/core-extension-abi.md` (version 2, vtable listing +
+  payload + sequence + manifest example + the `CoreHost` trait list),
+  `docs/core-ext-porting-guide.md` (entry symbol),
+  `docs/architecture.md` (entry symbol),
+  `docs/stability-contract.md` (0.x breaking record for the v2 ABI),
+  the `docs/tests/` matrices (pi-ext-host T-01/T-03, all
+  `*-core-host` entry-symbol cells, plan-mode-core-host H-04).
+  Gate: workspace `cargo test` 685 (682 baseline + 3 new pins —
+  2 session + 1 agent-reset; plan-mode cycle 4 inside the existing
+  host test), `cargo fmt` clean, clippy no NEW warnings (the 18
+  pre-existing locations unchanged; 12 of them are the same
+  `let...else` warnings shifted by the core.rs additions), the
+  59+ sidecar e2e net untouched and green (the WP-1003
+  `tools_activated` bridge mechanism is a different path — the reset
+  only touches the core's `active_tools` override, verified by the
+  full suite incl. `tests/mixed_session.rs` and the TUI resume e2e).

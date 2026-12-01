@@ -168,7 +168,13 @@ pub struct CoreExtHost {
 }
 
 impl CoreExtHost {
-    fn new(ctx: Arc<Core>, ext_flags: std::collections::BTreeMap<String, Value>) -> Self {
+    /// `pub(crate)`: the cli's startup builds it inside `load_core_exts`;
+    /// the active-set unit test (agent.rs) drives the real host target
+    /// the same way (WP-1216 bug fix 2 pin).
+    pub(crate) fn new(
+        ctx: Arc<Core>,
+        ext_flags: std::collections::BTreeMap<String, Value>,
+    ) -> Self {
         // The host is built inside the main runtime (the cli's startup
         // async fn) — the handle is captured here, not per call.
         let handle = tokio::runtime::Handle::current();
@@ -543,6 +549,17 @@ impl CoreHost for CoreExtHost {
             "[core] core-ext {ext} set the active tools: {names:?}"
         ));
         *self.ctx.active_tools.lock().unwrap() = Some(names);
+    }
+
+    /// The core extension's active tool read (the `get_active_tools`
+    /// v2 slot — WP-1216 bug fix): the LIVE active set — the same
+    /// source `merged_tool_defs` filters from (built-ins, MCP `direct`
+    /// tools, the extensions' model-visible tools, minus any
+    /// `set_active_tools` override in flight), so a mid-session snapshot
+    /// (e.g. plan-mode's `toolsBeforePlanMode`) captures tools added
+    /// after load.
+    fn get_active_tools(&self, _ext: &str) -> Option<Vec<String>> {
+        Some(active_tool_names(&self.ctx))
     }
 
     fn ui_response(&self, id: &str, response: &Value) -> bool {

@@ -1249,6 +1249,13 @@ pub async fn run() -> Result<i32> {
             ),
         }
     }
+    // WP-1216 bug fix 2: the session starts with the BUILT-IN tool set —
+    // the core-level `session_start` reset, BEFORE the extensions run
+    // their `session_start` handlers (a core-ext's resume-restore runs
+    // on a clean slate; a previous session's `set_active_tools`
+    // override — e.g. a plan-mode filter or a faulted extension's set
+    // left in flight — never leaks into this session).
+    crate::agent::reset_active_tools(&ctx);
     // The startup events go to EVERY subscribed peer (sidecar AND Rust
     // peers) — regardless of whether the sidecar itself is ready: a
     // Rust-only run (sidecar dead) must still deliver `session_start` to a
@@ -1567,6 +1574,7 @@ pub async fn run() -> Result<i32> {
             },
             {
                 let resume_session = session.clone();
+                let resume_ctx = ctx.clone();
                 move |path: &str| -> Result<(String, Vec<serde_json::Value>), String> {
                     // WP-609: resume the selected file in place (the core
                     // keeps the same Arc<Session>; the identity/file
@@ -1575,6 +1583,12 @@ pub async fn run() -> Result<i32> {
                     resume_session
                         .resume_from(std::path::Path::new(path))
                         .map_err(|e| e.to_string())?;
+                    // WP-1216 bug fix 2: an in-process session switch is
+                    // a session start — the previous session's
+                    // `set_active_tools` override (e.g. a plan-mode
+                    // filter, or a faulted extension's set left in
+                    // flight) does not leak into the resumed session.
+                    crate::agent::reset_active_tools(&resume_ctx);
                     let id = resume_session.id.lock().unwrap().clone();
                     let msgs = resume_session
                         .transcript()

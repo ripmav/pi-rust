@@ -184,7 +184,7 @@ fn packed_ext(
 }
 
 /// A raw-ABI stub cdylib (rustc, std only — no build system): `src`
-/// exports `pi_ext_core_init_v1` and nothing else.
+/// exports `pi_ext_core_init_v2` and nothing else.
 fn compile_stub(dir: &Path, stem: &str, src: &str) -> PathBuf {
     let out = dir.join(format!("libpi-ext-{stem}.{}", lib_ext()));
     let src_path = dir.join(format!("{stem}.rs"));
@@ -288,7 +288,7 @@ fn hello_scenario() -> Value {
 #[test]
 fn hello_e2e_through_the_real_core() {
     let tmp = tmp_dir("hello");
-    let dir = packed_hello(&tmp, None, 1);
+    let dir = packed_hello(&tmp, None, 2);
     let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[], &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     // Startup diagnostics: the loaded line (the report the cli logs).
@@ -310,7 +310,7 @@ fn hello_e2e_through_the_real_core() {
 #[test]
 fn rust_only_run_spawns_no_node() {
     let tmp = tmp_dir("nonode");
-    let dir = packed_hello(&tmp, None, 1);
+    let dir = packed_hello(&tmp, None, 2);
     let marker = tmp.join("node-was-called");
     let fake_node = if cfg!(windows) {
         let p = tmp.join("fake-node.bat");
@@ -362,12 +362,12 @@ fn rust_only_run_spawns_no_node() {
 #[test]
 fn faulted_library_is_skipped_and_others_continue() {
     let tmp = tmp_dir("fault");
-    let dir = packed_hello(&tmp, None, 1);
+    let dir = packed_hello(&tmp, None, 2);
     // `broken` sorts before `hello`: the fault is first, hello loads after.
     compile_stub(
         &dir,
         "broken",
-        "#[no_mangle]\npub extern \"C\" fn pi_ext_core_init_v1(_api: *const u8) -> i32 { 1 }\n",
+        "#[no_mangle]\npub extern \"C\" fn pi_ext_core_init_v2(_api: *const u8) -> i32 { 1 }\n",
     );
     // Re-sign the manifest with the extra entry.
     let hello_path = dir.join(format!("libpi-ext-hello.{}", lib_ext()));
@@ -375,8 +375,8 @@ fn faulted_library_is_skipped_and_others_continue() {
     std::fs::write(
         dir.join("manifest.json"),
         json!({ "extensions": [
-            { "name": "broken", "apiVersion": 1, "sha256": sha256_of(&broken_path) },
-            { "name": "hello", "apiVersion": 1, "sha256": sha256_of(&hello_path) }
+            { "name": "broken", "apiVersion": 2, "sha256": sha256_of(&broken_path) },
+            { "name": "hello", "apiVersion": 2, "sha256": sha256_of(&hello_path) }
         ] })
         .to_string(),
     )
@@ -405,7 +405,7 @@ fn sha256_mismatch_refuses_the_library() {
     let dir = packed_hello(
         &tmp,
         Some("0000000000000000000000000000000000000000000000000000000000000000"),
-        1,
+        2,
     );
     let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &hello_scenario(), &dir, &[], &[]);
     assert_ne!(code, 0, "a refused library must not serve its tool");
@@ -461,7 +461,7 @@ fn broken_core_ext_dir_override_logs_and_run_continues() {
 #[test]
 fn permission_gate_headless_blocks_dangerous_bash_and_does_not_execute() {
     let tmp = tmp_dir("gate");
-    let dir = packed_gate(&tmp, None, 1);
+    let dir = packed_gate(&tmp, None, 2);
     // The not-executed probe (contained in the test tmp dir: even a
     // failed gate would only `rm -rf` this path).
     let victim = tmp.join("victim");
@@ -524,7 +524,7 @@ fn permission_gate_headless_blocks_dangerous_bash_and_does_not_execute() {
 #[test]
 fn permission_gate_safe_bash_proceeds_in_the_real_core() {
     let tmp = tmp_dir("gate-safe");
-    let dir = packed_gate(&tmp, None, 1);
+    let dir = packed_gate(&tmp, None, 2);
     let scenario = json!({
         "user_messages": ["run the safe check"],
         "model_scripts": [[
@@ -583,7 +583,7 @@ fn stdout_lines(stdout: &str) -> Vec<Value> {
 #[test]
 fn claude_rules_injects_project_rules_in_the_real_core() {
     let tmp = tmp_dir("rules");
-    let dir = packed_rules(&tmp, None, 1);
+    let dir = packed_rules(&tmp, None, 2);
     // The original T5 fixture, byte for byte.
     let proj = tmp.join("proj");
     std::fs::create_dir_all(proj.join(".claude/rules")).unwrap();
@@ -660,7 +660,7 @@ fn claude_rules_injects_project_rules_in_the_real_core() {
 #[test]
 fn claude_rules_absent_dir_no_injection() {
     let tmp = tmp_dir("rules-absent");
-    let dir = packed_rules(&tmp, None, 1);
+    let dir = packed_rules(&tmp, None, 2);
     // A project dir WITHOUT any `.claude` tree.
     let proj = tmp.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
@@ -726,7 +726,7 @@ fn claude_rules_absent_dir_no_injection() {
 #[test]
 fn prompt_customizer_renders_tool_guidance_in_the_real_core() {
     let tmp = tmp_dir("customizer");
-    let dir = packed_customizer(&tmp, None, 1);
+    let dir = packed_customizer(&tmp, None, 2);
     // A project dir with ONE skill (discovered at `<cwd>/.pi/skills`,
     // trust-gated — `--approve` resolves it headless).
     let proj = tmp.join("proj");
@@ -819,7 +819,7 @@ fn prompt_customizer_renders_tool_guidance_in_the_real_core() {
 #[test]
 fn with_deps_parse_duration_in_the_real_core() {
     let tmp = tmp_dir("deps");
-    let dir = packed_deps(&tmp, None, 1);
+    let dir = packed_deps(&tmp, None, 2);
     // The same scenario the unmodified original's step uses: a valid
     // duration (`1h`) + an invalid one (the original's `ms` →
     // `undefined` → `Invalid duration` error path).
@@ -897,7 +897,7 @@ fn session_entries_of(session: &Path, entry_type: &str) -> Vec<Value> {
 #[test]
 fn plan_mode_flag_e2e_in_the_real_core() {
     let tmp = tmp_dir("pm-flag");
-    let dir = packed_plan_mode(&tmp, None, 1);
+    let dir = packed_plan_mode(&tmp, None, 2);
     let victim = tmp.join("victim");
     std::fs::create_dir_all(&victim).unwrap();
     std::fs::write(victim.join("marker"), "do not delete").unwrap();
@@ -961,7 +961,7 @@ fn plan_mode_flag_e2e_in_the_real_core() {
 #[test]
 fn plan_mode_command_e2e_in_the_real_core() {
     let tmp = tmp_dir("pm-cmd");
-    let dir = packed_plan_mode(&tmp, None, 1);
+    let dir = packed_plan_mode(&tmp, None, 2);
     let victim = tmp.join("victim");
     std::fs::create_dir_all(&victim).unwrap();
     std::fs::write(victim.join("marker"), "do not delete").unwrap();
@@ -1029,7 +1029,7 @@ fn plan_mode_command_e2e_in_the_real_core() {
 #[test]
 fn plan_mode_resume_restore_e2e_in_the_real_core() {
     let tmp = tmp_dir("pm-resume");
-    let dir = packed_plan_mode(&tmp, None, 1);
+    let dir = packed_plan_mode(&tmp, None, 2);
     // The pre-seeded session file (the v3 shape: header + a linear
     // parentId chain).
     let session = tmp.join("session.jsonl");
