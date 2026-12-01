@@ -183,6 +183,21 @@ Evaluated, documented v0 limits: `ctx.ui.custom` full component model (mouse, fo
 (typed rejection). Full out-of-scope list:
 [`docs/bridge-protocol.md` §Out of scope](docs/bridge-protocol.md).
 
+### Rust extensions (M12, E1)
+
+New extensions can be written in **Rust**: a separate process the core
+spawns over the bridge protocol (`pi-ext.toml` marker, discovered in the
+same locations under the same trust gate — [ADR 0001](docs/adr/0001-rust-extensions-as-bridge-subprocesses.md),
+[ADR 0004](docs/adr/0004-rust-extensions-share-discovery-and-trust.md)).
+`pi-rust ext new <name>` scaffolds a working skeleton (tool + command +
+event handler + manifest + standalone test harness) that compiles and
+passes its harness out of the box; the full authoring guide — discovery
+paths, trust, the UI surface + no-UI defaults, versioning, the standalone
+NDJSON protocol — is
+[`docs/ext-authoring.md`](docs/ext-authoring.md). Porting an existing
+upstream TS extension to a bundled core extension (cdylib): the
+[`docs/core-ext-porting-guide.md`](docs/core-ext-porting-guide.md).
+
 ### Agent dir, `~/.pi` and extension discovery
 
 The core's **agent dir** resolves like upstream `getAgentDir`:

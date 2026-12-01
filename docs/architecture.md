@@ -142,12 +142,12 @@ flowchart LR
 
 ## Extension runtime (E1S2–E1S5)
 
-Implemented so far: the `pi-ext` framework crate (E1S2, WP-1201–1206),
-the N-peer runtime (WP-1207), core-owned discovery + protocol v7 + the
-trust gate (WP-1208), the first port (`hello`, WP-1209) and
-**core-extension loading in the core** (WP-1210, ADR 0006). Remaining:
-the other five bridge-matrix ports (WP-1212–1216) and the authoring
-scaffolding (WP-1217).
+Implemented in full (E1 delivered): the `pi-ext` framework crate
+(E1S2, WP-1201–1206), the N-peer runtime (WP-1207), core-owned discovery +
+protocol v7 + the trust gate (WP-1208), the six bridge-matrix ports as
+core extensions (WP-1209, WP-1212–1216; [porting
+guide](core-ext-porting-guide.md)) and the authoring scaffolding +
+docs (WP-1217: `pi-rust ext new`, [ext-authoring.md](ext-authoring.md)).
 
 ### Core extensions (in-process, ADR 0005 + ADR 0006)
 
@@ -215,6 +215,11 @@ scaffolding (WP-1217).
 
 ### User Rust extensions (subprocess, ADR 0001)
 
+- **Authoring:** `pi-rust ext new <name>` (WP-1217) scaffolds a standalone
+  crate (tool + command + event handler + `pi-ext.toml` + standalone
+  NDJSON harness — `cargo test` green out of the box); the authoring
+  guide (discovery, trust, UI, versioning, standalone running) is
+  [ext-authoring.md](ext-authoring.md).
 - **Discovery is owned by the core** (target): it scans the same three
   locations and classifies each candidate — a directory with a `pi-ext.toml`
   manifest → Rust peer; TS shapes → sidecar list.
