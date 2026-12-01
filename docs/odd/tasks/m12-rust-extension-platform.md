@@ -1799,3 +1799,71 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `tools_activated` bridge mechanism is a different path — the reset
   only touches the core's `active_tools` override, verified by the
   full suite incl. `tests/mixed_session.rs` and the TUI resume e2e).
+
+- **L37** (2026-12-01): WP-1217 delivered — the authoring scaffolding +
+  docs that close E1S5 (and E1). `pi-rust ext new <name>` (a SUBCOMMAND,
+  not a cargo template — same pattern as `auth login`; parsed in
+  `src/cli.rs` before the option loop, the USAGE line diff-locked to
+  `docs/cli-reference.md` by `tests/cli_help.rs`; templates are plain
+  strings in `src/ext_new.rs`). **Target choice:** a USER extension
+  (ADR 0001) — a separate bridge-v6-speaking process the core spawns —
+  NOT a cdylib (the `core-ext/` path is first-party only: release-packed,
+  sha256-gated, trusted by definition — ADR 0005/0006, what the porting
+  guide covers). The skeleton: `Cargo.toml` (standalone — empty
+  `[workspace]` detach, a `pi-ext` PATH dependency, `serde_json`),
+  `pi-ext.toml` (the exact keys `src/discovery.rs` accepts:
+  `name`/`description`/`bin = "target/release/<name>"`), `src/main.rs`
+  (tool `hello` + command `greet` + `on_session_start` +
+  `pi_ext::process::run(Ext)`), `tests/harness.rs` (a standalone NDJSON
+  harness — 5 tests: the v6 `init` handshake + `ready` catalog, the
+  `extension_tool_call` round-trip, the `command` round-trip, the
+  fire-and-forget `session_start` + `session_shutdown` exit 0, the v7
+  init acceptance), README + .gitignore. **The pi-ext dependency story
+  (verified, honest):** `pi-ext` is pre-stable 0.x and NOT on crates.io
+  — the scaffold writes a path dependency, resolved in order
+  `--pi-ext <path>` → the source tree the running binary was built from
+  (`<root>/target/{debug,release}/pi-rust` → `<root>/pi-ext`) → an
+  enclosing checkout from the cwd; when that checkout carries a
+  `Cargo.lock` it is copied into the scaffold (pinned versions — a fresh
+  standalone resolution could pick newer versions and force a cold
+  download + compile of the whole tree). The e2e (`tests/ext_new.rs`:
+  the real command scaffolds into a temp dir, `cargo build` succeeds,
+  `cargo test` in the scaffold is green — asserted as
+  `test result: ok. 5 passed`) points `CARGO_TARGET_DIR` at the
+  workspace's target dir, so only the scaffold's own units compile —
+  `pi-ext` (no features, so the fingerprint matches the workspace's
+  unit) + the dependency tree are reused: the e2e runs in ~3 s warm, no
+  `#[ignore]`. Docs: `docs/ext-authoring.md` — writing a NEW user
+  extension (discovery paths byte-matched to `src/discovery.rs` incl.
+  the `--extension-dir` special cases + manifest parser constraints +
+  clean-error contract; the trust gate — untrusted project scope inert,
+  the TUI prompt's 5 verbatim options, `/trust`, `--approve`/`--no-
+  approve`, `trust.json` per-path/nearest-ancestor/`null`-clears,
+  `defaultProjectTrust`, the resolution order, the trust-requiring
+  resource list; the UI surface — the TUI's advertised
+  `["select","confirm","input","editor","notify","custom"]` vs headless
+  `[]`, per-method no-UI/timeout/dismiss defaults, the `setWidget`
+  documented delta; versioning — pi-ext 0.x policy per the stability
+  contract + `protocolVersion` 6/7; standalone running — the scaffold
+  harness + a verified runnable one-shot NDJSON pipeline with the exact
+  expected output). The doc's shell example was run against the
+  scaffolded binary (output matches); the manual example deliberately
+  ends on stdin EOF (exit 0) rather than a `session_shutdown` in the
+  same burst as unresponded commands — the protocol is turn-based RPC
+  (the core always waits for command responses; a shutdown arrives only
+  at session end), and a burst-with-shutdown races the in-flight
+  command tasks (existing `pi-ext` process-runtime behavior, pinned by
+  WP-1205's one-command-at-a-time tests — not a bug to fix here; the
+  writer's queued-line drain contract holds). Linked from README
+  (§ Rust extensions) + `docs/architecture.md` (the E1 runtime section
+  is now "Implemented in full" + a new Authoring bullet). E1S5 → done,
+  M12 → delivered (E1 complete: E1S1–E1S5). Gate: fmt clean; clippy —
+  no NEW warnings (fixed 2 mine: `needless_question_mark` in the
+  dispatch, `doc_lazy_continuation` in the module doc — the scaffold
+  doc comment must not start a line with a `+`/digit in rustdoc);
+  workspace suite green locally (43 suites, 0 failures). CI run
+  46750875714: 7/7 after one macOS rerun — the first macos job was
+  cancelled at 15:00 WITHOUT running (GitHub annotation: "The job was
+  not acquired by Runner of type hosted even after multiple attempts" —
+  macOS arm64 hosted capacity; the rerun took 6m56s green). PR #205
+  (stack #192, on top of #204).
