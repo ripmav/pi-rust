@@ -1,6 +1,6 @@
 # WP-1216 — Port `plan-mode` + porting guide
 
-**Milestone:** M12 · **Story:** E1S4 · **Size:** L · **Status:** open · **Depends on:** WP-1210
+**Milestone:** M12 · **Story:** E1S4 · **Size:** L · **Status:** done — PR #204 (stack #192, stacked on the WP-1215 branch), CI 7/7 green (run 46573533083) · **Depends on:** WP-1210
 
 ## Goal
 The deep-API port (598 lines upstream — the only reference that exercises

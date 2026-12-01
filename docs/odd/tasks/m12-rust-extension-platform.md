@@ -1643,4 +1643,5 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   (`docs/core-ext-porting-guide.md` — the per-extension mapping table,
   the general recipe, the hard parts, the documented deltas; links all
   six ports), README + architecture.md (six-crate payload), test
-  matrices. E1S4 COMPLETE (6/6 ports). CI pending at write-up.
+  matrices. E1S4 COMPLETE (6/6 ports). CI 7/7 green
+  (run 46573533083).
