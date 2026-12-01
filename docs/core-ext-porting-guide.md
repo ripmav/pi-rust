@@ -9,8 +9,8 @@ documented deltas.
 
 The ABI contract itself (vtable, entry symbol, string ownership) is
 [`docs/core-extension-abi.md`](./core-extension-abi.md); the port decisions
-are [ADR 0005](../adr/0005-bridge-matrix-ports-as-core-extensions.md) and
-[ADR 0006](../adr/0006-core-ext-release-payload.md).
+are [ADR 0005](./adr/0005-bridge-matrix-ports-as-core-extensions.md) and
+[ADR 0006](./adr/0006-core-extensions-load-in-process-as-so.md).
 
 ## The six ports
 

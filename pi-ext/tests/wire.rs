@@ -421,3 +421,49 @@ fn mcp_server_config_full_entry_roundtrips() {
             .unwrap();
     assert_eq!(int_timeout.timeout, Some(60.0));
 }
+
+/// The core's stored compact tool-call form carries the call input as
+/// `input` (the wire form is `arguments`) — the `context` handler must
+/// deserialize the stored conversation (WP-1216 scope-14), and the
+/// wire form keeps working through the primary name.
+#[test]
+fn stored_tool_call_form_deserializes_into_the_wire_type() {
+    let stored = r#"{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"bash","input":{"command":"ls -la"}}],"stopReason":"stop"}"#;
+    let m: AgentMessage = serde_json::from_str(stored).unwrap();
+    match m {
+        AgentMessage::Assistant(a) => {
+            assert_eq!(
+                a.content,
+                vec![ContentBlock::ToolCall {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": "ls -la"}),
+                    thought_signature: None,
+                    namespace: None,
+                    arguments_error: None,
+                }]
+            );
+        }
+        other => panic!("expected an assistant message, got {other:?}"),
+    }
+
+    // The wire form (primary name) still deserializes.
+    let wire = r#"{"role":"assistant","content":[{"type":"toolCall","id":"t2","name":"bash","arguments":{"command":"ls"}}]}"#;
+    let m: AgentMessage = serde_json::from_str(wire).unwrap();
+    match m {
+        AgentMessage::Assistant(a) => {
+            assert_eq!(
+                a.content,
+                vec![ContentBlock::ToolCall {
+                    id: "t2".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": "ls"}),
+                    thought_signature: None,
+                    namespace: None,
+                    arguments_error: None,
+                }]
+            );
+        }
+        other => panic!("expected an assistant message, got {other:?}"),
+    }
+}

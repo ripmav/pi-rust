@@ -105,9 +105,9 @@ pub trait CoreHost: Send + Sync {
     fn exec(&self, _ext: &str, _req: &Value) -> Value {
         json!({"error": "exec is not wired in this host"})
     }
-    /// Reserved in v1 — the default no-op is the documented behavior
-    /// (the host derives the active set from the registered tools'
-    /// `defaultActive`).
+    /// The default no-op is for hosts without an active-set mechanism;
+    /// the core host implements it (WP-1216: the core filters the
+    /// model's tool declarations by the names).
     fn set_active_tools(&self, _ext: &str, _tools: &Value) {}
     /// A core pane update. `first` = the pane's first host call — the
     /// OPEN (the core vtable has no `pane_open` slot; the host opens
@@ -581,8 +581,10 @@ impl CoreExt {
 
     /// The extension's ACTIVE tools (upstream activation rule:
     /// `direct`/`model-only` exposure activate on registration unless
-    /// `defaultActive` is false; `codemode`/`deferred` do not; the
-    /// v1-reserved `set_active_tools` slot cannot change this).
+    /// `defaultActive` is false; `codemode`/`deferred` do not). The
+    /// core's `set_active_tools` override (WP-1216) does NOT flow into
+    /// this read — it filters the core's merged model tool
+    /// declarations (`merged_tool_defs`), not this registry read).
     pub fn active_tools(&self) -> Vec<Value> {
         self.tools
             .lock()
@@ -1479,9 +1481,9 @@ extern "C" fn v_exec(ud: *mut c_void, payload: *const u8) -> *const u8 {
 extern "C" fn v_set_active_tools(ud: *mut c_void, payload: *const u8) {
     let Some(reg) = active() else { return };
     let Some(ext) = ext_for(&reg, ud) else { return };
-    // Reserved in v1: the host derives the active set from the
-    // registered tools' `defaultActive` (the ABI documents the v1 host
-    // may no-op this slot).
+    // The host's active-set hook (WP-1216: the core filters the
+    // model's tool declarations by the names; hosts without an
+    // active-set mechanism use the default no-op).
     let Ok(v) = serde_json::from_str::<Value>(&read_cstr(payload)) else {
         return;
     };

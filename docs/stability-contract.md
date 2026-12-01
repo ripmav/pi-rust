@@ -65,7 +65,19 @@ upstream extension API ([ADR 0002](adr/0002-mirror-full-upstream-extension-api.m
   value must wrap the fn in `Arc::new(…)` instead of `Box::new(…)`, and
   the fn is now `Clone`. Breaking under the 0.x minor-breaks policy
   (the stability *level* is 0.x, even though the crate number tracks
-  the repo release).
+  the repo release). WP-1216 — every `Extension` event handler
+  (`on_session_start`, `on_agent_end`, …) now takes `&Pi` as its first
+  parameter, and every `Command`/`Shortcut` handler closure takes `&Pi`
+  as its last (upstream's factory-captured `pi`: the original's handlers
+  call `pi.*` actions through the closure they were registered in —
+  plan-mode's toggle/agent_end do). The `pi` object is the runtime
+  handle the transport wires, so a handler may now call any `pi` action
+  (send_message, set_active_tools, …) directly instead of routing
+  through captured state. Migration: add the `&Pi` parameter to the
+  handler signature and use it for the captured-API calls (the earlier
+  ports needed only the parameter added; plan-mode uses it). Breaking
+  under the 0.x minor-breaks policy (the stability *level* is 0.x, even
+  though the crate number tracks the repo release).
 - **The mirror is the contract**: the surface is the 1:1 wire-expressible
   mirror of the upstream `pi` + `ctx` API. The catalog ↔ API parity test
   (`pi-ext/tests/parity.rs` against `pi-ext/tests/fixtures/v6-catalog.jsonl`)

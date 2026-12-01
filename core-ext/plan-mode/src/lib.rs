@@ -853,7 +853,219 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const pi_ext::core::PiCoreApi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_ext::pi::NullTransport;
+    use pi_ext::pi::{
+        AgentToolResult, ExecResult, ExtensionTransport, ExtensionUI, ModelRef, NullTransport,
+        PaneFactory,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+
+    // =================================================================
+    // the recording host stand-in (the original's `plan-mode-extension
+    // .test.ts` `setup` — the `getActiveTools`/`setActiveTools` mock +
+    // the `ui.select`/`ui.editor` mocks + the `sendMessage`/
+    // `sendUserMessage` spies).
+    // =================================================================
+
+    /// The recorded calls + the scripted dialog answers.
+    #[derive(Default)]
+    struct Rec {
+        /// The `getActiveTools` mock state (its `setActiveTools` spy
+        /// updates it, like the core's local mirror).
+        active_tools: Vec<String>,
+        /// The `setActiveTools` spy (call order).
+        set_active_tools_calls: Vec<Vec<String>>,
+        /// The `sendUserMessage` spy: (text, options).
+        user_messages: Vec<(String, Option<SendUserMessageOptions>)>,
+        /// The `sendMessage` spy: (text, options).
+        messages: Vec<(String, SendUserMessageOptions)>,
+        /// The `ctx.ui.select` spy: (title, options) + its scripted answer.
+        select_calls: Vec<(String, Vec<String>)>,
+        select_answer: Option<String>,
+        /// The `ctx.ui.editor` spy (titles) + its scripted answer.
+        editor_calls: Vec<String>,
+        editor_answer: Option<String>,
+        /// The `ctx.ui.notify` spy: (text, kind).
+        notifies: Vec<(String, Option<NotifyKind>)>,
+    }
+
+    struct RecordingUi(Arc<Mutex<Rec>>);
+
+    impl ExtensionUI for RecordingUi {
+        fn select(
+            &self,
+            title: &str,
+            options: &[String],
+            _opts: &UiDialogOptions,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            self.0
+                .lock()
+                .unwrap()
+                .select_calls
+                .push((title.to_string(), options.to_vec()));
+            Box::pin(async move { self.0.lock().unwrap().select_answer.clone() })
+        }
+        fn confirm(
+            &self,
+            _title: &str,
+            _message: &str,
+            _opts: &UiDialogOptions,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            Box::pin(async { false })
+        }
+        fn input(
+            &self,
+            _title: &str,
+            _placeholder: Option<&str>,
+            _opts: &UiDialogOptions,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            Box::pin(async { None })
+        }
+        fn editor(
+            &self,
+            title: &str,
+            _prefill: Option<&str>,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            self.0.lock().unwrap().editor_calls.push(title.to_string());
+            Box::pin(async move { self.0.lock().unwrap().editor_answer.clone() })
+        }
+        fn notify(&self, message: &str, kind: Option<NotifyKind>) {
+            self.0
+                .lock()
+                .unwrap()
+                .notifies
+                .push((message.to_string(), kind));
+        }
+        fn custom(
+            &self,
+            _factory: PaneFactory,
+            _blocked: Option<pi_ext::wire::PaneBlocked>,
+        ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>> {
+            Box::pin(async { None })
+        }
+        fn set_status(&self, _key: &str, _text: Option<&str>) {}
+        fn set_title(&self, _title: &str) {}
+        fn set_editor_text(&self, _text: &str) {}
+    }
+
+    struct RecordingTransport(Arc<Mutex<Rec>>);
+
+    impl ExtensionTransport for RecordingTransport {
+        fn send_user_message(
+            &self,
+            content: MessageContent,
+            options: Option<SendUserMessageOptions>,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .user_messages
+                .push((content_text(&content), options));
+        }
+        fn append_entry(&self, _custom_type: &str, _data: Value) {}
+        fn set_session_name(&self, _name: &str) {}
+        fn set_label(&self, _entry_id: &str, _label: Option<&str>) {}
+        fn get_settings(&self) -> Value {
+            Value::Object(Default::default())
+        }
+        fn set_thinking_level(&self, _level: &str) {}
+        fn set_model(&self, _model: ModelRef) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            Box::pin(async { true })
+        }
+        fn exec(
+            &self,
+            _command: &str,
+            _args: &[String],
+        ) -> Pin<Box<dyn Future<Output = ExecResult> + Send + '_>> {
+            Box::pin(async {
+                ExecResult {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    code: 0,
+                    killed: false,
+                    truncated: false,
+                }
+            })
+        }
+        fn execute_tool(
+            &self,
+            _name: &str,
+            _args: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<AgentToolResult, String>> + Send + '_>> {
+            Box::pin(async { unimplemented!("not driven by these tests") })
+        }
+        fn ui(&self) -> Arc<dyn ExtensionUI> {
+            Arc::new(RecordingUi(self.0.clone()))
+        }
+        fn get_active_tools(&self) -> Vec<String> {
+            self.0.lock().unwrap().active_tools.clone()
+        }
+        fn set_active_tools(&self, names: &[String]) {
+            let mut r = self.0.lock().unwrap();
+            r.active_tools = names.to_vec();
+            r.set_active_tools_calls.push(names.to_vec());
+        }
+        fn send_message(&self, content: MessageContent, options: SendUserMessageOptions) {
+            self.0
+                .lock()
+                .unwrap()
+                .messages
+                .push((content_text(&content), options));
+        }
+    }
+
+    fn content_text(c: &MessageContent) -> String {
+        match c {
+            MessageContent::Text(t) => t.clone(),
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+        }
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A `Pi` + dialog-capable `ctx` over the shared `Rec` (the seeded
+    /// `getActiveTools` set, like the original's `setup` option).
+    fn recording_pi(active: &[&str]) -> (Pi, ExtensionContext, Arc<Mutex<Rec>>) {
+        let rec = Arc::new(Mutex::new(Rec {
+            active_tools: names(active),
+            ..Default::default()
+        }));
+        let pi = Pi::new(
+            ExtensionContext::default(),
+            Box::new(RecordingTransport(rec.clone())),
+        );
+        let ctx = ExtensionContext {
+            has_ui: true,
+            ui: Arc::new(RecordingUi(rec.clone())),
+            ..Default::default()
+        };
+        (pi, ctx, rec)
+    }
+
+    /// One assistant text message, agent_end-shaped.
+    fn agent_end_event(text: &str) -> AgentEndEvent {
+        AgentEndEvent {
+            kind: "agent_end".into(),
+            messages: vec![AgentMessage::Assistant(pi_ext::wire::AssistantMessage {
+                content: vec![ContentBlock::Text {
+                    text: text.into(),
+                    text_signature: None,
+                }],
+                stop_reason: Some("stop".into()),
+                ..Default::default()
+            })],
+            will_retry: None,
+        }
+    }
 
     #[test]
     fn tool_lists() {
@@ -1045,5 +1257,234 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("[PLAN MODE ACTIVE]"));
+    }
+
+    // =================================================================
+    // the original's `plan-mode-extension.test.ts` matrix (the four
+    // extension-flow cases, 1:1 — the pure utilities live in
+    // `patterns.rs`, also 1:1 with `plan-mode-utils.test.ts`).
+    // =================================================================
+
+    /// Upstream: "preserves custom active tools while toggling plan
+    /// mode" — the unmanaged active tool (`echo_tool`) survives the
+    /// round trip in both directions.
+    #[test]
+    fn preserves_custom_active_tools_while_toggling_plan_mode() {
+        let state = Arc::new(Mutex::new(PlanState::default()));
+        let (pi, ctx, rec) = recording_pi(&["read", "bash", "edit", "write", "echo_tool"]);
+        toggle_plan_mode(&state, &ctx, &pi);
+        assert_eq!(
+            rec.lock().unwrap().set_active_tools_calls.last().unwrap(),
+            &names(&[
+                "read",
+                "bash",
+                "echo_tool",
+                "grep",
+                "find",
+                "ls",
+                "questionnaire"
+            ])
+        );
+        toggle_plan_mode(&state, &ctx, &pi);
+        assert_eq!(
+            rec.lock().unwrap().set_active_tools_calls.last().unwrap(),
+            &names(&["read", "bash", "edit", "write", "echo_tool"])
+        );
+        // The mock's active set ends where it started.
+        assert_eq!(
+            rec.lock().unwrap().active_tools,
+            names(&["read", "bash", "edit", "write", "echo_tool"])
+        );
+    }
+
+    /// Upstream: "does not prompt when the assistant response contains
+    /// no plan" — no `select`, no send of any kind.
+    #[test]
+    fn does_not_prompt_when_response_contains_no_plan() {
+        let ext = PlanMode::new();
+        {
+            let mut g = ext.state.lock().unwrap();
+            g.enabled = true;
+        }
+        let (pi, ctx, rec) = recording_pi(&["read", "bash", "edit", "write"]);
+        ext.on_agent_end(
+            &pi,
+            &agent_end_event("This file defines the command-line argument parser."),
+            &ctx,
+        );
+        let r = rec.lock().unwrap();
+        assert!(r.select_calls.is_empty(), "no select without a plan");
+        assert!(r.messages.is_empty(), "no sendMessage without a plan");
+        assert!(
+            r.user_messages.is_empty(),
+            "no sendUserMessage without a plan"
+        );
+    }
+
+    /// Upstream: "queues plan refinement as a follow-up user message"
+    /// — the editor's text goes out as a plain `sendUserMessage`
+    /// (`deliverAs: followUp`, no `customType`).
+    #[test]
+    fn queues_plan_refinement_as_follow_up_user_message() {
+        let ext = PlanMode::new();
+        {
+            let mut g = ext.state.lock().unwrap();
+            g.enabled = true;
+        }
+        let (pi, ctx, rec) = recording_pi(&["read", "bash", "edit", "write"]);
+        rec.lock().unwrap().select_answer = Some("Refine the plan".into());
+        rec.lock().unwrap().editor_answer = Some("Add a regression test.".into());
+        ext.on_agent_end(
+            &pi,
+            &agent_end_event(
+                "Plan:\n1. Inspect the current implementation\n2. Add a regression test",
+            ),
+            &ctx,
+        );
+        let r = rec.lock().unwrap();
+        assert_eq!(r.user_messages.len(), 1);
+        let (text, opts) = &r.user_messages[0];
+        assert_eq!(text, "Add a regression test.");
+        let opts = opts.as_ref().unwrap();
+        assert_eq!(opts.deliver_as.as_deref(), Some("followUp"));
+        assert!(
+            opts.custom_type.is_none(),
+            "the refinement is a plain user message"
+        );
+        // The plan-todo-list card went out as a custom message too.
+        assert!(r
+            .messages
+            .iter()
+            .any(|(_, o)| o.custom_type.as_deref() == Some("plan-todo-list")));
+    }
+
+    /// Upstream: "queues plan execution as a follow-up custom message"
+    /// — the active set is restored to the snapshot, and the
+    /// `plan-mode-execute` custom message carries `triggerTurn` +
+    /// `deliverAs: followUp`.
+    #[test]
+    fn queues_plan_execution_as_follow_up_custom_message() {
+        let ext = PlanMode::new();
+        {
+            let mut g = ext.state.lock().unwrap();
+            g.enabled = true;
+        }
+        let (pi, ctx, rec) = recording_pi(&["read", "bash", "edit", "write", "echo_tool"]);
+        rec.lock()
+            .unwrap()
+            .select_answer
+            .replace("Execute the plan (track progress)".into());
+        ext.on_agent_end(
+            &pi,
+            &agent_end_event(
+                "Plan:\n1. Inspect the current implementation\n2. Add a regression test",
+            ),
+            &ctx,
+        );
+        // Upstream: `activeTools()` = the restored normal-mode set
+        // (the snapshot: the seed incl. `echo_tool`).
+        assert_eq!(
+            rec.lock().unwrap().active_tools,
+            names(&["read", "bash", "edit", "write", "echo_tool"])
+        );
+        // The `plan-mode-execute` custom message: triggerTurn + followUp.
+        let r = rec.lock().unwrap();
+        let exec = r
+            .messages
+            .iter()
+            .find(|(_, o)| o.custom_type.as_deref() == Some("plan-mode-execute"))
+            .expect("the execute custom message");
+        assert_eq!(exec.1.trigger_turn, Some(true));
+        assert_eq!(exec.1.deliver_as.as_deref(), Some("followUp"));
+        assert!(exec.0.starts_with("Execute the plan."));
+        // The plan-todo-list card goes out first (followUp, no trigger).
+        let card = r
+            .messages
+            .iter()
+            .find(|(_, o)| o.custom_type.as_deref() == Some("plan-todo-list"))
+            .expect("the todo-list card");
+        assert_eq!(card.1.trigger_turn, None);
+        assert_eq!(card.1.deliver_as.as_deref(), Some("followUp"));
+    }
+
+    // =================================================================
+    // the `todos` command output format (the original's exact strings
+    // — `No todos. Create a plan first with /plan` / the `Plan
+    // Progress:` numbered list, `✓` done / `○` open).
+    // =================================================================
+
+    fn todos_rec() -> (Arc<Mutex<PlanState>>, ExtensionContext, Arc<Mutex<Rec>>) {
+        let state = Arc::new(Mutex::new(PlanState::default()));
+        let rec = Arc::new(Mutex::new(Rec::default()));
+        let ctx = ExtensionContext {
+            has_ui: true,
+            ui: Arc::new(RecordingUi(rec.clone())),
+            ..Default::default()
+        };
+        (state, ctx, rec)
+    }
+
+    /// No todos: the exact info notify (the original's string, byte
+    /// for byte).
+    #[test]
+    fn todos_command_reports_no_todos() {
+        let (state, ctx, rec) = todos_rec();
+        todos_command(&state, &ctx);
+        let r = rec.lock().unwrap();
+        assert_eq!(r.notifies.len(), 1);
+        assert_eq!(r.notifies[0].0, "No todos. Create a plan first with /plan");
+        assert_eq!(r.notifies[0].1, Some(NotifyKind::Info));
+    }
+
+    /// Mixed todos: the exact `Plan Progress:` list (`✓` done, `○`
+    /// open, original numbering).
+    #[test]
+    fn todos_command_lists_mixed_progress() {
+        let (state, ctx, rec) = todos_rec();
+        {
+            let mut g = state.lock().unwrap();
+            g.todos = vec![
+                patterns::TodoItem {
+                    step: 1,
+                    text: "First".into(),
+                    completed: true,
+                },
+                patterns::TodoItem {
+                    step: 2,
+                    text: "Second".into(),
+                    completed: false,
+                },
+            ];
+        }
+        todos_command(&state, &ctx);
+        let r = rec.lock().unwrap();
+        assert_eq!(r.notifies.len(), 1);
+        assert_eq!(r.notifies[0].0, "Plan Progress:\n1. ✓ First\n2. ○ Second");
+        assert_eq!(r.notifies[0].1, Some(NotifyKind::Info));
+    }
+
+    /// All done: every line carries the `✓`.
+    #[test]
+    fn todos_command_lists_all_done() {
+        let (state, ctx, rec) = todos_rec();
+        {
+            let mut g = state.lock().unwrap();
+            g.todos = vec![
+                patterns::TodoItem {
+                    step: 1,
+                    text: "First".into(),
+                    completed: true,
+                },
+                patterns::TodoItem {
+                    step: 2,
+                    text: "Second".into(),
+                    completed: true,
+                },
+            ];
+        }
+        todos_command(&state, &ctx);
+        let r = rec.lock().unwrap();
+        assert_eq!(r.notifies.len(), 1);
+        assert_eq!(r.notifies[0].0, "Plan Progress:\n1. ✓ First\n2. ✓ Second");
     }
 }

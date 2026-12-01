@@ -1284,10 +1284,10 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         // active built-in tool names, the discovered skills, empty sections
         // (handlers mutate in place). Built FRESH each run, so the snapshot
         // reflects the CURRENT active tools (the original's per-turn
-        // `event.systemPromptOptions` read, WP-1214). `set_active_tools` is
-        // a reserved no-op in v1 (the active set cannot change mid-session
-        // yet); a real implementation would be picked up by the fresh
-        // snapshot with no port change.
+        // `event.systemPromptOptions` read, WP-1214) — including any
+        // core-ext `set_active_tools` override (WP-1216: the active set
+        // CAN change mid-session; the fresh snapshot picks it up with no
+        // port change).
         let selected_tools: Vec<String> = merged_tool_defs(ctx)
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
@@ -1389,30 +1389,10 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             );
             if let Some(ms) = resp.as_array() {
                 convo = ms.clone();
-                // The wire tool-call form is `arguments`; the core's
-                // stored form (what the provider + the next turn's
-                // `convert_to_llm` see) is `input` — normalize a
-                // handler-returned conversation back (the filtered
-                // messages re-serialized the wire shape).
-                for m in convo.iter_mut() {
-                    if m.get("role").and_then(Value::as_str) != Some("assistant") {
-                        continue;
-                    }
-                    let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) else {
-                        continue;
-                    };
-                    for b in blocks.iter_mut() {
-                        if b.get("type").and_then(Value::as_str) == Some("toolCall")
-                            && b.get("arguments").is_some()
-                            && b.get("input").is_none()
-                        {
-                            if let Some(obj) = b.as_object_mut() {
-                                let args = obj.remove("arguments").unwrap();
-                                obj.insert("input".into(), args);
-                            }
-                        }
-                    }
-                }
+                // A handler-returned conversation re-serialized the wire
+                // shape — normalize it back to the stored form (the
+                // provider + `convert_to_llm` see `input`).
+                normalize_stored_tool_calls(&mut convo);
             }
         }
 
@@ -2055,6 +2035,15 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     let Some(names) = ctx.active_tools.lock().unwrap().clone() else {
         return defs;
     };
+    filter_active_tool_defs(defs, &names)
+}
+
+/// The core extension's active-tool override (the `set_active_tools`
+/// slot, WP-1216) — the model's tool declarations are filtered by the
+/// set (upstream `getActiveTools` semantics: the active set decides
+/// what the model sees; names the core doesn't know match nothing —
+/// they simply name no declaration).
+fn filter_active_tool_defs(defs: Vec<Value>, names: &[String]) -> Vec<Value> {
     let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
     defs.into_iter()
         .filter(|t| {
@@ -2063,6 +2052,33 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
                 .is_some_and(|n| names.contains(n))
         })
         .collect()
+}
+
+/// The wire tool-call form is `arguments`; the core's stored form
+/// (what the provider + the next turn's `convert_to_llm` see) is
+/// `input` — normalize a handler-returned conversation back (the
+/// filtered messages re-serialized the wire shape). A block carrying
+/// BOTH keys is left untouched (the stored key wins).
+fn normalize_stored_tool_calls(convo: &mut [Value]) {
+    for m in convo.iter_mut() {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for b in blocks.iter_mut() {
+            if b.get("type").and_then(Value::as_str) == Some("toolCall")
+                && b.get("arguments").is_some()
+                && b.get("input").is_none()
+            {
+                if let Some(obj) = b.as_object_mut() {
+                    let args = obj.remove("arguments").unwrap();
+                    obj.insert("input".into(), args);
+                }
+            }
+        }
+    }
 }
 
 /// The merged tool definitions' names (the `set_active_tools` host
@@ -2803,5 +2819,78 @@ mod wp1214_sections_tests {
             &map(json!({"empty": "", "drop": null, "keep": "yes"})),
         );
         assert_eq!(out, "BASE\n\n<keep>\nyes\n</keep>");
+    }
+}
+
+#[cfg(test)]
+mod wp1216_tool_call_tests {
+    use super::{filter_active_tool_defs, normalize_stored_tool_calls};
+    use serde_json::{json, Value};
+
+    /// The `set_active_tools` last hop: the model's tool declarations
+    /// are filtered by the active set (only the active tools'
+    /// declarations survive; order kept; unknown names match nothing).
+    #[test]
+    fn active_tools_filter_keeps_only_the_set() {
+        let defs = vec![
+            json!({"name": "read"}),
+            json!({"name": "bash"}),
+            json!({"name": "edit"}),
+            json!({"name": "questionnaire"}),
+        ];
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // An empty set (the extension set NO tools) matches nothing —
+        // the no-override case is the caller's `None`, which never
+        // reaches the filter.
+        assert!(filter_active_tool_defs(defs.clone(), &[]).is_empty());
+        // The plan-mode set: only the declared actives survive.
+        assert_eq!(
+            filter_active_tool_defs(
+                defs.clone(),
+                &names(&["bash", "read", "grep", "find", "ls", "questionnaire"])
+            ),
+            vec![
+                json!({"name": "read"}),
+                json!({"name": "bash"}),
+                json!({"name": "questionnaire"})
+            ]
+        );
+        // Names the core doesn't know match nothing (empty set).
+        assert!(filter_active_tool_defs(defs.clone(), &names(&["nonexistent"])).is_empty());
+    }
+
+    /// A filtered `context_with_system` result re-serialized the wire
+    /// tool-call form (`arguments`) — it is normalized back to the
+    /// stored form (`input`) before the provider call.
+    #[test]
+    fn context_result_tool_calls_normalize_back_to_stored_form() {
+        let mut convo: Vec<Value> = vec![
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": "calling"},
+                {"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "ls"}},
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "toolCall", "id": "t2", "name": "bash", "arguments": {"x": 1}},
+            ]}),
+            json!({"role": "assistant", "content": [
+                {"type": "toolCall", "id": "t3", "name": "bash", "input": {"x": 2}},
+            ]}),
+        ];
+        normalize_stored_tool_calls(&mut convo);
+        // The wire-form assistant toolCall is renamed to the stored key.
+        assert_eq!(
+            convo[0]["content"][1],
+            json!({"type": "toolCall", "id": "t1", "name": "bash", "input": {"command": "ls"}})
+        );
+        assert_eq!(
+            convo[0]["content"][0],
+            json!({"type": "text", "text": "calling"})
+        );
+        // Non-assistant messages are untouched (the gate).
+        assert_eq!(convo[1]["content"][0]["arguments"], json!({"x": 1}));
+        assert!(convo[1]["content"][0].get("input").is_none());
+        // Already-stored blocks are untouched.
+        assert_eq!(convo[2]["content"][0]["input"], json!({"x": 2}));
+        assert!(convo[2]["content"][0].get("arguments").is_none());
     }
 }

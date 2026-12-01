@@ -1,6 +1,7 @@
 //! A port of the upstream `plan-mode/utils.ts` — the pure plan-mode
-//! utilities: the bash allowlist (`isSafeCommand` over the 36
-//! destructive + 53 safe JS regexes), the todo extraction (the last
+//! utilities: the bash allowlist (`isSafeCommand` over the original's
+//! 33 destructive patterns — 32 JS regexes + the hand-written output-
+//! redirect check — and 50 safe ones), the todo extraction (the last
 //! `Plan:` section), the `[DONE:n]` step tracking, the step-text
 //! cleaning and the whole-plan completion phrasing.
 //!
@@ -412,11 +413,15 @@ mod tests {
         assert!(!is_safe_command("  rm file"));
     }
 
-    // ---- cleanStepText ----
+    // ---- cleanStepText (the original's six vitest cases, 1:1) ----
     #[test]
-    fn clean_removes_markdown() {
+    fn clean_removes_markdown_bold_italic() {
         assert_eq!(clean_step_text("**bold text**"), "Bold text");
         assert_eq!(clean_step_text("*italic text*"), "Italic text");
+    }
+
+    #[test]
+    fn clean_removes_markdown_code() {
         assert_eq!(clean_step_text("run `npm install`"), "Npm install");
         assert_eq!(
             clean_step_text("check the `config.json` file"),
@@ -429,13 +434,21 @@ mod tests {
         assert_eq!(clean_step_text("Create the new file"), "New file");
         assert_eq!(clean_step_text("Run the tests"), "Tests");
         assert_eq!(clean_step_text("Check the status"), "Status");
+    }
+
+    #[test]
+    fn clean_capitalizes_first_letter() {
         assert_eq!(clean_step_text("update config"), "Config");
     }
 
     #[test]
-    fn clean_keeps_full_text_and_normalizes_whitespace() {
+    fn clean_keeps_full_text() {
         let long = "This is a very long step description that exceeds the maximum allowed length for display";
         assert_eq!(clean_step_text(long), long);
+    }
+
+    #[test]
+    fn clean_normalizes_whitespace() {
         assert_eq!(
             clean_step_text("multiple   spaces   here"),
             "Multiple spaces here"
@@ -506,13 +519,17 @@ mod tests {
         assert_eq!(items[1].text, "Index.ts — fix getTextContent");
     }
 
-    // ---- extractDoneSteps ----
+    // ---- extractDoneSteps (the original's eight vitest cases, 1:1) ----
     #[test]
-    fn done_single_and_multiple() {
+    fn done_single_marker() {
         assert_eq!(
             extract_done_steps("I've completed the first step [DONE:1]"),
             vec![1]
         );
+    }
+
+    #[test]
+    fn done_multiple_markers() {
         assert_eq!(
             extract_done_steps("Did steps [DONE:1] and [DONE:2] and [DONE:3]"),
             vec![1, 2, 3]
@@ -520,11 +537,15 @@ mod tests {
     }
 
     #[test]
-    fn done_case_insensitive_and_variants() {
+    fn done_case_insensitive() {
         assert_eq!(
             extract_done_steps("[done:1] [DONE:2] [Done:3]"),
             vec![1, 2, 3]
         );
+    }
+
+    #[test]
+    fn done_marker_variants() {
         assert_eq!(
             extract_done_steps("[DONE:1] [DONE: 2] [DONE3] [Done:4] Done: 5"),
             vec![1, 2, 3, 4, 5]
@@ -532,11 +553,15 @@ mod tests {
     }
 
     #[test]
-    fn done_prose_and_negations() {
+    fn done_prose_phrasings() {
         assert_eq!(
             extract_done_steps("Step 6 done, Step 7 is complete, Step 8 finished"),
             vec![6, 7, 8]
         );
+    }
+
+    #[test]
+    fn done_negated_and_unfinished_ignored() {
         assert_eq!(
             extract_done_steps("Step 9 is not done, Step 10 incomplete"),
             Vec::<usize>::new()
@@ -544,8 +569,12 @@ mod tests {
     }
 
     #[test]
-    fn done_dedupes_and_ignores_malformed() {
+    fn done_collapses_duplicates() {
         assert_eq!(extract_done_steps("[DONE:1] [DONE: 1]"), vec![1]);
+    }
+
+    #[test]
+    fn done_ignores_malformed_markers() {
         assert_eq!(extract_done_steps("[DONE:abc] [DONE:] [DONE:1]"), vec![1]);
     }
 
@@ -576,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_counts_newly_completed_only() {
+    fn mark_returns_count_of_completed_items() {
         let mut items = vec![TodoItem {
             step: 1,
             text: "First".into(),
@@ -584,11 +613,16 @@ mod tests {
         }];
         assert_eq!(mark_completed_steps("[DONE:1]", &mut items), 1);
         assert_eq!(mark_completed_steps("no markers", &mut items), 0);
+    }
+
+    #[test]
+    fn mark_ignores_nonexistent_steps() {
         let mut items = vec![TodoItem {
             step: 1,
             text: "First".into(),
             completed: false,
         }];
+        // Counts only newly marked items.
         assert_eq!(mark_completed_steps("[DONE:99]", &mut items), 0);
         assert!(!items[0].completed);
     }

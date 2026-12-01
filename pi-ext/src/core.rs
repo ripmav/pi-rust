@@ -138,12 +138,13 @@ pub struct PiCoreApi {
     /// `exec` — `{ command, args }` → `ExecResult` JSON (`{ stdout,
     /// stderr, code, killed, truncated }`).
     pub exec: extern "C" fn(*mut c_void, *const u8) -> *const u8,
-    /// `set_active_tools` — a JSON array of names. **Reserved in v1**
-    /// — no `pi` API reaches this slot yet (the framework has no
-    /// `setActiveTools` mirror; the host derives the active set from
-    /// the registered tools' `defaultActive`). The slot is kept for
-    /// ABI stability (the v1 layout is frozen); the v1 host may
-    /// implement it as a no-op.
+    /// `set_active_tools` — a JSON array of names. The host REPLACES the
+    /// active tool set with it (WP-1216: functional — the core filters
+    /// the model's tool declarations by the names, unknown names match
+    /// nothing; the seed is the core's full set at load — built-ins +
+    /// MCP `direct` tools + the extensions' model-visible tools). The
+    /// slot is kept for ABI stability (the v1 layout is frozen); a host
+    /// without an active-set mechanism may no-op it.
     pub set_active_tools: extern "C" fn(*mut c_void, *const u8),
     /// `pane_update` — pane id + `PaneDescriptor` JSON. The pane opens
     /// on the component's first host call (`update` or `next_key` — the

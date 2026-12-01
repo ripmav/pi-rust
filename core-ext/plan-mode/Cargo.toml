@@ -14,8 +14,8 @@ crate-type = ["cdylib", "rlib"]
 pi-ext = { path = "../../pi-ext" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The bash allowlist (WP-1216): the original's 36 destructive + 53 safe
-# JS regexes, copied verbatim into the `regex` crate (the workspace
+# The bash allowlist (WP-1216): the original's 33 destructive + 50 safe
+# patterns, copied verbatim into the `regex` crate (the workspace
 # already depends on it transitively — no new crate in the graph). One
 # redirect pattern (a negative lookahead) is hand-written instead — the
 # `regex` crate has no lookaheads (see `src/patterns.rs`).

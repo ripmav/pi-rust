@@ -116,11 +116,13 @@ The payload per field (the code's doc comments, verbatim):
   `AgentToolResult` JSON or `{"error": …}`.
 - `exec` — `{ command, args }` → the `ExecResult` JSON (`{ stdout,
   stderr, code, killed, truncated }`).
-- `set_active_tools` — a JSON array of names. **Reserved in v1** — no
-  `pi` API reaches this slot yet (the framework has no `setActiveTools`
-  mirror; the host derives the active set from the registered tools'
-  `defaultActive`). The slot is kept for ABI stability (the v1 layout is
-  frozen); the v1 host may implement it as a no-op.
+- `set_active_tools` — a JSON array of names. The host REPLACES the
+  active tool set with it (WP-1216: functional — the core filters the
+  model's tool declarations by the names, unknown names match nothing;
+  the seed is the core's full set at load — built-ins + MCP `direct`
+  tools + the extensions' model-visible tools). The slot is kept for
+  ABI stability (the v1 layout is frozen); a host without an
+  active-set mechanism may no-op it.
 - `pane_update` — pane id + `PaneDescriptor` JSON. The pane opens on the
   component's **first host call** — `update` *or* `next_key` (sidecar
   order: `pane_open` after a successful factory, before the first update;

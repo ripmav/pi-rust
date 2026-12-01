@@ -268,7 +268,9 @@ pub trait ExtensionTransport: Send + Sync {
     }
     /// `pi.setActiveTools` — replace the active tool set (the core
     /// target crosses it as the vtable call; the host filters the model's
-    /// tool declarations by the set). Default: no-op (v1 reserved slot).
+    /// tool declarations by the set — WP-1216). Default: no-op (the user
+    /// process target has no core-level active set — v6 wire carries
+    /// none).
     fn set_active_tools(&self, _names: &[String]) {}
     /// `pi.sendMessage` — send a message WITHOUT necessarily triggering
     /// a turn: with `custom_type` the core persists a custom message

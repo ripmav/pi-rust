@@ -4,9 +4,10 @@ Test files: `core-ext/plan-mode/tests/host.rs` (integration,
 `dlopen`s `libplan_mode.so` — the `core-ext/plan-mode` cdylib — and
 drives it as the host through the core-target ABI across THREE full
 init cycles; the same cdylib's unit suite — the original's
-`plan-mode-utils.test.ts` matrix 1:1 in `patterns.rs` + the flow units
-in `lib.rs` — runs in-crate. The host test is the ONLY one that
-dlopens the real cdylib through the entry symbol)
+`plan-mode-utils.test.ts` + `plan-mode-extension.test.ts` matrices 1:1
+(all 43 upstream cases: 39 in `patterns.rs`, 4 in `lib.rs`) plus 9
+port-specific pins (52 units total) — runs in-crate. The host test is
+the ONLY one that dlopens the real cdylib through the entry symbol)
 Issue: WP-1216
 (`docs/roadmap/m12-rust-extension-platform/wp-1216-port-plan-mode-guide.md`)
 

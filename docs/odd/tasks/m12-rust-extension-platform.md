@@ -1590,8 +1590,9 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
 - **L34** (2026-12-01): WP-1216 delivered — the `plan-mode` port (the
   deep-API reference, 598 lines upstream) + the porting guide that
   closes E1S4. Port: `core-ext/plan-mode` (cdylib+rlib; own `regex` dep
-  for the 36 destructive + 53 safe bash allowlist patterns — one
-  redirect pattern hand-written, the `regex` crate has no lookahead) —
+  for the 33 destructive + 50 safe bash allowlist patterns — one
+  redirect pattern hand-written, the `regex` crate has no lookahead —
+  the count corrected in L35) —
   the ONLY port exercising the full surface: `registerFlag("plan")` +
   the cli's permissive extension-flag collection (`unknownFlags`
   parity: unknown `--name[=value]` flags pass through instead of
@@ -1645,3 +1646,76 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   six ports), README + architecture.md (six-crate payload), test
   matrices. E1S4 COMPLETE (6/6 ports). CI 7/7 green
   (run 46573533083).
+- **L35** (2026-12-01): WP-1216 completeness review — 9 gaps, all
+  test/doc completeness (no functional bugs); fixed:
+  (1) broken ADR links in `docs/core-ext-porting-guide.md` (the guide
+  is IN `docs/` — `../adr/` → `./adr/`, and the 0006 filename was
+  wrong: `0006-core-ext-release-payload.md` doesn't exist — the real
+  ADR 0006 is `0006-core-extensions-load-in-process-as-so.md`; all
+  other relative links verified to resolve). (2) `docs/stability-contract.md`
+  0.x record: the WP-1216 breaking `&Pi` handler-signature change
+  (every `Extension` handler + `Command`/`Shortcut` handler now takes
+  `&Pi` — upstream's factory-captured `pi`) got its migration note,
+  matching the WP-1206 `ProviderStreamFn` entry's format. (3) scope-14
+  regression pin, both directions: the stored tool-call form
+  (`input` key) deserializing into the wire `ToolCall` (new
+  `pi-ext/tests/wire.rs` test, the `arguments` alias) + a
+  handler-returned filtered context normalizing back to the stored
+  form (the inline normalize loop in `src/agent.rs` extracted to
+  `normalize_stored_tool_calls`, unit-tested — assistant-only gate,
+  already-stored untouched). (4) unit matrix reconciled 1:1 with the
+  upstream vitest: the port was 37 units (31 patterns + 6 flow) vs the
+  original's 43 cases (39 `plan-mode-utils` + 4
+  `plan-mode-extension`) — the merged patterns tests split back out
+  (cleanStepText 3→6, extractDoneSteps 4→8, markCompletedSteps 4→5)
+  and the three missing extension-flow cases added as unit tests
+  (`does_not_prompt_when_response_contains_no_plan` — agent_end → no
+  select, no send; `queues_plan_refinement_as_follow_up_user_message`
+  — the editor text → `sendUserMessage` followUp;
+  `queues_plan_execution_as_follow_up_custom_message` — active set
+  restored + `plan-mode-execute` custom message triggerTurn+followUp;
+  they were previously e2e-only) via a recording
+  transport+UI stand-in for the original's `setup` mock;
+  `preserves_custom_active_tools_while_toggling_plan_mode` added as
+  the 1:1 port of case 1 (the `echo_tool` round trip) — the suite is
+  now 52 units: 43 upstream cases 1:1 + 9 port-specific pins (the 6
+  pre-existing + the 3 new `todos` command format tests). (5) the
+  stale "set_active_tools is a reserved no-op in v1 / the active set
+  cannot change mid-session" statements fixed to the truth (the
+  core-ext slot is wired to the core's active-set mechanism —
+  `merged_tool_defs` filters the model's tool declarations, seeded
+  from built-ins + MCP direct tools + the extensions' model-visible
+  tools at load): `src/agent.rs` comment, `pi-ext/src/core.rs` vtable
+  doc, `pi-ext/src/host.rs` (trait default + `active_tools` read +
+  vtable shim), `pi-ext/src/pi/mod.rs` trait default,
+  `core-ext/prompt-customizer` module doc,
+  `docs/core-extension-abi.md`, `docs/bridge-protocol.md`,
+  `docs/tests/core_ext.md` C-01 row (the WP-1214-era task-log lines
+  (L29) are dated records of what was true then — left as history). (6) the `--`
+  doc-vs-code on the core-ext flag scan: CODE fixed to match the doc
+  + upstream (the upstream `parseArgs` STOPS the flag scan at `--` —
+  everything after is positional; the pi-rust cli arm used to bail
+  `unknown argument: --`) — the scan now stops at `--` (the
+  permissive collection extracted to the pure `ext_flag_step`, unit
+  tested: collect semantics + stop + a remainder after `--` is an
+  error — pi-rust has no positional input, its prompt comes from
+  `--prompt`/`--scenario`/`--template`); the user-process
+  `cli_flag_value_from_args` scan already stopped at `--` (unchanged).
+  (7) the `setActiveTools` last hop pinned at the unit level: the
+  `merged_tool_defs` active-set filter extracted to
+  `filter_active_tool_defs` + a unit test (only the active tools'
+  declarations survive, order kept, unknown names match nothing,
+  empty set = nothing visible) — the PM1 e2e observes the host call,
+  the unit test pins the filtering. (8) pattern counts: the
+  "36 destructive + 53 safe" doc claim was wrong — counted against
+  the original's `utils.ts` (33 destructive — 32 regexes + the
+  hand-written output-redirect — and 50 safe) and the port's
+  `patterns.rs` (32 + 1 / 50 — 1:1 with the original):
+  `core-ext/plan-mode/Cargo.toml` + `patterns.rs` module doc fixed.
+  (9) the `todos` command output format pinned: 3 unit tests driving
+  `todos_command` with the recording UI — the exact strings for no
+  todos (`No todos. Create a plan first with /plan`, info), mixed
+  progress (`Plan Progress:\n1. ✓ First\n2. ○ Second`) and all done
+  (`1. ✓ First\n2. ✓ Second`). Docs: the PR body's unit count
+  corrected (was "37 pattern + 6 flow units" — the true count: 52
+  units = the original's 43 vitest cases 1:1 + 9 port pins).

@@ -14,10 +14,11 @@
 //!   top-level `systemPromptOptions` field by the shared dispatch core
 //!   (WP-1214: the core builds it FRESH each run from the current
 //!   tool set + discovered skills, so the snapshot reflects the
-//!   CURRENT active tools — `set_active_tools` is a reserved no-op in
-//!   v1, so the active set cannot change mid-session yet, and a real
-//!   implementation would be picked up by the fresh-snapshot design
-//!   with no port change). The original re-computes from the FRESH
+//!   CURRENT active tools — including any core-ext `set_active_tools`
+//!   override, which is REAL since WP-1216 (the core filters the
+//!   model's tool declarations by the set) — a change is picked up by
+//!   the fresh-snapshot design with no port change). The original
+//!   re-computes from the FRESH
 //!   options on every `before_agent_start` — the port does too (no
 //!   session cache; the handler is stateless).
 //! - **The guidance** (the original's EXACT `buildToolGuidance`): the
