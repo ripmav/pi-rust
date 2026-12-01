@@ -54,15 +54,17 @@ impl Extension for ParityProbe {
         ));
         rec.record("register:command");
         pi.register_command(
-            Command::new("parity", |_args: String, _ctx: &ExtensionContext| {
-                Box::pin(async { None })
-            })
+            Command::new(
+                "parity",
+                |_args: String, _ctx: &ExtensionContext, _pi: &Pi| Box::pin(async { None }),
+            )
             .with_description("Parity probe command"),
         );
         rec.record("register:shortcut");
-        pi.register_shortcut(Shortcut::new("ctrl+parity", |_ctx: &ExtensionContext| {
-            Box::pin(async {})
-        }));
+        pi.register_shortcut(Shortcut::new(
+            "ctrl+parity",
+            |_ctx: &ExtensionContext, _pi: &Pi| Box::pin(async {}),
+        ));
         rec.record("register:flag");
         pi.register_flag(Flag::new("parity", FlagKind::String).with_default(json!("probe")));
         rec.record("action:get_flag");
@@ -81,50 +83,64 @@ impl Extension for ParityProbe {
         pi.register_mcp_server(McpServer::new("parity", McpServerConfig::default()));
     }
 
-    fn on_session_start(&self, _e: &SessionStartEvent, _c: &ExtensionContext) {
+    fn on_session_start(&self, _pi: &Pi, _e: &SessionStartEvent, _c: &ExtensionContext) {
         self.rec.record("event:session_start");
     }
     fn on_before_agent_start(
         &self,
+        _pi: &Pi,
+
         _e: &BeforeAgentStartEvent,
         _c: &ExtensionContext,
     ) -> Option<BeforeAgentStartResult> {
         self.rec.record("event:before_agent_start");
         None
     }
-    fn on_agent_start(&self, _e: &AgentStartEvent, _c: &ExtensionContext) {
+    fn on_agent_start(&self, _pi: &Pi, _e: &AgentStartEvent, _c: &ExtensionContext) {
         self.rec.record("event:agent_start");
     }
-    fn on_agent_end(&self, _e: &AgentEndEvent, _c: &ExtensionContext) {
+    fn on_agent_end(&self, _pi: &Pi, _e: &AgentEndEvent, _c: &ExtensionContext) {
         self.rec.record("event:agent_end");
     }
-    fn on_turn_start(&self, _e: &TurnStartEvent, _c: &ExtensionContext) {
+    fn on_turn_start(&self, _pi: &Pi, _e: &TurnStartEvent, _c: &ExtensionContext) {
         self.rec.record("event:turn_start");
     }
-    fn on_turn_end(&self, _e: &TurnEndEvent, _c: &ExtensionContext) {
+    fn on_turn_end(&self, _pi: &Pi, _e: &TurnEndEvent, _c: &ExtensionContext) {
         self.rec.record("event:turn_end");
     }
-    fn on_message_start(&self, _e: &MessageStartEvent, _c: &ExtensionContext) {
+    fn on_message_start(&self, _pi: &Pi, _e: &MessageStartEvent, _c: &ExtensionContext) {
         self.rec.record("event:message_start");
     }
-    fn on_message_update(&self, _e: &MessageUpdateEvent, _c: &ExtensionContext) {
+    fn on_message_update(&self, _pi: &Pi, _e: &MessageUpdateEvent, _c: &ExtensionContext) {
         self.rec.record("event:message_update");
     }
-    fn on_message_end(&self, _e: &MessageEndEvent, _c: &ExtensionContext) {
+    fn on_message_end(&self, _pi: &Pi, _e: &MessageEndEvent, _c: &ExtensionContext) {
         self.rec.record("event:message_end");
     }
-    fn on_model_select(&self, _e: &ModelSelectEvent, _c: &ExtensionContext) {
+    fn on_model_select(&self, _pi: &Pi, _e: &ModelSelectEvent, _c: &ExtensionContext) {
         self.rec.record("event:model_select");
     }
-    fn on_thinking_level_select(&self, _e: &ThinkingLevelSelectEvent, _c: &ExtensionContext) {
+    fn on_thinking_level_select(
+        &self,
+        _pi: &Pi,
+        _e: &ThinkingLevelSelectEvent,
+        _c: &ExtensionContext,
+    ) {
         self.rec.record("event:thinking_level_select");
     }
-    fn on_context(&self, _e: &ContextEvent, _c: &ExtensionContext) -> Option<Vec<AgentMessage>> {
+    fn on_context(
+        &self,
+        _pi: &Pi,
+        _e: &ContextEvent,
+        _c: &ExtensionContext,
+    ) -> Option<Vec<AgentMessage>> {
         self.rec.record("event:context");
         None
     }
     fn on_context_with_system(
         &self,
+        _pi: &Pi,
+
         _e: &ContextWithSystemEvent,
         _c: &ExtensionContext,
     ) -> Option<Vec<AgentMessage>> {
@@ -133,6 +149,8 @@ impl Extension for ParityProbe {
     }
     fn on_tool_call(
         &self,
+        _pi: &Pi,
+
         _e: &ToolCallEvent,
         _c: &ExtensionContext,
     ) -> Option<ToolCallEventResult> {
@@ -141,18 +159,27 @@ impl Extension for ParityProbe {
     }
     fn on_tool_result(
         &self,
+        _pi: &Pi,
+
         _e: &ToolResultEvent,
         _c: &ExtensionContext,
     ) -> Option<ToolResultEventResult> {
         self.rec.record("event:tool_result");
         None
     }
-    fn on_input(&self, _e: &InputEvent, _c: &ExtensionContext) -> Option<InputEventResult> {
+    fn on_input(
+        &self,
+        _pi: &Pi,
+        _e: &InputEvent,
+        _c: &ExtensionContext,
+    ) -> Option<InputEventResult> {
         self.rec.record("event:input");
         None
     }
     fn on_user_bash(
         &self,
+        _pi: &Pi,
+
         _e: &UserBashEvent,
         _c: &ExtensionContext,
     ) -> Option<UserBashEventResult> {
@@ -161,25 +188,32 @@ impl Extension for ParityProbe {
     }
     fn on_session_before_compact(
         &self,
+        _pi: &Pi,
+
         _e: &SessionBeforeCompactEvent,
         _c: &ExtensionContext,
     ) -> Option<SessionBeforeCompactResult> {
         self.rec.record("event:session_before_compact");
         None
     }
-    fn on_session_compact(&self, _e: &SessionCompactEvent, _c: &ExtensionContext) {
+    fn on_session_compact(&self, _pi: &Pi, _e: &SessionCompactEvent, _c: &ExtensionContext) {
         self.rec.record("event:session_compact");
     }
-    fn on_session_compact_failed(&self, _e: &SessionCompactFailedEvent, _c: &ExtensionContext) {
+    fn on_session_compact_failed(
+        &self,
+        _pi: &Pi,
+        _e: &SessionCompactFailedEvent,
+        _c: &ExtensionContext,
+    ) {
         self.rec.record("event:session_compact_failed");
     }
-    fn on_session_shutdown(&self, _e: &SessionShutdownEvent, _c: &ExtensionContext) {
+    fn on_session_shutdown(&self, _pi: &Pi, _e: &SessionShutdownEvent, _c: &ExtensionContext) {
         self.rec.record("event:session_shutdown");
     }
-    fn on_session_info_changed(&self, _e: &SessionInfoChanged, _c: &ExtensionContext) {
+    fn on_session_info_changed(&self, _pi: &Pi, _e: &SessionInfoChanged, _c: &ExtensionContext) {
         self.rec.record("event:session_info_changed");
     }
-    fn on_mcp_servers_change(&self, _e: &McpServersChangeEvent, _c: &ExtensionContext) {
+    fn on_mcp_servers_change(&self, _pi: &Pi, _e: &McpServersChangeEvent, _c: &ExtensionContext) {
         self.rec.record("event:mcp_servers_change");
     }
 }
@@ -290,14 +324,17 @@ async fn catalog_and_api_parity() {
         name: None,
     };
     probe.on_session_start(
+        &pi,
         &SessionStartEvent {
             kind: "session_start".into(),
             reason: None,
             previous_session_file: None,
+            entries: None,
         },
         ctx,
     );
     probe.on_before_agent_start(
+        &pi,
         &BeforeAgentStartEvent {
             kind: "before_agent_start".into(),
             message_type: None,
@@ -310,12 +347,14 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_agent_start(
+        &pi,
         &AgentStartEvent {
             kind: "agent_start".into(),
         },
         ctx,
     );
     probe.on_agent_end(
+        &pi,
         &AgentEndEvent {
             kind: "agent_end".into(),
             messages: vec![],
@@ -324,6 +363,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_turn_start(
+        &pi,
         &TurnStartEvent {
             kind: "turn_start".into(),
             turn_index: None,
@@ -332,6 +372,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_turn_end(
+        &pi,
         &TurnEndEvent {
             kind: "turn_end".into(),
             turn_index: None,
@@ -343,6 +384,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_message_start(
+        &pi,
         &MessageStartEvent {
             kind: "message_start".into(),
             message: msg.clone(),
@@ -350,6 +392,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_message_update(
+        &pi,
         &MessageUpdateEvent {
             kind: "message_update".into(),
             message: msg.clone(),
@@ -360,6 +403,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_message_end(
+        &pi,
         &MessageEndEvent {
             kind: "message_end".into(),
             message: msg,
@@ -367,6 +411,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_model_select(
+        &pi,
         &ModelSelectEvent {
             kind: "model_select".into(),
             model,
@@ -376,6 +421,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_thinking_level_select(
+        &pi,
         &ThinkingLevelSelectEvent {
             kind: "thinking_level_select".into(),
             level: "low".into(),
@@ -384,6 +430,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_tool_call(
+        &pi,
         &ToolCallEvent {
             kind: "tool_call".into(),
             tool_call_id: "t1".into(),
@@ -394,6 +441,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_tool_result(
+        &pi,
         &ToolResultEvent {
             kind: "tool_result".into(),
             tool_call_id: "t1".into(),
@@ -409,6 +457,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_context(
+        &pi,
         &ContextEvent {
             kind: "context".into(),
             messages: vec![],
@@ -416,6 +465,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_context_with_system(
+        &pi,
         &ContextWithSystemEvent {
             kind: "context_with_system".into(),
             messages: vec![],
@@ -423,6 +473,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_input(
+        &pi,
         &InputEvent {
             kind: "input".into(),
             text: "parity".into(),
@@ -433,6 +484,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_user_bash(
+        &pi,
         &UserBashEvent {
             kind: "user_bash".into(),
             command: "ls".into(),
@@ -442,6 +494,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_session_before_compact(
+        &pi,
         &SessionBeforeCompactEvent {
             kind: "session_before_compact".into(),
             preparation: CompactPreparation::default(),
@@ -453,6 +506,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_session_compact(
+        &pi,
         &SessionCompactEvent {
             kind: "session_compact".into(),
             compaction_entry: CompactionEntry::default(),
@@ -463,6 +517,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_session_compact_failed(
+        &pi,
         &SessionCompactFailedEvent {
             kind: "session_compact_failed".into(),
             reason: None,
@@ -474,6 +529,7 @@ async fn catalog_and_api_parity() {
         ctx,
     );
     probe.on_session_shutdown(
+        &pi,
         &SessionShutdownEvent {
             kind: "session_shutdown".into(),
             reason: None,
@@ -481,8 +537,9 @@ async fn catalog_and_api_parity() {
         },
         ctx,
     );
-    probe.on_session_info_changed(&SessionInfoChanged { name: None }, ctx);
+    probe.on_session_info_changed(&pi, &SessionInfoChanged { name: None }, ctx);
     probe.on_mcp_servers_change(
+        &pi,
         &McpServersChangeEvent {
             kind: "mcp_servers_change".into(),
             servers: vec![McpServerEntry {

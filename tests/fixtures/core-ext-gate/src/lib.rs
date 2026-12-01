@@ -14,7 +14,7 @@
 //! `docs/core-extension-abi.md`).
 
 use pi_ext::core::{PiCoreApi, PI_EXT_CORE_API_VERSION};
-use pi_ext::pi::{Extension, ExtensionContext, ToolCallEvent, ToolCallEventResult};
+use pi_ext::pi::{Extension, ExtensionContext, Pi, ToolCallEvent, ToolCallEventResult};
 use serde_json::Value;
 
 struct Gate;
@@ -26,6 +26,7 @@ impl Extension for Gate {
 
     fn on_tool_call(
         &self,
+        _pi: &Pi,
         event: &ToolCallEvent,
         _ctx: &ExtensionContext,
     ) -> Option<ToolCallEventResult> {

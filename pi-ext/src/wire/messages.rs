@@ -43,12 +43,17 @@ pub enum ContentBlock {
     #[serde(rename = "image")]
     #[serde(rename_all = "camelCase")]
     Image { data: String, mime_type: String },
-    /// A tool call the model requested (upstream `ToolCall`).
+    /// A tool call the model requested (upstream `ToolCall`). The core's
+    /// stored compact form carries the call input as `input` (the wire
+    /// form is `arguments`) — both deserialize (the `context` handler
+    /// sees the stored conversation); the core normalizes a filtered
+    /// result back to the stored form before the provider call.
     #[serde(rename = "toolCall")]
     #[serde(rename_all = "camelCase")]
     ToolCall {
         id: String,
         name: String,
+        #[serde(alias = "input")]
         arguments: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thought_signature: Option<String>,
@@ -137,6 +142,26 @@ pub struct UserMessage {
     pub timestamp: Option<JsonTimestamp>,
 }
 
+/// A custom message (upstream `CustomMessage`): extension-authored
+/// content that participates in the LLM context (the core persists it
+/// as a `custom_message` entry and converts it to a user message for
+/// the provider) — `content` is a string or text/image blocks
+/// (upstream `string | (TextContent | ImageContent)[]`). The `role:
+/// "custom"` tag is carried by [`AgentMessage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomMessage {
+    pub content: MessageContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<JsonTimestamp>,
+}
+
 /// An assistant message (upstream `AssistantMessage`); the `role:
 /// "assistant"` tag is carried by [`AgentMessage`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -217,6 +242,9 @@ pub enum AgentMessage {
     /// `role: "toolResult"`.
     #[serde(rename = "toolResult")]
     ToolResult(ToolResultMessage),
+    /// `role: "custom"` (upstream `CustomMessage`).
+    #[serde(rename = "custom")]
+    Custom(CustomMessage),
 }
 
 /// The model subset that crosses the wire (`ready.providers` /

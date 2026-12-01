@@ -103,19 +103,22 @@ impl Extension for Example {
         // Command: info — the init-time report.
         let report = Arc::clone(&self.init_report);
         pi.register_command(
-            Command::new("info", move |_args: String, _ctx: &ExtensionContext| {
-                let report = Arc::clone(&report);
-                Box::pin(
-                    async move { Some(report.lock().unwrap_or_else(|e| e.into_inner()).clone()) },
-                )
-            })
+            Command::new(
+                "info",
+                move |_args: String, _ctx: &ExtensionContext, _pi: &Pi| {
+                    let report = Arc::clone(&report);
+                    Box::pin(async move {
+                        Some(report.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                    })
+                },
+            )
             .with_description("The init-time vtable report"),
         );
         // Command: ui — the `ui_request` round-trips (the host answers
         // the dialogs; the fire-and-forget `notify` is dropped).
         pi.register_command(Command::new(
             "ui",
-            |_args: String, ctx: &ExtensionContext| {
+            |_args: String, ctx: &ExtensionContext, _pi: &Pi| {
                 Box::pin(async move {
                     let select = ctx
                         .ui
@@ -143,57 +146,61 @@ impl Extension for Example {
         // timeout resolves it; the seed's `paneTimeoutMs` keeps the
         // dlopen test fast).
         pi.register_command(
-            Command::new("pane", move |args: String, ctx: &ExtensionContext| {
-                Box::pin(async move {
-                    let hang = args.trim() == "hang";
-                    let result = ctx
-                        .ui
-                        .custom(
-                            Box::new(move |pane: Pane| {
-                                Box::pin(async move {
-                                    if hang {
-                                        // First host call is `next_key`
-                                        // (the open), then nothing:
-                                        // the capability timeout must
-                                        // close the pane + resolve the
-                                        // default.
-                                        let _ = pane.next_key().await;
-                                        return;
-                                    }
-                                    let key = pane.next_key().await;
-                                    let code = key.map(|k| k.code);
-                                    pane.update(&PaneDescriptor {
-                                        title: Some("Example pane".into()),
-                                        lines: Some(vec![PaneLine {
-                                            text: format!(
-                                                "key: {}",
-                                                code.as_deref().unwrap_or_default()
-                                            ),
-                                        }]),
-                                        ..Default::default()
-                                    });
-                                    pane.done(json!(code));
-                                })
-                            }),
-                            None,
-                        )
-                        .await;
-                    Some(result.unwrap_or(Value::Null))
-                })
-            })
+            Command::new(
+                "pane",
+                move |args: String, ctx: &ExtensionContext, _pi: &Pi| {
+                    Box::pin(async move {
+                        let hang = args.trim() == "hang";
+                        let result = ctx
+                            .ui
+                            .custom(
+                                Box::new(move |pane: Pane| {
+                                    Box::pin(async move {
+                                        if hang {
+                                            // First host call is `next_key`
+                                            // (the open), then nothing:
+                                            // the capability timeout must
+                                            // close the pane + resolve the
+                                            // default.
+                                            let _ = pane.next_key().await;
+                                            return;
+                                        }
+                                        let key = pane.next_key().await;
+                                        let code = key.map(|k| k.code);
+                                        pane.update(&PaneDescriptor {
+                                            title: Some("Example pane".into()),
+                                            lines: Some(vec![PaneLine {
+                                                text: format!(
+                                                    "key: {}",
+                                                    code.as_deref().unwrap_or_default()
+                                                ),
+                                            }]),
+                                            ..Default::default()
+                                        });
+                                        pane.done(json!(code));
+                                    })
+                                }),
+                                None,
+                            )
+                            .await;
+                        Some(result.unwrap_or(Value::Null))
+                    })
+                },
+            )
             .with_description("The `ui.custom` pane round-trip"),
         );
         // Command: boom — panics (the ADR 0006 fault boundary check).
         pi.register_command(Command::new(
             "boom",
-            |_args: String, _ctx: &ExtensionContext| {
+            |_args: String, _ctx: &ExtensionContext, _pi: &Pi| {
                 Box::pin(async move { panic!("example: intentional panic") })
             },
         ));
         // Shortcut: Ctrl+X.
-        pi.register_shortcut(Shortcut::new("Ctrl+X", |_ctx: &ExtensionContext| {
-            Box::pin(async {})
-        }));
+        pi.register_shortcut(Shortcut::new(
+            "Ctrl+X",
+            |_ctx: &ExtensionContext, _pi: &Pi| Box::pin(async {}),
+        ));
         // Provider: faketest — the scripted one-line echo stream
         // (provider streams cross as `provider_stream_*` calls).
         pi.register_provider(Provider::new(
@@ -252,6 +259,8 @@ impl Extension for Example {
     /// The `tool_call` decision: block calls flagged `dangerous`.
     fn on_tool_call(
         &self,
+        _pi: &Pi,
+
         event: &ToolCallEvent,
         _ctx: &ExtensionContext,
     ) -> Option<ToolCallEventResult> {

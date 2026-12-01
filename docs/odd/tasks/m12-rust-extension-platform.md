@@ -1587,3 +1587,60 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `0.0000000001s` (0.1 ns — `ms` `1.0000000000000001e-7
   milliseconds`, port `0 milliseconds`, integer-ns division drops the
   sub-ns fraction).
+- **L34** (2026-12-01): WP-1216 delivered — the `plan-mode` port (the
+  deep-API reference, 598 lines upstream) + the porting guide that
+  closes E1S4. Port: `core-ext/plan-mode` (cdylib+rlib; own `regex` dep
+  for the 36 destructive + 53 safe bash allowlist patterns — one
+  redirect pattern hand-written, the `regex` crate has no lookahead) —
+  the ONLY port exercising the full surface: `registerFlag("plan")` +
+  the cli's permissive extension-flag collection (`unknownFlags`
+  parity: unknown `--name[=value]` flags pass through instead of
+  erroring, resolved by a new `CoreExtHost::get_flag`), commands
+  `plan`/`todos`, shortcut `ctrl+alt+p`, the `tool_call` bash
+  allowlist block (the original's exact reason), the
+  `context_with_system` stale-plan filter (upstream `context` maps to
+  the core's live event), `before_agent_start` injection
+  (`[PLAN MODE ACTIVE]` / the execution context; the custom-triggered
+  run's `messageType: "custom"` skips it), `turn_end`/`agent_end`
+  `[DONE:n]` tracking + the `agent_end` select/editor dialogs (a
+  std-only `block_on` — the core's UI round-trip is a synchronous
+  vtable call), `getActiveTools`/`setActiveTools` — REAL in the core
+  for the first time (vtable → `Core.active_tools` → `merged_tool_defs`
+  filters the model's tool declarations; seeded at load from the
+  built-ins + MCP `direct` tools), `appendEntry` + the
+  session-entries resume-restore (the new `SessionStartEvent.entries`
+  seam, filled by the core from the session file at the fan-out; the
+  post-`plan-mode-execute` completion re-scan), `sendMessage`/
+  `sendUserMessage` (`customType`/`display`/`triggerTurn`/`deliverAs`
+  — the custom-triggered run: no user message, no `input` decision,
+  `messageType: "custom"`), `select`/`editor`/`notify`/`setStatus`/
+  `setWidget` (new `ExtensionUI::set_widget` — recorded in the TUI
+  event log, the documented no-widget-area delta; theme = identity).
+  Framework: every `Extension` handler + command/shortcut closure now
+  receives `&Pi` (upstream's factory-captured `pi` — plan-mode's
+  toggle/agent_end call pi actions from handlers), `send_message` +
+  `get_active_tools`/`set_active_tools` on `Pi`/`ExtensionTransport`
+  (all five earlier ports updated in-tree). Core: the
+  `custom_message` entry type (`append_custom_message`, joins the
+  transcript as `role: "custom"`, converted to a user message by
+  `convert_to_llm`), the cli extension-flag collection, the
+  `session_start` `entries` fan-out, and a wire fix the port exposed:
+  the core's stored tool-call form (`input`) now deserializes into the
+  wire `ToolCall` (`arguments` alias) and a filtered `context` result
+  is normalized back before the provider call (before WP-1216 no
+  core-ext subscribed to `context_with_system`, so the mismatch was
+  latent). Tests: the original's vitest matrices 1:1 (patterns + flow
+  units), `tests/host.rs` (three dlopen cycles: `--plan` flag flow,
+  resume re-scan, refine-editor path), real-core e2e ×3 in
+  `tests/core_ext.rs` (PM1 `--plan` flag + allowlist + the real
+  `set_active_tools` target, PM2 `--command plan` toggle, PM3
+  session-entries resume → `plan-complete` card persisted through the
+  real `send_message` host). A/B baseline: the unmodified original
+  through the sidecar (`plan_mode_command_end_to_end`) untouched.
+  Release: `plan-mode` is the SIXTH crate in the `core-ext/` payload
+  (build + stage loops, the sixth manifest entry, the smoke now
+  asserts all six load lines). Docs: the porting guide
+  (`docs/core-ext-porting-guide.md` — the per-extension mapping table,
+  the general recipe, the hard parts, the documented deltas; links all
+  six ports), README + architecture.md (six-crate payload), test
+  matrices. E1S4 COMPLETE (6/6 ports). CI pending at write-up.

@@ -38,7 +38,7 @@
 //!         ));
 //!     }
 //!
-//!     fn on_session_start(&self, _event: &SessionStartEvent, _ctx: &ExtensionContext) {
+//!     fn on_session_start(&self, _pi: &Pi, _event: &SessionStartEvent, _ctx: &ExtensionContext) {
 //!         eprintln!("hello: session started");
 //!     }
 //! }
@@ -74,9 +74,12 @@
 //!                 Ok(AgentToolResult::text(format!("Hello, {name}!")))
 //!             }),
 //!         ));
-//!         pi.register_command(Command::new("hello", |args: String, _ctx: &ExtensionContext| {
-//!             Box::pin(async move { Some(json!({ "args": args })) })
-//!         }));
+//!         pi.register_command(Command::new(
+//!             "hello",
+//!             |args: String, _ctx: &ExtensionContext, _pi: &Pi| {
+//!                 Box::pin(async move { Some(json!({ "args": args })) })
+//!             },
+//!         ));
 //!         pi.register_flag(Flag::new("greet", FlagKind::String).with_default(json!("world")));
 //!         pi.register_provider(Provider::new(
 //!             "faketest",
@@ -189,16 +192,31 @@ pub struct ExecResult {
     pub truncated: bool,
 }
 
-/// Options for [`Pi::send_user_message`] (upstream `sendUserMessage`
-/// options).
+/// Options for [`Pi::send_user_message`] / [`Pi::send_message`] (upstream
+/// `sendUserMessage` / `sendMessage` options — one options object for
+/// both, upstream style).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SendUserMessageOptions {
     /// How to queue the message while the agent is streaming.
-    /// `"steer"` | `"followUp"`.
+    /// `"steer"` | `"followUp"` | `"nextTurn"`.
     pub deliver_as: Option<String>,
     /// Dispatch extension commands and expand skill commands / prompt
     /// templates.
     pub expand_prompt_templates: Option<bool>,
+    /// Upstream `triggerTurn`: dispatch the message immediately as a new
+    /// agent run (the core enqueues a custom-triggered run — the
+    /// `before_agent_start` of that run carries
+    /// `messageType: "custom"` + the message, so a handler that gates on
+    /// `messageType === "user"` skips it — plan-mode's execute path).
+    pub trigger_turn: Option<bool>,
+    /// Upstream `customType`: persist the message as a `custom_message`
+    /// (it participates in the LLM context of later runs; the core fills
+    /// the entry id/parentId/timestamp). `None` = a plain user message.
+    pub custom_type: Option<String>,
+    /// Upstream `display` (custom messages): render the card in the UI
+    /// transcript (the `message_start`/`message_end` stream); the
+    /// default `true` is the upstream custom-message default.
+    pub display: Option<bool>,
 }
 
 /// The runtime hook behind [`Pi`]'s actions and the tool's nested
@@ -240,6 +258,26 @@ pub trait ExtensionTransport: Send + Sync {
     /// no CLI occurrence (the registered default applies).
     fn cli_flag(&self, _name: &str) -> Option<Option<Value>> {
         None
+    }
+    /// `pi.getActiveTools` — the currently active tool names (the core
+    /// target's seed + the extension's own `setActiveTools` calls).
+    /// Default: empty (the user process target has no core-level active
+    /// set — v6 wire carries none).
+    fn get_active_tools(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// `pi.setActiveTools` — replace the active tool set (the core
+    /// target crosses it as the vtable call; the host filters the model's
+    /// tool declarations by the set). Default: no-op (v1 reserved slot).
+    fn set_active_tools(&self, _names: &[String]) {}
+    /// `pi.sendMessage` — send a message WITHOUT necessarily triggering
+    /// a turn: with `custom_type` the core persists a custom message
+    /// (delivered to the conversation of later runs; `trigger_turn`
+    /// additionally runs the agent on it), without it a plain user
+    /// message (same as [`Self::send_user_message`]). The default maps
+    /// to `send_user_message` (the user process target's surface).
+    fn send_message(&self, content: MessageContent, options: SendUserMessageOptions) {
+        self.send_user_message(content, Some(options))
     }
     /// `ctx.ui` — the target's UI surface ([`NullUi`] headless).
     fn ui(&self) -> Arc<dyn ExtensionUI>;
@@ -444,6 +482,27 @@ impl Pi {
         self.transport.send_user_message(content, options);
     }
 
+    /// `pi.sendMessage` — upstream `sendMessage` (the message + options
+    /// variant of `sendUserMessage`: a `custom_type` message persists as
+    /// a custom message delivered to later runs' context, and
+    /// `trigger_turn` additionally runs the agent on it).
+    pub fn send_message(&self, content: MessageContent, options: SendUserMessageOptions) {
+        self.transport.send_message(content, options);
+    }
+
+    /// `pi.getActiveTools` — the currently active tool names.
+    #[must_use]
+    pub fn get_active_tools(&self) -> Vec<String> {
+        self.transport.get_active_tools()
+    }
+
+    /// `pi.setActiveTools` — replace the active tool set (the core
+    /// filters the model's tool declarations by it; names the core
+    /// doesn't know are kept in the set, dropped from the declarations).
+    pub fn set_active_tools(&self, names: &[String]) {
+        self.transport.set_active_tools(names);
+    }
+
     /// `pi.appendEntry` — custom entry for state persistence (not sent
     /// to the LLM).
     pub fn append_entry(&self, custom_type: &str, data: Value) {
@@ -585,28 +644,65 @@ pub trait Extension: Send + Sync {
     // Fire-and-forget events
     // ------------------------------------------------------------------
 
-    fn on_session_start(&self, _event: &SessionStartEvent, _ctx: &ExtensionContext) {}
-    fn on_session_info_changed(&self, _event: &SessionInfoChanged, _ctx: &ExtensionContext) {}
-    fn on_session_compact(&self, _event: &SessionCompactEvent, _ctx: &ExtensionContext) {}
+    /// Every handler receives the `pi` object (`&Pi`) — the Rust analog
+    /// of upstream's factory-captured `pi`: a handler may call any `pi`
+    /// action (plan-mode's `agent_end` does `sendMessage`).
+    fn on_session_start(&self, _pi: &Pi, _event: &SessionStartEvent, _ctx: &ExtensionContext) {}
+    fn on_session_info_changed(
+        &self,
+
+        _pi: &Pi,
+        _event: &SessionInfoChanged,
+        _ctx: &ExtensionContext,
+    ) {
+    }
+    fn on_session_compact(&self, _pi: &Pi, _event: &SessionCompactEvent, _ctx: &ExtensionContext) {}
     fn on_session_compact_failed(
         &self,
+
+        _pi: &Pi,
         _event: &SessionCompactFailedEvent,
         _ctx: &ExtensionContext,
     ) {
     }
-    fn on_session_shutdown(&self, _event: &SessionShutdownEvent, _ctx: &ExtensionContext) {}
-    fn on_agent_start(&self, _event: &crate::wire::AgentStartEvent, _ctx: &ExtensionContext) {}
-    fn on_agent_end(&self, _event: &crate::wire::AgentEndEvent, _ctx: &ExtensionContext) {}
-    fn on_turn_start(&self, _event: &TurnStartEvent, _ctx: &ExtensionContext) {}
-    fn on_turn_end(&self, _event: &TurnEndEvent, _ctx: &ExtensionContext) {}
-    fn on_message_start(&self, _event: &MessageStartEvent, _ctx: &ExtensionContext) {}
-    fn on_message_update(&self, _event: &MessageUpdateEvent, _ctx: &ExtensionContext) {}
-    fn on_message_end(&self, _event: &MessageEndEvent, _ctx: &ExtensionContext) {}
-    fn on_model_select(&self, _event: &ModelSelectEvent, _ctx: &ExtensionContext) {}
-    fn on_thinking_level_select(&self, _event: &ThinkingLevelSelectEvent, _ctx: &ExtensionContext) {
+    fn on_session_shutdown(
+        &self,
+        _pi: &Pi,
+        _event: &SessionShutdownEvent,
+        _ctx: &ExtensionContext,
+    ) {
+    }
+    fn on_agent_start(
+        &self,
+        _pi: &Pi,
+        _event: &crate::wire::AgentStartEvent,
+        _ctx: &ExtensionContext,
+    ) {
+    }
+    fn on_agent_end(&self, _pi: &Pi, _event: &crate::wire::AgentEndEvent, _ctx: &ExtensionContext) {
+    }
+    fn on_turn_start(&self, _pi: &Pi, _event: &TurnStartEvent, _ctx: &ExtensionContext) {}
+    fn on_turn_end(&self, _pi: &Pi, _event: &TurnEndEvent, _ctx: &ExtensionContext) {}
+    fn on_message_start(&self, _pi: &Pi, _event: &MessageStartEvent, _ctx: &ExtensionContext) {}
+    fn on_message_update(&self, _pi: &Pi, _event: &MessageUpdateEvent, _ctx: &ExtensionContext) {}
+    fn on_message_end(&self, _pi: &Pi, _event: &MessageEndEvent, _ctx: &ExtensionContext) {}
+    fn on_model_select(&self, _pi: &Pi, _event: &ModelSelectEvent, _ctx: &ExtensionContext) {}
+    fn on_thinking_level_select(
+        &self,
+
+        _pi: &Pi,
+        _event: &ThinkingLevelSelectEvent,
+        _ctx: &ExtensionContext,
+    ) {
     }
     /// The core's MCP set changed (configured + extension-registered).
-    fn on_mcp_servers_change(&self, _event: &McpServersChangeEvent, _ctx: &ExtensionContext) {}
+    fn on_mcp_servers_change(
+        &self,
+        _pi: &Pi,
+        _event: &McpServersChangeEvent,
+        _ctx: &ExtensionContext,
+    ) {
+    }
 
     // ------------------------------------------------------------------
     // Decision events
@@ -615,6 +711,8 @@ pub trait Extension: Send + Sync {
     /// Block / annotate the prompt before a run starts.
     fn on_before_agent_start(
         &self,
+
+        _pi: &Pi,
         _event: &BeforeAgentStartEvent,
         _ctx: &ExtensionContext,
     ) -> Option<BeforeAgentStartResult> {
@@ -624,6 +722,8 @@ pub trait Extension: Send + Sync {
     /// `null`).
     fn on_context(
         &self,
+
+        _pi: &Pi,
         _event: &ContextEvent,
         _ctx: &ExtensionContext,
     ) -> Option<Vec<AgentMessage>> {
@@ -632,6 +732,8 @@ pub trait Extension: Send + Sync {
     /// Filter the full transcript (the result is used as-is).
     fn on_context_with_system(
         &self,
+
+        _pi: &Pi,
         _event: &ContextWithSystemEvent,
         _ctx: &ExtensionContext,
     ) -> Option<Vec<AgentMessage>> {
@@ -640,6 +742,8 @@ pub trait Extension: Send + Sync {
     /// Block or mutate a tool call's input before execution.
     fn on_tool_call(
         &self,
+
+        _pi: &Pi,
         _event: &ToolCallEvent,
         _ctx: &ExtensionContext,
     ) -> Option<ToolCallEventResult> {
@@ -648,18 +752,27 @@ pub trait Extension: Send + Sync {
     /// Mutate a tool result after execution.
     fn on_tool_result(
         &self,
+
+        _pi: &Pi,
         _event: &ToolResultEvent,
         _ctx: &ExtensionContext,
     ) -> Option<ToolResultEventResult> {
         None
     }
     /// Transform / handle user input before agent processing.
-    fn on_input(&self, _event: &InputEvent, _ctx: &ExtensionContext) -> Option<InputEventResult> {
+    fn on_input(
+        &self,
+        _pi: &Pi,
+        _event: &InputEvent,
+        _ctx: &ExtensionContext,
+    ) -> Option<InputEventResult> {
         None
     }
     /// Handle a user-run bash command.
     fn on_user_bash(
         &self,
+
+        _pi: &Pi,
         _event: &UserBashEvent,
         _ctx: &ExtensionContext,
     ) -> Option<UserBashEventResult> {
@@ -668,6 +781,8 @@ pub trait Extension: Send + Sync {
     /// Cancel compaction or supply the summary.
     fn on_session_before_compact(
         &self,
+
+        _pi: &Pi,
         _event: &SessionBeforeCompactEvent,
         _ctx: &ExtensionContext,
     ) -> Option<SessionBeforeCompactResult> {
@@ -836,6 +951,7 @@ mod tests {
     fn handler_defaults() {
         let ext = Bare;
         let ctx = ExtensionContext::default();
+        let pi = Pi::new(ctx.clone(), Box::new(NullTransport));
         let tc = crate::wire::ToolCallEvent {
             kind: "tool_call".into(),
             tool_call_id: "t1".into(),
@@ -843,9 +959,10 @@ mod tests {
             tool_name: "bash".into(),
             input: json!({}),
         };
-        assert_eq!(ext.on_tool_call(&tc, &ctx), None);
+        assert_eq!(ext.on_tool_call(&pi, &tc, &ctx), None);
         assert_eq!(
             ext.on_input(
+                &pi,
                 &crate::wire::InputEvent {
                     kind: "input".into(),
                     text: "x".into(),
@@ -865,6 +982,7 @@ mod tests {
     impl Extension for Blocking {
         fn on_tool_call(
             &self,
+            _pi: &Pi,
             event: &ToolCallEvent,
             _ctx: &ExtensionContext,
         ) -> Option<ToolCallEventResult> {
@@ -875,7 +993,7 @@ mod tests {
                 terminate: None,
             })
         }
-        fn on_session_start(&self, _event: &SessionStartEvent, _ctx: &ExtensionContext) {
+        fn on_session_start(&self, _pi: &Pi, _event: &SessionStartEvent, _ctx: &ExtensionContext) {
             self.seen.store(true, Ordering::SeqCst);
         }
     }
@@ -887,6 +1005,7 @@ mod tests {
             seen: Arc::clone(&seen),
         };
         let ctx = ExtensionContext::default();
+        let pi = Pi::new(ctx.clone(), Box::new(NullTransport));
 
         let tc = ToolCallEvent {
             kind: "tool_call".into(),
@@ -895,7 +1014,7 @@ mod tests {
             tool_name: "write".into(),
             input: json!({}),
         };
-        let r = ext.on_tool_call(&tc, &ctx).unwrap();
+        let r = ext.on_tool_call(&pi, &tc, &ctx).unwrap();
         assert_eq!(r.block, Some(true));
         assert_eq!(r.reason.as_deref(), Some("gated"));
 
@@ -903,13 +1022,15 @@ mod tests {
             tool_name: "read".into(),
             ..tc
         };
-        assert_eq!(ext.on_tool_call(&other, &ctx), None);
+        assert_eq!(ext.on_tool_call(&pi, &other, &ctx), None);
 
         ext.on_session_start(
+            &pi,
             &SessionStartEvent {
                 kind: "session_start".into(),
                 reason: None,
                 previous_session_file: None,
+                entries: None,
             },
             &ctx,
         );
@@ -917,7 +1038,7 @@ mod tests {
     }
 
     fn command(name: &str) -> Command {
-        Command::new(name, |_args: String, _ctx: &ExtensionContext| {
+        Command::new(name, |_args: String, _ctx: &ExtensionContext, _pi: &Pi| {
             Box::pin(async { None })
         })
     }
@@ -943,15 +1064,18 @@ mod tests {
     #[test]
     fn shortcut_registration_replaces_same_key() {
         let mut pi = Pi::new(ExtensionContext::default(), Box::new(NullTransport));
-        pi.register_shortcut(Shortcut::new("ctrl+g", |_ctx: &ExtensionContext| {
-            Box::pin(async {})
-        }));
-        pi.register_shortcut(Shortcut::new("ctrl+g", |_ctx: &ExtensionContext| {
-            Box::pin(async {})
-        }));
-        pi.register_shortcut(Shortcut::new("ctrl+h", |_ctx: &ExtensionContext| {
-            Box::pin(async {})
-        }));
+        pi.register_shortcut(Shortcut::new(
+            "ctrl+g",
+            |_ctx: &ExtensionContext, _pi: &Pi| Box::pin(async {}),
+        ));
+        pi.register_shortcut(Shortcut::new(
+            "ctrl+g",
+            |_ctx: &ExtensionContext, _pi: &Pi| Box::pin(async {}),
+        ));
+        pi.register_shortcut(Shortcut::new(
+            "ctrl+h",
+            |_ctx: &ExtensionContext, _pi: &Pi| Box::pin(async {}),
+        ));
         assert_eq!(pi.shortcuts().len(), 2);
         assert_eq!(pi.shortcuts()[0].key, "ctrl+g");
         assert_eq!(pi.shortcuts()[1].key, "ctrl+h");

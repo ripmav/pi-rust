@@ -310,11 +310,11 @@ One packed payload per target: the stripped binary + `sidecar/` + `upstream/`
 (the pinned, built tree; the package layout is documented in the [release
 workflow](https://github.com/ripmav/pi-rust/blob/main/.github/workflows/release.yml));
 `install.sh` unpacks it. Since WP-1210 the payload also carries `core-ext/`
-for every **non-musl** target (the packed core extensions — `hello` today,
-the other five ports as they land — + the generated `manifest.json`;
+for every **non-musl** target (the packed core extensions — all six ports,
+`hello` → `plan-mode` — + the generated `manifest.json`;
 [ADR 0005](./adr/0005-bridge-matrix-ports-as-core-extensions.md) +
 [ADR 0006](./adr/0006-core-extensions-load-in-process-as-so.md)); the
-release smoke run asserts the `core extension hello loaded` line (musl
+release smoke run asserts the six `core extension … loaded` lines (musl
 artifacts ship without `core-ext/`, D18), and CI `dlopen`s the core
 libraries in a host process (`pi-ext` host suite + the example's CI
 dlopen gate) before release.

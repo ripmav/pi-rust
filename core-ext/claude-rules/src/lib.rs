@@ -63,7 +63,7 @@
 
 use pi_ext::core::{PiCoreApi, PI_EXT_CORE_API_VERSION};
 use pi_ext::pi::{
-    BeforeAgentStartEvent, BeforeAgentStartResult, Extension, ExtensionContext, NotifyKind,
+    BeforeAgentStartEvent, BeforeAgentStartResult, Extension, ExtensionContext, NotifyKind, Pi,
     SessionStartEvent,
 };
 use std::path::Path;
@@ -106,7 +106,7 @@ impl Extension for ClaudeRules {
         vec!["session_start", "before_agent_start"]
     }
 
-    fn on_session_start(&self, _event: &SessionStartEvent, ctx: &ExtensionContext) {
+    fn on_session_start(&self, _pi: &Pi, _event: &SessionStartEvent, ctx: &ExtensionContext) {
         // The original: `path.join(ctx.cwd, ".claude", "rules")`,
         // rescanned unconditionally on every session start.
         let rules_dir = Path::new(&ctx.cwd).join(".claude").join("rules");
@@ -123,6 +123,8 @@ impl Extension for ClaudeRules {
 
     fn on_before_agent_start(
         &self,
+        _pi: &Pi,
+
         event: &BeforeAgentStartEvent,
         _ctx: &ExtensionContext,
     ) -> Option<BeforeAgentStartResult> {
@@ -217,6 +219,15 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
 
+    /// A `pi` for the direct handler calls (the `NullTransport` no-op
+    /// stand-in — the handlers under test take no `pi` action).
+    fn test_pi() -> Pi {
+        Pi::new(
+            ExtensionContext::default(),
+            Box::new(pi_ext::pi::NullTransport),
+        )
+    }
+
     fn tmp_proj(tag: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("pi-rust-claude-rules-{tag}-{}", std::process::id()));
@@ -242,6 +253,7 @@ mod tests {
             kind: "session_start".into(),
             reason: None,
             previous_session_file: None,
+            entries: None,
         }
     }
 
@@ -419,7 +431,7 @@ mod tests {
         // The single file (the original T5 fixture):
         *ext.rule_files.lock().unwrap() = vec!["testing.md".to_string()];
         let r = ext
-            .on_before_agent_start(&event, &ctx_for("/tmp", ui.clone()))
+            .on_before_agent_start(&test_pi(), &event, &ctx_for("/tmp", ui.clone()))
             .expect("rules must inject");
         assert_eq!(
             r,
@@ -438,7 +450,7 @@ mod tests {
         *ext.rule_files.lock().unwrap() =
             vec!["api.md".to_string(), "frontend/style.md".to_string()];
         let r = ext
-            .on_before_agent_start(&event, &ctx_for("/tmp", ui.clone()))
+            .on_before_agent_start(&test_pi(), &event, &ctx_for("/tmp", ui.clone()))
             .unwrap();
         assert_eq!(
             r.system_prompt.as_deref(),
@@ -451,7 +463,7 @@ mod tests {
         // sends one): the section alone, no `undefined` artifact.
         let no_base = before_agent_start_event(None);
         let r = ext
-            .on_before_agent_start(&no_base, &ctx_for("/tmp", ui))
+            .on_before_agent_start(&test_pi(), &no_base, &ctx_for("/tmp", ui))
             .unwrap();
         assert!(r
             .system_prompt
@@ -467,7 +479,11 @@ mod tests {
         let ui = RecUi::new();
         let ext = ClaudeRules::default();
         assert_eq!(
-            ext.on_before_agent_start(&before_agent_start_event(Some("B")), &ctx_for("/tmp", ui)),
+            ext.on_before_agent_start(
+                &test_pi(),
+                &before_agent_start_event(Some("B")),
+                &ctx_for("/tmp", ui)
+            ),
             None
         );
     }
@@ -488,7 +504,11 @@ mod tests {
         let cwd = proj.to_str().unwrap();
 
         // The scan finds one rule: the exact notify + the state.
-        ext.on_session_start(&session_start_event(), &ctx_for(cwd, ui.clone()));
+        ext.on_session_start(
+            &test_pi(),
+            &session_start_event(),
+            &ctx_for(cwd, ui.clone()),
+        );
         {
             let calls = ui.notifies.lock().unwrap();
             assert_eq!(calls.len(), 1, "exactly one notify for a non-empty scan");
@@ -497,7 +517,7 @@ mod tests {
         }
         let event = before_agent_start_event(Some("B"));
         let r = ext
-            .on_before_agent_start(&event, &ctx_for(cwd, ui.clone()))
+            .on_before_agent_start(&test_pi(), &event, &ctx_for(cwd, ui.clone()))
             .expect("the scanned rule must be injected");
         assert!(r
             .system_prompt
@@ -509,14 +529,18 @@ mod tests {
         // no injection.
         let empty = tmp_proj("carry-empty");
         let empty_cwd = empty.to_str().unwrap();
-        ext.on_session_start(&session_start_event(), &ctx_for(empty_cwd, ui.clone()));
+        ext.on_session_start(
+            &test_pi(),
+            &session_start_event(),
+            &ctx_for(empty_cwd, ui.clone()),
+        );
         assert_eq!(
             ui.notifies.lock().unwrap().len(),
             1,
             "no notify for the empty rescan"
         );
         assert_eq!(
-            ext.on_before_agent_start(&event, &ctx_for(empty_cwd, ui)),
+            ext.on_before_agent_start(&test_pi(), &event, &ctx_for(empty_cwd, ui)),
             None
         );
 

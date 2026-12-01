@@ -147,6 +147,7 @@ pub(crate) fn dispatch_event(
     rtype: &str,
     v: &Value,
     ext: &dyn Extension,
+    pi: &Pi,
     ctx: &ExtensionContext,
     subscribed: &dyn Fn(&str) -> bool,
     report: &dyn Fn(&str, &str),
@@ -156,91 +157,91 @@ pub(crate) fn dispatch_event(
         "session_start" => {
             if let Ok(ev) = event_of::<SessionStartEvent>(v) {
                 if subscribed("session_start") {
-                    ext.on_session_start(&ev, ctx);
+                    ext.on_session_start(pi, &ev, ctx);
                 }
             }
         }
         "agent_start" => {
             if let Ok(ev) = event_of::<AgentStartEvent>(v) {
                 if subscribed("agent_start") {
-                    ext.on_agent_start(&ev, ctx);
+                    ext.on_agent_start(pi, &ev, ctx);
                 }
             }
         }
         "agent_end" => {
             if let Ok(ev) = event_of::<AgentEndEvent>(v) {
                 if subscribed("agent_end") {
-                    ext.on_agent_end(&ev, ctx);
+                    ext.on_agent_end(pi, &ev, ctx);
                 }
             }
         }
         "turn_start" => {
             if let Ok(ev) = event_of::<TurnStartEvent>(v) {
                 if subscribed("turn_start") {
-                    ext.on_turn_start(&ev, ctx);
+                    ext.on_turn_start(pi, &ev, ctx);
                 }
             }
         }
         "turn_end" => {
             if let Ok(ev) = event_of::<TurnEndEvent>(v) {
                 if subscribed("turn_end") {
-                    ext.on_turn_end(&ev, ctx);
+                    ext.on_turn_end(pi, &ev, ctx);
                 }
             }
         }
         "message_start" => {
             if let Ok(ev) = event_of::<MessageStartEvent>(v) {
                 if subscribed("message_start") {
-                    ext.on_message_start(&ev, ctx);
+                    ext.on_message_start(pi, &ev, ctx);
                 }
             }
         }
         "message_update" => {
             if let Ok(ev) = event_of::<MessageUpdateEvent>(v) {
                 if subscribed("message_update") {
-                    ext.on_message_update(&ev, ctx);
+                    ext.on_message_update(pi, &ev, ctx);
                 }
             }
         }
         "message_end" => {
             if let Ok(ev) = event_of::<MessageEndEvent>(v) {
                 if subscribed("message_end") {
-                    ext.on_message_end(&ev, ctx);
+                    ext.on_message_end(pi, &ev, ctx);
                 }
             }
         }
         "session_compact" => {
             if let Ok(ev) = event_of::<SessionCompactEvent>(v) {
                 if subscribed("session_compact") {
-                    ext.on_session_compact(&ev, ctx);
+                    ext.on_session_compact(pi, &ev, ctx);
                 }
             }
         }
         "session_compact_failed" => {
             if let Ok(ev) = event_of::<SessionCompactFailedEvent>(v) {
                 if subscribed("session_compact_failed") {
-                    ext.on_session_compact_failed(&ev, ctx);
+                    ext.on_session_compact_failed(pi, &ev, ctx);
                 }
             }
         }
         "mcp_servers_change" => {
             if let Ok(ev) = event_of::<McpServersChangeEvent>(v) {
                 if subscribed("mcp_servers_change") {
-                    ext.on_mcp_servers_change(&ev, ctx);
+                    ext.on_mcp_servers_change(pi, &ev, ctx);
                 }
             }
         }
         "session_shutdown" => {
             if let Ok(ev) = event_of::<SessionShutdownEvent>(v) {
                 if subscribed("session_shutdown") {
-                    ext.on_session_shutdown(&ev, ctx);
+                    ext.on_session_shutdown(pi, &ev, ctx);
                 }
             }
         }
         "set_model" => {
             if let Ok(ev) = event_of::<ModelSelectEvent>(v) {
                 if subscribed("set_model") {
-                    ext.on_model_select(&ev, ctx);
+                    ext.on_model_select(pi, &ev, ctx);
                 }
                 // The view tracks the selection regardless of
                 // subscriptions.
@@ -256,7 +257,7 @@ pub(crate) fn dispatch_event(
         "set_thinking_level" => {
             if let Ok(ev) = event_of::<ThinkingLevelSelectEvent>(v) {
                 if subscribed("set_thinking_level") {
-                    ext.on_thinking_level_select(&ev, ctx);
+                    ext.on_thinking_level_select(pi, &ev, ctx);
                 }
                 return (
                     EventOutcome::FireAndForget,
@@ -293,7 +294,7 @@ pub(crate) fn dispatch_event(
                             .get("systemPromptOptions")
                             .cloned()
                             .and_then(|o| serde_json::from_value(o).ok());
-                        match ext.on_before_agent_start(&ev, ctx) {
+                        match ext.on_before_agent_start(pi, &ev, ctx) {
                             Some(r) => serde_json::to_value(r).unwrap(),
                             // No additions, no prompt change: the empty
                             // object (sidecar shape).
@@ -314,7 +315,7 @@ pub(crate) fn dispatch_event(
             let data = if subscribed("tool_call") {
                 match event_of::<ToolCallEvent>(v) {
                     Ok(ev) => {
-                        let r = ext.on_tool_call(&ev, ctx);
+                        let r = ext.on_tool_call(pi, &ev, ctx);
                         // The response carries the final input (the
                         // Rust handler cannot mutate it, so it is
                         // always echoed back unchanged).
@@ -333,7 +334,7 @@ pub(crate) fn dispatch_event(
         "tool_result" => {
             let data = if subscribed("tool_result") {
                 match event_of::<ToolResultEvent>(v) {
-                    Ok(ev) => serde_json::to_value(ext.on_tool_result(&ev, ctx)).unwrap(),
+                    Ok(ev) => serde_json::to_value(ext.on_tool_result(pi, &ev, ctx)).unwrap(),
                     Err(e) => {
                         report("tool_result", &malformed_payload(&e));
                         Value::Null
@@ -368,6 +369,7 @@ pub(crate) fn dispatch_event(
                             .cloned()
                             .collect();
                         if let Some(returned) = ext.on_context(
+                            pi,
                             &ContextEvent {
                                 kind: "context".into(),
                                 messages: visible.clone(),
@@ -390,6 +392,7 @@ pub(crate) fn dispatch_event(
                     // as-is.
                     if subscribed("context_with_system") {
                         if let Some(new_msgs) = ext.on_context_with_system(
+                            pi,
                             &ContextWithSystemEvent {
                                 kind: "context_with_system".into(),
                                 messages: current.clone(),
@@ -411,7 +414,7 @@ pub(crate) fn dispatch_event(
         "input" => {
             let data = if subscribed("input") {
                 match event_of::<InputEvent>(v) {
-                    Ok(ev) => match ext.on_input(&ev, ctx) {
+                    Ok(ev) => match ext.on_input(pi, &ev, ctx) {
                         Some(r) => serde_json::to_value(r).unwrap(),
                         None => json!({ "action": "continue" }),
                     },
@@ -428,7 +431,7 @@ pub(crate) fn dispatch_event(
         "user_bash" => {
             let data = if subscribed("user_bash") {
                 match event_of::<UserBashEvent>(v) {
-                    Ok(ev) => serde_json::to_value(ext.on_user_bash(&ev, ctx)).unwrap(),
+                    Ok(ev) => serde_json::to_value(ext.on_user_bash(pi, &ev, ctx)).unwrap(),
                     Err(e) => {
                         report("user_bash", &malformed_payload(&e));
                         Value::Null
@@ -443,7 +446,7 @@ pub(crate) fn dispatch_event(
             let data = if subscribed("session_before_compact") {
                 match event_of::<SessionBeforeCompactEvent>(v) {
                     Ok(ev) => {
-                        serde_json::to_value(ext.on_session_before_compact(&ev, ctx)).unwrap()
+                        serde_json::to_value(ext.on_session_before_compact(pi, &ev, ctx)).unwrap()
                     }
                     Err(e) => {
                         report("session_before_compact", &malformed_payload(&e));
@@ -472,7 +475,7 @@ pub(crate) async fn run_registered_command(
 ) -> Result<Option<Value>, String> {
     match pi.commands().iter().find(|c| c.name == name) {
         None => Err(format!("Unknown command: {name}")),
-        Some(c) => Ok((c.handler)(args.to_string(), ctx).await),
+        Some(c) => Ok((c.handler)(args.to_string(), ctx, pi).await),
     }
 }
 
@@ -491,7 +494,7 @@ pub(crate) async fn run_registered_shortcut(
     {
         None => Err(format!("No extension shortcut for key: {key}")),
         Some(s) => {
-            (s.handler)(ctx).await;
+            (s.handler)(ctx, pi).await;
             Ok(())
         }
     }

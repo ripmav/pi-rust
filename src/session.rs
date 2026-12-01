@@ -90,6 +90,30 @@ impl Inner {
         );
     }
 
+    /// WP-1216: the upstream `custom_message` entry (extension custom
+    /// message) — entry-level `customType`/`content`/`display`
+    /// (the `CustomMessageEntry` shape), joined into the in-memory
+    /// transcript as a `role: "custom"` message (it flows into
+    /// `build_conversation` + `convert_to_llm` and the `agent_end`
+    /// `messages`).
+    fn append_custom_message(
+        &mut self,
+        custom_type: &str,
+        content: Vec<Value>,
+        display: bool,
+    ) -> String {
+        let id = new_entry_id();
+        let ts = now_iso();
+        let msg = json!({"role":"custom","customType":custom_type,"content":content,
+            "display":display,"timestamp":ts});
+        self.push(
+            json!({"type":"custom_message","id":id,"parentId":self.leaf_id,
+            "timestamp":ts,"customType":custom_type,"content":content,"display":display}),
+        );
+        self.messages.push(msg);
+        id
+    }
+
     fn set_name(&mut self, name: Option<String>) {
         if name.as_deref() == self.name.as_deref() {
             return;
@@ -1003,6 +1027,25 @@ impl Session {
     /// Persists a sidecar `session_append_entry` payload as a `custom` entry.
     pub fn append_entry(&self, entry: Value) {
         self.inner.lock().unwrap().append_entry(entry);
+    }
+
+    /// WP-1216: persist an extension custom message (upstream
+    /// `sendMessage`/`sendUserMessage` with `customType`) as a
+    /// `custom_message` entry (the upstream shape: entry-level
+    /// `customType`/`content`/`display`) and join the transcript as a
+    /// `role: "custom"` message — it participates in the LLM context of
+    /// later runs (`convert_to_llm` turns it into a user message) and in
+    /// the `agent_end` `messages` of the runs that follow.
+    pub fn append_custom_message(
+        &self,
+        custom_type: &str,
+        content: Vec<Value>,
+        display: bool,
+    ) -> String {
+        self.inner
+            .lock()
+            .unwrap()
+            .append_custom_message(custom_type, content, display)
     }
 
     pub fn set_name(&self, name: Option<String>) {

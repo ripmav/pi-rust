@@ -65,6 +65,7 @@ static GATE_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static RULES_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CUSTOMIZER_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static DEPS_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PLAN_MODE_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Build the real `hello` cdylib (dev profile — the same build the test
 /// harness uses) and pack it into a `core-ext/`-layout dir. Returns the
@@ -106,6 +107,16 @@ fn packed_customizer(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBu
 /// untouched).
 fn packed_deps(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
     packed_ext("with-deps", &DEPS_BUILD_LOCK, tmp, sha_override, api)
+}
+
+/// WP-1216: the real `plan-mode` cdylib, packed the same way (its own
+/// build lock — see the lock comment above). The deep-API reference
+/// port (the only one exercising the full surface: flag, commands,
+/// shortcut, tool decisions, context filtering, before_agent_start,
+/// turn/agent tracking, get/setActiveTools, appendEntry +
+/// resume-restore, sendMessage/sendUserMessage, the dialog UI).
+fn packed_plan_mode(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
+    packed_ext("plan-mode", &PLAN_MODE_BUILD_LOCK, tmp, sha_override, api)
 }
 
 /// Build the real core-extension cdylib for `pkg` (dev profile — the
@@ -852,5 +863,251 @@ fn with_deps_parse_duration_in_the_real_core() {
         results[1].0
     );
     assert!(results[1].1, "the invalid call must be an error toolResult");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// =====================================================================
+// WP-1216: the plan-mode e2e in the real core — the deep-API reference
+// port through the real host: the `--plan` flag (the cli's
+// permissive extension-flag collection → `get_flag`), the bash
+// allowlist block, the REAL `set_active_tools` target (the core's
+// `merged_tool_defs` filters by the extension's active set), the
+// `--command plan` toggle (the real command dispatch), and the
+// session-entries resume-restore (the pre-seeded session file →
+// the re-scan → the `plan-complete` card persisted through
+// `send_message`).
+// =====================================================================
+
+/// The session's entries of a type (`custom` / `custom_message` /
+/// `message`), in file order.
+fn session_entries_of(session: &Path, entry_type: &str) -> Vec<Value> {
+    let raw = std::fs::read_to_string(session).unwrap_or_default();
+    raw.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some(entry_type))
+        .collect()
+}
+
+/// PM1 (WP-1216): the `--plan` flag in the REAL core — the cli collects
+/// the unknown flag (upstream `unknownFlags` parity), the core-ext's
+/// `get_flag` resolves it, plan mode is ON for the run: the bash
+/// allowlist blocks the destructive command (the victim is untouched)
+/// and the safe one runs, and the `set_active_tools` host target fires
+/// with the plan-mode tool set (the real wiring the WP required).
+#[test]
+fn plan_mode_flag_e2e_in_the_real_core() {
+    let tmp = tmp_dir("pm-flag");
+    let dir = packed_plan_mode(&tmp, None, 1);
+    let victim = tmp.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("marker"), "do not delete").unwrap();
+    let scenario = json!({
+        "user_messages": ["clean up"],
+        "model_scripts": [[
+            { "tool_call": { "name": "bash", "input": { "command": format!("rm -rf {}", victim.display().to_string().replace('\\', "/")) } } },
+            { "tool_call": { "name": "bash", "input": { "command": "echo plan-ok" } } },
+            { "text": "done" }
+        ]]
+    });
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[], &["--plan"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    // Startup report: the real cdylib loaded through the manifest gate.
+    assert!(
+        stderr.contains("core extension plan-mode loaded: 0 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    // The REAL `set_active_tools` target: the plan-mode tool set from
+    // the seed's actives (the built-ins minus the write tools, in the
+    // core's built-in order, + the plan tools) — the core's host logs
+    // the set it applied.
+    assert!(
+        stderr.contains(r#"core-ext plan-mode set the active tools: ["bash", "read", "grep", "find", "ls", "questionnaire"]"#),
+        "the plan-mode tool set must reach the core's host: {stderr}"
+    );
+    // NOT executed: the blocked `rm -rf` never ran.
+    assert!(
+        victim.join("marker").exists(),
+        "the blocked bash command must not execute"
+    );
+    // The allowlist: the destructive call blocked with the original's
+    // exact reason, the safe call ran for real.
+    let results = tool_results(&tmp.join("session.jsonl"), "bash");
+    assert_eq!(
+        results.len(),
+        2,
+        "both bash calls recorded; stderr: {stderr}"
+    );
+    assert!(
+        results[0].0[0].starts_with("Blocked by extension: Plan mode: command blocked (not allowlisted). Use /plan to disable plan mode first."),
+        "the original's exact block reason: {:?}",
+        results[0].0
+    );
+    assert!(results[0].1, "a blocked call is an error toolResult");
+    assert!(
+        results[1].0.iter().any(|t| t.contains("plan-ok")),
+        "the safe command must execute for real: {:?}",
+        results[1].0
+    );
+    assert!(!results[1].1, "the safe command must not be an error");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// PM2 (WP-1216): the `--command plan` toggle in the REAL core — the
+/// command dispatch reaches the core-ext's registered `plan` command
+/// (the headless cli runs it before the scenario), plan mode is ON for
+/// the run, the allowlist blocks. No `--plan` flag: the ONLY way into
+/// plan mode here is the command (the toggle's `setActiveTools` +
+/// `appendEntry` both fire through the real host).
+#[test]
+fn plan_mode_command_e2e_in_the_real_core() {
+    let tmp = tmp_dir("pm-cmd");
+    let dir = packed_plan_mode(&tmp, None, 1);
+    let victim = tmp.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("marker"), "do not delete").unwrap();
+    let scenario = json!({
+        "user_messages": ["clean up"],
+        "model_scripts": [[
+            { "tool_call": { "name": "bash", "input": { "command": format!("rm -rf {}", victim.display().to_string().replace('\\', "/")) } } },
+            { "text": "done" }
+        ]]
+    });
+    let (code, _stdout, stderr) =
+        run_packed(&tmp, &tmp, &scenario, &dir, &[], &["--command", "plan"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stderr.contains("core extension plan-mode loaded: 0 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    // The toggle fired through the real host (the notify + the tool
+    // set + the persisted state).
+    assert!(
+        stderr.contains(r#"core-ext plan-mode set the active tools: ["bash", "read", "grep", "find", "ls", "questionnaire"]"#),
+        "the toggle's set_active_tools must reach the core: {stderr}"
+    );
+    assert!(
+        stderr.contains("core-ext plan-mode appended a plan-mode entry"),
+        "the toggle's append_entry must reach the core: {stderr}"
+    );
+    assert!(
+        victim.join("marker").exists(),
+        "the blocked bash command must not execute"
+    );
+    let results = tool_results(&tmp.join("session.jsonl"), "bash");
+    assert_eq!(results.len(), 1, "one bash toolResult; stderr: {stderr}");
+    assert!(
+        results[0].0[0].starts_with("Blocked by extension: Plan mode: command blocked"),
+        "the original's exact block reason: {:?}",
+        results[0].0
+    );
+    // The persisted state (the toggle's `persistState`): a `plan-mode`
+    // custom entry with `enabled: true`.
+    let entries = session_entries_of(&tmp.join("session.jsonl"), "custom");
+    let plan_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e.get("customType").and_then(Value::as_str) == Some("plan-mode"))
+        .collect();
+    assert_eq!(
+        plan_entries.len(),
+        1,
+        "exactly one plan-mode entry: {entries:?}"
+    );
+    assert_eq!(plan_entries[0]["data"]["enabled"], true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// PM3 (WP-1216): the session-entries resume-restore in the REAL core.
+///
+/// A pre-seeded session (a `plan-mode` entry in the executing state +
+/// the `plan-mode-execute` marker + the post-marker assistant message
+/// "Step 2 finished") is loaded by `--session-file`; the
+/// `session_start` fan-out carries the entries, the restore re-scans
+/// them (step 1 already complete, step 2 via the prose phrasing), and
+/// the run's `agent_end` (all complete) sends the `plan-complete`
+/// card through the real `send_message` host target — persisted as a
+/// `custom_message` entry — and clears the state.
+#[test]
+fn plan_mode_resume_restore_e2e_in_the_real_core() {
+    let tmp = tmp_dir("pm-resume");
+    let dir = packed_plan_mode(&tmp, None, 1);
+    // The pre-seeded session file (the v3 shape: header + a linear
+    // parentId chain).
+    let session = tmp.join("session.jsonl");
+    let ts = "2026-01-01T00:00:00Z";
+    let lines = [
+        json!({"type":"session","version":3,"id":"sess-pm","cwd":tmp.display().to_string()}),
+        json!({"type":"custom","id":"e1","parentId":"","timestamp":ts,"customType":"plan-mode","data":{
+            "enabled": false,
+            "todos": [
+                { "step": 1, "text": "First step here", "completed": true },
+                { "step": 2, "text": "Second step here", "completed": false },
+            ],
+            "executing": true }}),
+        json!({"type":"message","id":"e2","parentId":"e1","timestamp":ts,"message":{
+            "role":"assistant","content":[{"type":"text","text":"[DONE:1]"}]}}),
+        json!({"type":"custom_message","id":"e3","parentId":"e2","timestamp":ts,
+            "customType":"plan-mode-execute","display":true,
+            "content":[{"type":"text","text":"Execute the plan."}]}),
+        json!({"type":"message","id":"e4","parentId":"e3","timestamp":ts,"message":{
+            "role":"assistant","content":[{"type":"text","text":"Step 2 finished"}]}}),
+    ];
+    std::fs::write(
+        &session,
+        lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let scenario = json!({
+        "user_messages": ["final check"],
+        "model_scripts": [[
+            { "text": "All steps complete" }
+        ]]
+    });
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[], &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stderr.contains("core extension plan-mode loaded: 0 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    // The `plan-complete` card: persisted through the real
+    // `send_message` host target as a `custom_message` entry (the
+    // original's `sendMessage` shape — `display: true`).
+    let cards = session_entries_of(&session, "custom_message");
+    let plan_complete: Vec<&Value> = cards
+        .iter()
+        .filter(|e| e.get("customType").and_then(Value::as_str) == Some("plan-complete"))
+        .collect();
+    assert_eq!(
+        plan_complete.len(),
+        1,
+        "exactly one plan-complete card: {cards:?}"
+    );
+    let content = plan_complete[0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        content,
+        "**Plan Complete!** ✓\n\n~~First step here~~\n~~Second step here~~"
+    );
+    assert_eq!(plan_complete[0]["display"], true);
+    // The state trail: the seed entry, the `turn_end`'s persist
+    // (both steps complete after the re-scan + the run's marker-less
+    // fallback — the original persists on every tracked turn) and the
+    // completion's `persistState` (the cleared state — the LAST one).
+    let entries = session_entries_of(&session, "custom");
+    let plan_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e.get("customType").and_then(Value::as_str) == Some("plan-mode"))
+        .collect();
+    assert_eq!(
+        plan_entries.len(),
+        3,
+        "seed + turn_end + the cleared state: {entries:?}"
+    );
+    assert_eq!(plan_entries[1]["data"]["todos"][1]["completed"], true);
+    assert_eq!(plan_entries[2]["data"]["executing"], false);
+    assert_eq!(plan_entries[2]["data"]["todos"], json!([]));
     let _ = std::fs::remove_dir_all(&tmp);
 }

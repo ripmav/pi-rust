@@ -1,0 +1,25 @@
+[package]
+name = "plan-mode"
+version = "0.1.0"
+edition = "2021"
+description = "The `plan-mode` core extension (WP-1216, ADR 0005): the upstream `plan-mode/` example ported to a cdylib — the deep-API reference port (the only port exercising the full extension surface: flag, commands, shortcut, tool decisions, context filtering, before_agent_start injection, turn_end/agent_end tracking, getActiveTools/setActiveTools, appendEntry persistence + resume-restore, sendMessage/sendUserMessage, select/editor/setStatus/setWidget UI)"
+publish = false
+
+[lib]
+# cdylib: what the core `dlopen`s (ADR 0006); rlib: so the integration
+# tests (the dlopen host) can link against the same workspace.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pi-ext = { path = "../../pi-ext" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The bash allowlist (WP-1216): the original's 36 destructive + 53 safe
+# JS regexes, copied verbatim into the `regex` crate (the workspace
+# already depends on it transitively — no new crate in the graph). One
+# redirect pattern (a negative lookahead) is hand-written instead — the
+# `regex` crate has no lookaheads (see `src/patterns.rs`).
+regex = "1"
+
+[dev-dependencies]
+libloading = "0.9"

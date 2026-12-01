@@ -21,6 +21,15 @@ pub struct QueuedUser {
     pub images: Vec<(String, String)>,
     /// WP-704: the fake driver's compaction summary (scenario `compact_summary`).
     pub compact_summary: String,
+    /// WP-1216: a run triggered by a custom message (the core-ext
+    /// `sendMessage` with `triggerTurn` — the plan-mode execute path).
+    /// The custom message is already persisted to the session (it is in
+    /// the transcript); instead of a user message it is the trigger, and
+    /// the run's `before_agent_start` carries `messageType: "custom"` +
+    /// the message (a handler that gates on `messageType === "user"`
+    /// skips it — the context of the last prompt is already in the
+    /// conversation).
+    pub custom_trigger: Option<Value>,
 }
 
 pub enum Item {
@@ -196,10 +205,16 @@ pub struct Core {
     /// fake model has no catalog contextWindow, so without the override the
     /// auto trigger stays off for it.
     pub compact_override: Option<(u64, u64, u64)>,
+    /// WP-1216: the core extension's active tool override (the
+    /// `set_active_tools` v1 slot, now honored): `Some(names)` = filter
+    /// the merged tool definitions by these names (`merged_tool_defs`);
+    /// `None` = no override. Names the core doesn't know are dropped
+    /// from the declarations (they simply match nothing).
+    pub active_tools: Mutex<Option<Vec<String>>>,
 }
 
 /// WP-610: Json mode — write one upstream-shaped event line.
-fn jemit(ctx: &Core, v: Value) {
+pub(crate) fn jemit(ctx: &Core, v: Value) {
     if ctx.out_mode == OutputMode::Json || ctx.out_mode == OutputMode::Rpc {
         let _ = ctx.json_tx.as_ref().unwrap().send((v.to_string(), None));
     }
@@ -377,7 +392,7 @@ pub async fn event_task(
                     let text = ev.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
                     crate::corelog::line(&format!("[core] extension user_message: {text}"));
                     // Steer for v0 = append to the same queue (drained in order).
-                    let _ = ctx.msg_tx.send(Item::User(QueuedUser { text, source: "extension", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string() }));
+                    let _ = ctx.msg_tx.send(Item::User(QueuedUser { text, source: "extension", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(), custom_trigger: None }));
                 }
                 "providers_changed" => {
                     // WP-701: a registration arrived after ready; re-key routing.
@@ -1180,8 +1195,14 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
     };
 
     // `input` decision: transforms chain; "handled" drops the input (no turn).
+    // WP-1216: a custom-triggered run (the core-ext `sendMessage`
+    // `triggerTurn`) has no user input — no `input` decision, no user
+    // message: the trigger (already persisted to the session) stands in
+    // for both, and the run's `before_agent_start` carries
+    // `messageType: "custom"` + the message.
+    let mut custom_trigger = u.custom_trigger.clone();
     let mut text = u.text.clone();
-    if subscribed(ctx, "input") {
+    if custom_trigger.is_none() && subscribed(ctx, "input") {
         let event = json!({"type":"input","text":u.text,"source":u.source});
         let data = decision_data(
             ctx,
@@ -1206,22 +1227,29 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         }
     }
 
-    let mut user_content: Vec<Value> = vec![json!({"type":"text","text":text})];
-    for (mime, data) in &u.images {
-        user_content.push(json!({"type":"image","mimeType":mime,"data":data}));
-    }
-    let user_msg =
-        json!({"role":"user","content":user_content,"timestamp":crate::session::now_iso()});
-    ctx.session.append_message(&user_msg);
     let is_rpc = ctx.out_mode == OutputMode::Rpc;
-    // WP-802: in Rpc mode the user message events follow agent_start +
-    // turn_start (upstream order); other modes keep the early start.
-    if !is_rpc {
-        jemit(
-            ctx,
-            json!({"type":"message_start","message":user_msg.clone()}),
-        );
-    }
+    let user_msg: Value = if let Some(trigger) = &custom_trigger {
+        // The custom trigger message (role "custom" + content) — the
+        // RPC wire slots use it where a user message would be.
+        trigger.clone()
+    } else {
+        let mut user_content: Vec<Value> = vec![json!({"type":"text","text":text})];
+        for (mime, data) in &u.images {
+            user_content.push(json!({"type":"image","mimeType":mime,"data":data}));
+        }
+        let user_msg =
+            json!({"role":"user","content":user_content,"timestamp":crate::session::now_iso()});
+        ctx.session.append_message(&user_msg);
+        // WP-802: in Rpc mode the user message events follow agent_start +
+        // turn_start (upstream order); other modes keep the early start.
+        if !is_rpc {
+            jemit(
+                ctx,
+                json!({"type":"message_start","message":user_msg.clone()}),
+            );
+        }
+        user_msg
+    };
 
     // `before_agent_start`: prepend returned custom messages; a returned
     // systemPrompt (present only when a handler changed it) replaces the prompt
@@ -1243,7 +1271,15 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
     // context, so the barrier cannot self-deadlock event_task.
     sync_tool_set(ctx).await;
     if subscribed(ctx, "before_agent_start") {
-        let event = json!({"type":"before_agent_start","messageType":"user","prompt":text});
+        let event = if custom_trigger.is_some() {
+            // The custom-triggered run (WP-1216): the upstream
+            // `messageType: "custom"` event — handlers gate on it (the
+            // plan-mode injection skips it: the context of the last
+            // prompt is already in the conversation).
+            json!({"type":"before_agent_start","messageType":"custom","message":custom_trigger.take().unwrap()})
+        } else {
+            json!({"type":"before_agent_start","messageType":"user","prompt":text})
+        };
         // BuildSystemPromptOptions subset for the sidecar: core cwd, currently
         // active built-in tool names, the discovered skills, empty sections
         // (handlers mutate in place). Built FRESH each run, so the snapshot
@@ -1353,6 +1389,30 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             );
             if let Some(ms) = resp.as_array() {
                 convo = ms.clone();
+                // The wire tool-call form is `arguments`; the core's
+                // stored form (what the provider + the next turn's
+                // `convert_to_llm` see) is `input` — normalize a
+                // handler-returned conversation back (the filtered
+                // messages re-serialized the wire shape).
+                for m in convo.iter_mut() {
+                    if m.get("role").and_then(Value::as_str) != Some("assistant") {
+                        continue;
+                    }
+                    let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) else {
+                        continue;
+                    };
+                    for b in blocks.iter_mut() {
+                        if b.get("type").and_then(Value::as_str) == Some("toolCall")
+                            && b.get("arguments").is_some()
+                            && b.get("input").is_none()
+                        {
+                            if let Some(obj) = b.as_object_mut() {
+                                let args = obj.remove("arguments").unwrap();
+                                obj.insert("input".into(), args);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1987,7 +2047,33 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // peers in architecture order (degraded peers' tools dropped, name
     // collisions: the later peer's tool is dropped + logged).
     let ext = ctx.rt.model_tools();
-    tools::merge_with_extensions(defs, ext)
+    let defs = tools::merge_with_extensions(defs, ext);
+    // WP-1216: the core extension's active tool override (the
+    // `set_active_tools` v1 slot) — the model's declarations are filtered
+    // by the set (upstream `getActiveTools` semantics: the active set
+    // decides what the model sees; unknown names match nothing).
+    let Some(names) = ctx.active_tools.lock().unwrap().clone() else {
+        return defs;
+    };
+    let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    defs.into_iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| names.contains(n))
+        })
+        .collect()
+}
+
+/// The merged tool definitions' names (the `set_active_tools` host
+/// target's universe read: built-ins + MCP `direct` + the extensions'
+/// model-visible tools, filtered by the active-set override when one is
+/// in flight).
+pub(crate) fn merged_tool_names(ctx: &Core) -> Vec<String> {
+    merged_tool_defs(ctx)
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect()
 }
 /// Upstream agent-session.ts before_agent_start ingestion: the handler
 /// result is `Pick<CustomMessage, "customType" | "content" | "display" |

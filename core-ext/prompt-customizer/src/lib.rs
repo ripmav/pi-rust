@@ -54,7 +54,8 @@
 
 use pi_ext::core::{PiCoreApi, PI_EXT_CORE_API_VERSION};
 use pi_ext::pi::{
-    BeforeAgentStartEvent, BeforeAgentStartResult, Extension, ExtensionContext, SystemPromptOptions,
+    BeforeAgentStartEvent, BeforeAgentStartResult, Extension, ExtensionContext, Pi,
+    SystemPromptOptions,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -115,6 +116,8 @@ impl Extension for PromptCustomizer {
 
     fn on_before_agent_start(
         &self,
+        _pi: &Pi,
+
         event: &BeforeAgentStartEvent,
         _ctx: &ExtensionContext,
     ) -> Option<BeforeAgentStartResult> {
@@ -157,6 +160,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A `pi` for the direct handler calls (the `NullTransport` no-op
+    /// stand-in — the handlers under test take no `pi` action).
+    fn test_pi() -> Pi {
+        Pi::new(
+            ExtensionContext::default(),
+            Box::new(pi_ext::pi::NullTransport),
+        )
+    }
+
     /// One event with the given options (the wire shape the core
     /// sends: `selectedTools` + `skills` under the top-level
     /// `systemPromptOptions`).
@@ -184,7 +196,7 @@ mod tests {
 
     fn result_sections(event: &BeforeAgentStartEvent) -> BTreeMap<String, Option<String>> {
         PromptCustomizer
-            .on_before_agent_start(event, &test_ctx())
+            .on_before_agent_start(&test_pi(), event, &test_ctx())
             .expect("always answers a section change")
             .sections
             .expect("always carries the section change")
@@ -305,7 +317,7 @@ mod tests {
         let with = event(Some(options(Some(vec!["read"]), Some(json_skills(&["a"])))));
         let without = event(Some(options(None, None)));
         let ctx = test_ctx();
-        let first = ext.on_before_agent_start(&with, &ctx).unwrap();
+        let first = ext.on_before_agent_start(&test_pi(), &with, &ctx).unwrap();
         assert_eq!(
             first
                 .sections
@@ -319,10 +331,12 @@ mod tests {
              - Available skills: a."
         );
         // The very next turn, new options: the guidance follows.
-        let second = ext.on_before_agent_start(&without, &ctx).unwrap();
+        let second = ext
+            .on_before_agent_start(&test_pi(), &without, &ctx)
+            .unwrap();
         assert_eq!(second.sections.unwrap().get("tool_guidance"), Some(&None));
         // …and back (no latching in either direction).
-        let third = ext.on_before_agent_start(&with, &ctx).unwrap();
+        let third = ext.on_before_agent_start(&test_pi(), &with, &ctx).unwrap();
         assert!(third
             .sections
             .unwrap()

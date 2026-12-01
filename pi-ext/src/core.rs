@@ -274,6 +274,12 @@ struct CoreState {
     faulted: AtomicBool,
     /// Correlation ids (dialogs / panes / tool calls).
     next_id: AtomicU64,
+    /// The active tool set the extension's view holds (`pi.getActiveTools`):
+    /// the `activeTools` seed, replaced by each of the extension's own
+    /// `setActiveTools` calls (the host's live set is authoritative for
+    /// the model's declarations — this cache is the port's view of the
+    /// upstream `getActiveTools()` round-trip).
+    active_tools: Mutex<Vec<String>>,
 }
 
 impl CoreState {
@@ -459,6 +465,11 @@ struct CoreInitContext {
     /// counterpart of the stdio handshake's negotiated `timeoutMs`
     /// (the core target has no handshake).
     pane_timeout_ms: Option<u64>,
+    /// The core's active tool names at load time (the `activeTools`
+    /// seed — `pi.getActiveTools`'s starting point: the port shadows it
+    /// with its own `setActiveTools` calls; the host's live set is
+    /// authoritative on the host side).
+    active_tools: Option<Vec<String>>,
 }
 
 fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState {
@@ -524,6 +535,7 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
         streams: Mutex::new(HashMap::new()),
         faulted: AtomicBool::new(false),
         next_id: AtomicU64::new(0),
+        active_tools: Mutex::new(seed.active_tools.unwrap_or_default()),
     });
     let state_ptr = Box::into_raw(state);
     slot.store(state_ptr, Ordering::Release);
@@ -770,7 +782,7 @@ extern "C" fn cb_on_event(
     let ctx = st.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
     with_fault_boundary(st, "on_event", || {
         let (outcome, updates) =
-            dispatch::dispatch_event(&name, &v, &*st.ext, &ctx, &subscribed, &|e, m| {
+            dispatch::dispatch_event(&name, &v, &*st.ext, &st.pi, &ctx, &subscribed, &|e, m| {
                 eprintln!("[pi-ext] extension_error: {e}: {m}")
             });
         // The live context view moves on the selection events.
@@ -1073,6 +1085,64 @@ fn state_of(slot: &AtomicPtr<CoreState>) -> Option<&'static CoreState> {
     Some(unsafe { &*p })
 }
 
+/// The `user_message`/`sendMessage` vtable payload: the content as
+/// `text` + `images?`, plus the upstream options (camelCase — the host
+/// reads them; absent fields keep the legacy plain-user-message
+/// behavior).
+fn options_payload(
+    text: String,
+    images: Option<Vec<ContentBlock>>,
+    options: Option<&crate::pi::SendUserMessageOptions>,
+) -> serde_json::Value {
+    let mut v = serde_json::Map::new();
+    v.insert("text".into(), json!(text));
+    if let Some(i) = images {
+        v.insert("images".into(), json!(i));
+    }
+    if let Some(o) = options {
+        if let Some(d) = &o.deliver_as {
+            v.insert("deliverAs".into(), json!(d));
+        }
+        if let Some(t) = o.trigger_turn {
+            v.insert("triggerTurn".into(), json!(t));
+        }
+        if let Some(c) = &o.custom_type {
+            v.insert("customType".into(), json!(c));
+        }
+        if let Some(d) = o.display {
+            v.insert("display".into(), json!(d));
+        }
+        if let Some(e) = o.expand_prompt_templates {
+            v.insert("expandPromptTemplates".into(), json!(e));
+        }
+    }
+    serde_json::Value::Object(v)
+}
+
+/// The message content as `(text, images?)` (the vtable payload shape —
+/// text blocks joined with a newline, the image blocks passed through).
+fn content_of(content: crate::pi::MessageContent) -> (String, Option<Vec<ContentBlock>>) {
+    match content {
+        crate::pi::MessageContent::Text(t) => (t, None),
+        crate::pi::MessageContent::Blocks(blocks) => {
+            let text = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let images: Vec<ContentBlock> = blocks
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                .cloned()
+                .collect();
+            (text, (!images.is_empty()).then_some(images))
+        }
+    }
+}
+
 /// The [`ExtensionTransport`] for the core target: the wire-
 /// expressible actions cross as vtable calls with the same payloads as
 /// the bridge lines they replace (`exec` crosses as a vtable call on
@@ -1084,35 +1154,56 @@ pub struct CoreTransport {
 }
 
 impl ExtensionTransport for CoreTransport {
-    fn send_user_message(&self, content: MessageContent, _options: Option<SendUserMessageOptions>) {
+    fn send_user_message(&self, content: MessageContent, options: Option<SendUserMessageOptions>) {
         let Some(st) = state_of(&self.slot) else {
             return;
         };
-        // `user_message { text, images? }` (F&F) — the core enqueues
-        // the turn (steers when one is active).
-        let (text, images) = match content {
-            MessageContent::Text(t) => (t, None),
-            MessageContent::Blocks(blocks) => {
-                let text = blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let images: Vec<ContentBlock> = blocks
-                    .iter()
-                    .filter(|b| matches!(b, ContentBlock::Image { .. }))
-                    .cloned()
-                    .collect();
-                (text, (!images.is_empty()).then_some(images))
-            }
-        };
-        let payload = json!({ "text": text, "images": images });
+        // `user_message { text, images?, …options }` (F&F) — the core
+        // enqueues the turn (steers when one is active); a
+        // `customType` (upstream `sendMessage` shape) is a custom
+        // message, `triggerTurn` additionally runs the agent on it.
+        let (text, images) = content_of(content);
+        let payload = options_payload(text, images, options.as_ref());
         let c = to_cstr(&serde_json::to_string(&payload).unwrap());
         // The vtable contract for the call's duration (the host copies strings during the call).
         (st.api.send_user_message)(ud(st), c.as_ptr());
+    }
+
+    fn send_message(&self, content: MessageContent, options: SendUserMessageOptions) {
+        let Some(st) = state_of(&self.slot) else {
+            return;
+        };
+        // Upstream `sendMessage`: the same vtable line as
+        // `send_user_message` with the options (customType / triggerTurn
+        // — the host persists a custom message and optionally enqueues
+        // the custom-triggered run).
+        let (text, images) = content_of(content);
+        let payload = options_payload(text, images, Some(&options));
+        let c = to_cstr(&serde_json::to_string(&payload).unwrap());
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (st.api.send_user_message)(ud(st), c.as_ptr());
+    }
+
+    fn get_active_tools(&self) -> Vec<String> {
+        let Some(st) = state_of(&self.slot) else {
+            return Vec::new();
+        };
+        st.active_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_active_tools(&self, names: &[String]) {
+        let Some(st) = state_of(&self.slot) else {
+            return;
+        };
+        let payload = json!(names);
+        let c = to_cstr(&payload.to_string());
+        // The vtable contract for the call's duration (the host copies strings during the call).
+        (st.api.set_active_tools)(ud(st), c.as_ptr());
+        // The port's view tracks its own set (the upstream round-trip).
+        *st.active_tools.lock().unwrap_or_else(|e| e.into_inner()) = names.to_vec();
     }
 
     fn append_entry(&self, custom_type: &str, data: Value) {
@@ -1547,6 +1638,19 @@ impl ExtensionUI for CoreUi {
         self.fff(st, &req);
     }
 
+    fn set_widget(&self, key: &str, lines: Option<&[String]>) {
+        let Some(st) = self.st() else {
+            return;
+        };
+        let req = UiRequest::SetWidget {
+            id: st.next("d"),
+            widget_key: key.to_string(),
+            widget_lines: lines.map(|l| l.to_vec()),
+            widget_placement: None,
+        };
+        self.fff(st, &req);
+    }
+
     fn set_title(&self, title: &str) {
         let Some(st) = self.st() else {
             return;
@@ -1757,6 +1861,8 @@ mod tests {
         }
         fn on_tool_call(
             &self,
+            _pi: &Pi,
+
             _e: &ToolCallEvent,
             _c: &ExtensionContext,
         ) -> Option<ToolCallEventResult> {

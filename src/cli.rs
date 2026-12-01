@@ -230,6 +230,13 @@ pub async fn run() -> Result<i32> {
     let mut out_mode: Option<crate::agent::OutputMode> = None;
     let mut template_name: Option<String> = None;
     let mut template_args: Vec<String> = Vec::new();
+    // WP-1216: the CLI extension flags (upstream `unknownFlags` —
+    // permissive: any `--name[=value]` the core doesn't know is
+    // collected for the core extensions' `getFlag`; last occurrence
+    // wins, the value is the next arg when it isn't a flag, a bare
+    // `--name` is boolean `true`).
+    let mut ext_flags: std::collections::BTreeMap<String, Value> =
+        std::collections::BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
         let val = |args: &Vec<String>, i: &mut usize| -> Result<String> {
@@ -306,6 +313,24 @@ pub async fn run() -> Result<i32> {
                     cargs.push(args[i].clone());
                 }
                 commands.push((name, cargs));
+            }
+            other if other.starts_with("--") && other.len() > 2 => {
+                // The extension-flag arm (see `ext_flags`).
+                let rest = &other[2..];
+                match rest.split_once('=') {
+                    Some((name, v)) => {
+                        ext_flags.insert(name.to_string(), json!(v));
+                    }
+                    None => {
+                        let name = rest.to_string();
+                        if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                            ext_flags.insert(name, json!(args[i + 1].clone()));
+                            i += 1;
+                        } else {
+                            ext_flags.insert(name, json!(true));
+                        }
+                    }
+                }
             }
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
@@ -1025,6 +1050,7 @@ pub async fn run() -> Result<i32> {
         ui_tx,
         tools_sync_tx,
         compact_override,
+        active_tools: Mutex::new(None),
         out_mode: out_mode.unwrap_or(crate::agent::OutputMode::Ndjson),
         text_final: Arc::default(),
         json_tx: {
@@ -1080,7 +1106,8 @@ pub async fn run() -> Result<i32> {
     // registry (the dev mode — the repo's core-ext/ source dirs carry no
     // libraries).
     {
-        let (core_reg, _core_ext_dir, core_report) = crate::coreext::load_core_exts(&ctx, &cwd);
+        let (core_reg, _core_ext_dir, core_report) =
+            crate::coreext::load_core_exts(&ctx, &cwd, ext_flags);
         rt.set_core(core_reg);
         for line in &core_report {
             crate::corelog::line(&format!("[core] {line}"));
@@ -1195,8 +1222,14 @@ pub async fn run() -> Result<i32> {
     // ready Rust peer (WP-1208). A peer that is not ready yet gets the
     // late-handshake catch-up instead (below).
     if rt.any_subscribed("session_start") {
+        // WP-1216: the session's persisted entries ride along (the core
+        // target's `ctx.sessionManager.getEntries()` — the resume-restore
+        // scan reads the plan-mode state + the post-execute-marker
+        // completions from it; a late peer's catch-up in `on_ready`
+        // carries them the same way).
+        let entries = ctx.session.entries();
         rt.fan_out(
-            json!({"type":"session_start","event":{"type":"session_start","reason":"startup"}}),
+            json!({"type":"session_start","event":{"type":"session_start","reason":"startup","entries":entries}}),
         );
     }
     // E3S3 (D13): forward the core-owned servers as mcp_servers_change, so
@@ -1412,6 +1445,7 @@ pub async fn run() -> Result<i32> {
                     steps: vec![],
                     images: vec![],
                     compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                    custom_trigger: None,
                 }));
             },
             move |outcome| match outcome {
@@ -1566,6 +1600,7 @@ pub async fn run() -> Result<i32> {
                     steps: r.steps.clone(),
                     images: r.images.clone(),
                     compact_summary: r.compact_summary.clone(),
+                    custom_trigger: None,
                 }))
                 .unwrap();
         }
@@ -1759,7 +1794,7 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                         // mid-turn steer (the run loop is sequential).
                         respond(true, Some(json!({"disposition":"queued"})), None);
                         let _ = ctx.msg_tx.send(crate::agent::Item::User(crate::agent::QueuedUser {
-                            text: message, source: "rpc", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                            text: message, source: "rpc", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(), custom_trigger: None,
                         }));
                     }
                     _ => respond(false, None, Some(
@@ -1779,6 +1814,7 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                         steps: Vec::new(),
                         images: Vec::new(),
                         compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                        custom_trigger: None,
                     }));
             }
         }

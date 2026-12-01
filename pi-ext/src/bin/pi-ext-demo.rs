@@ -140,15 +140,18 @@ impl Extension for Demo {
         ));
         // Command: greet — echoes its args (the `command` round-trip).
         pi.register_command(
-            Command::new("greet", |args: String, _ctx: &ExtensionContext| {
-                Box::pin(async move { Some(json!({ "args": args })) })
-            })
+            Command::new(
+                "greet",
+                |args: String, _ctx: &ExtensionContext, _pi: &Pi| {
+                    Box::pin(async move { Some(json!({ "args": args })) })
+                },
+            )
             .with_description("Greet with args"),
         );
         // Command: boom — panics (the panic-safety check).
         pi.register_command(Command::new(
             "boom",
-            |_args: String, _ctx: &ExtensionContext| {
+            |_args: String, _ctx: &ExtensionContext, _pi: &Pi| {
                 Box::pin(async move { panic!("demo command panic") })
             },
         ));
@@ -164,9 +167,10 @@ impl Extension for Demo {
         // shortcut map by the lowercased key) while `ready.shortcuts`
         // keeps the registered case. A `shortcut` line with
         // `key: "ctrl+d"` must reach this handler.
-        pi.register_shortcut(Shortcut::new("Ctrl+D", |_ctx: &ExtensionContext| {
-            Box::pin(async {})
-        }));
+        pi.register_shortcut(Shortcut::new(
+            "Ctrl+D",
+            |_ctx: &ExtensionContext, _pi: &Pi| Box::pin(async {}),
+        ));
         // Provider: faketest — a scripted one-line echo stream
         // (`provider_stream` + `provider_stream_event`).
         pi.register_provider(Provider::new(
@@ -228,6 +232,7 @@ impl Extension for Demo {
     /// panic-safety check).
     fn on_tool_call(
         &self,
+        _pi: &Pi,
         event: &ToolCallEvent,
         _ctx: &ExtensionContext,
     ) -> Option<ToolCallEventResult> {
@@ -241,7 +246,12 @@ impl Extension for Demo {
         })
     }
 
-    fn on_session_start(&self, _event: &pi_ext::pi::SessionStartEvent, _ctx: &ExtensionContext) {
+    fn on_session_start(
+        &self,
+        _pi: &Pi,
+        _event: &pi_ext::pi::SessionStartEvent,
+        _ctx: &ExtensionContext,
+    ) {
         eprintln!("[demo] session started");
     }
 
@@ -249,6 +259,7 @@ impl Extension for Demo {
     /// (the panic-safety check — the process must still exit 0).
     fn on_session_shutdown(
         &self,
+        _pi: &Pi,
         event: &pi_ext::pi::SessionShutdownEvent,
         _ctx: &ExtensionContext,
     ) {

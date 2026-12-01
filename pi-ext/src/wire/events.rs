@@ -31,6 +31,12 @@ pub struct SessionStartEvent {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_session_file: Option<String>,
+    /// The session's persisted entries (upstream
+    /// `ctx.sessionManager.getEntries()` — the core target's seam for the
+    /// resume-restore scan: the core fills it from the session file at
+    /// the fan-out). `None` when the host sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<Value>>,
 }
 
 /// `before_agent_start` trigger (upstream

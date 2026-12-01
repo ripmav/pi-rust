@@ -10,16 +10,22 @@
 //! the registered default — a boolean flag is `true` for any
 //! occurrence, a string flag only for a valued one.
 
-use crate::pi::ExtensionContext;
+use crate::pi::{ExtensionContext, Pi};
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
 
-/// A command handler: the raw args + the extension context → the
-/// handler's return value for the `command` response (`None` = JSON
-/// `null`, `Some(v)` = the value).
+/// A command handler: the raw args + the extension context + the `pi`
+/// object → the handler's return value for the `command` response
+/// (`None` = JSON `null`, `Some(v)` = the value). The `pi` handle is the
+/// Rust analog of upstream's factory-captured `pi` — a command handler
+/// may call any `pi` action (upstream plan-mode's toggle does).
 pub type CommandHandler = Box<
-    dyn Fn(String, &ExtensionContext) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>>
+    dyn for<'a> Fn(
+            String,
+            &'a ExtensionContext,
+            &'a Pi,
+        ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>>
         + Send
         + Sync,
 >;
@@ -37,10 +43,11 @@ impl Command {
     #[must_use]
     pub fn new<H>(name: impl Into<String>, handler: H) -> Self
     where
-        H: Fn(
+        H: for<'a> Fn(
                 String,
-                &ExtensionContext,
-            ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>>
+                &'a ExtensionContext,
+                &'a Pi,
+            ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>>
             + Send
             + Sync
             + 'static,
@@ -60,9 +67,15 @@ impl Command {
     }
 }
 
-/// A shortcut handler (upstream: `(ctx) => void | Promise<void>`).
-pub type ShortcutHandler =
-    Box<dyn Fn(&ExtensionContext) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> + Send + Sync>;
+/// A shortcut handler (upstream: `(ctx) => void | Promise<void>`);
+/// the `pi` object rides along like the command handler's (the
+/// upstream shortcut handler may call `pi.*` through the captured
+/// factory — plan-mode's Ctrl+Alt+P toggle does).
+pub type ShortcutHandler = Box<
+    dyn for<'a> Fn(&'a ExtensionContext, &'a Pi) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
+        + Send
+        + Sync,
+>;
 
 /// A registered keyboard shortcut (upstream `ExtensionShortcut` minus
 /// `extensionPath`, which the transport fills in at `ready`).
@@ -77,7 +90,10 @@ impl Shortcut {
     #[must_use]
     pub fn new<H>(key: impl Into<String>, handler: H) -> Self
     where
-        H: Fn(&ExtensionContext) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>
+        H: for<'a> Fn(
+                &'a ExtensionContext,
+                &'a Pi,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
             + Send
             + Sync
             + 'static,
