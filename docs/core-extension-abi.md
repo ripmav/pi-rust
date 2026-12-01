@@ -203,8 +203,10 @@ and returns the wire `ExecResult` JSON; `send_user_message` takes
 `{ text, images? }`; `append_entry` takes the customType + data (the core
 is the source of truth and persists it); `set_session_name` /
 `set_thinking_level` take the value; `set_model` takes the `ModelRef` JSON
-(1 = switched, 0 = not); the `set_active_tools` slot is reserved in v1
-(see above — a JSON array of names, no `pi` API reaches it yet);
+(1 = switched, 0 = not); the `set_active_tools` slot takes a JSON
+array of names (functional since WP-1216 — the extension's
+`pi.set_active_tools` wires into the core's active set and the model's
+tool declarations are filtered by it — see above);
 `pane_update` takes the pane id + `PaneDescriptor` JSON (the pane opens on
 the component's first host call — `update` or `next_key`; the first
 `pane_update` is the open signal the host tracks — see Custom panes);
@@ -415,8 +417,9 @@ request line `kind: "extension_ui_request"` + `response: null` (the
 request with no UI to answer", TS or core extension)),
 `ui_response`, `send_user_message`, `append_entry`,
 `set_session_name`, `set_model`, `set_thinking_level`, `execute_tool`,
-`exec`, `set_active_tools` (reserved in v1 — the core's `CoreExtHost`
-no-ops it), `pane_update`, `pane_close`, `get_flag` (default `None` —
+`exec`, `set_active_tools` (the core's `CoreExtHost` replaces the
+active set — the model's tool declarations are filtered by it),
+`pane_update`, `pane_close`, `get_flag` (default `None` —
 no CLI flag surface exists yet, so the core returns "no occurrence"),
 and `log` (the host's diagnostic seam — the fault mark, the collision
 and init-unwind lines route through it instead of raw stderr; default

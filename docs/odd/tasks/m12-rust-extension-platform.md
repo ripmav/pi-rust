@@ -1719,3 +1719,13 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   (`1. ✓ First\n2. ✓ Second`). Docs: the PR body's unit count
   corrected (was "37 pattern + 6 flow units" — the true count: 52
   units = the original's 43 vitest cases 1:1 + 9 port pins).
+  Round 2 (completeness re-review): gap 5 was not fully closed — two
+  stale "set_active_tools reserved in v1" statements survived in
+  `docs/core-extension-abi.md` (the extension→host payload paragraph,
+  line ~206, and the `CoreHost` trait list, line ~418) — both rewritten
+  to the functional behavior (the core-ext's `pi.set_active_tools`
+  wires into the core's active set; the model's tool declarations are
+  filtered by it); `docs/bridge-protocol.md:112` verified fine, already
+  the WP-1216 "REAL since WP-1216" wording; full-repo grep for
+  reserved/no-op/inert near `set_active_tools` clean afterwards (only
+  historical task-log lines remain, left as history).
