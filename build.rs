@@ -17,6 +17,13 @@ use sha2::Digest;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // The compilation target triple (the `[bin]` table key in a
+    // pi-ext.toml manifest, WP-1208): `TARGET` is set for build scripts
+    // but not for rustc, so it is exported as a compile-time env.
+    println!(
+        "cargo:rustc-env=PI_RUST_TARGET_TRIPLE={}",
+        std::env::var("TARGET").unwrap()
+    );
     let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog/data");
     println!("cargo:rerun-if-changed={}", data_dir.display());
     let mut files: Vec<PathBuf> = std::fs::read_dir(&data_dir)

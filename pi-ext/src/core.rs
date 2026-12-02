@@ -637,12 +637,25 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
 // boundary helpers (provider-plugin-ABI string convention)
 // =====================================================================
 
+/// A NUL-terminated C string wrapper whose `as_ptr()` yields the vtable's
+/// `*const u8` byte-pointer param type. Portable across platforms where
+/// `c_char` is `i8` (x86_64) or `u8` (aarch64): the vtable declares string
+/// params as `*const u8`, but `CString::as_ptr()` returns `*const c_char`
+/// (`*const i8` on x86_64). The `as *const u8` is a behavior-preserving
+/// byte-pointer reinterpretation (a no-op where `c_char` is already `u8`).
+struct CStr8(CString);
+impl CStr8 {
+    fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr() as *const u8
+    }
+}
+
 /// A NUL-terminated copy; the buffer lives to the end of the call —
 /// the host must copy during the call. (A JSON payload with an
 /// interior NUL — possible only inside a string — is stripped; host
 /// payloads never carry raw NULs.)
-fn to_cstr(s: &str) -> CString {
-    CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap())
+fn to_cstr(s: &str) -> CStr8 {
+    CStr8(CString::new(s).unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap()))
 }
 
 /// A NUL-terminated UTF-8 string from the host into an owned `String`

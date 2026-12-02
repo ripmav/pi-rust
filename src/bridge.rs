@@ -5,10 +5,12 @@
 //! to the individual clients.
 //!
 //! **Architecture order** (decision combination, tool merge, source
-//! collisions): the in-core slot → sidecar → user peers sorted by extension
-//! path (bytewise). The in-core slot is where the in-process core extensions
-//! (WP-1210) will sit; it is empty today, so the effective order is
-//! sidecar → user peers.
+//! collisions): the in-core slot → sidecar → user peers in the order the
+//! caller registered them (the architecture order). WP-1208 discovery
+//! registers them in scan order (project → agent dir → --extension-dir
+//! entries, alphabetical within each dir). The in-core slot is where the
+//! in-process core extensions (WP-1210) will sit; it is empty today, so
+//! the effective order is sidecar → user peers.
 //!
 //! - Fire-and-forget events fan out to the subscribed peers (per
 //!   `ready.events`); `session_shutdown` is sent to EVERY running peer by
@@ -51,7 +53,7 @@ pub struct PeerEvent {
 pub struct Peer {
     pub client: Arc<BridgeClient>,
     /// The peer's extension path (sidecar entry / user-peer command) — the
-    /// sort key for the architecture order + the diagnostic identity.
+    /// diagnostic identity (plus the discovery-order key for user peers).
     pub path: String,
     /// `ready.events` — the event names with ≥1 handler (in wire order).
     events: Mutex<Vec<String>>,
@@ -272,7 +274,8 @@ impl Peer {
 }
 
 /// The N-peer set: `peers[0]` = the sidecar, the rest = the user peers in
-/// path order (the architecture order).
+/// the order the caller registered them (the architecture order; WP-1208's
+/// discovery registers them in scan order).
 pub struct BridgeRuntime {
     peers: Vec<Arc<Peer>>,
     /// Collision diagnostics logged once per (tool name, losing path).
@@ -294,9 +297,10 @@ impl BridgeRuntime {
     /// Build the runtime + start the per-peer event pumps.
     ///
     /// `sidecar` = peer #0 (its `events_rx` from `BridgeClient::connect` /
-    /// `::dead`); `user_peers` = (client, events_rx, path) already sorted by
-    /// path (the architecture order). Returns (runtime, tagged event stream,
-    /// the sidecar's `ready` receiver).
+    /// `::dead`); `user_peers` = (client, events_rx, path) in the
+    /// architecture order (WP-1208 discovery = scan order: project → agent
+    /// → CLI, alphabetical within each dir). Returns (runtime, tagged
+    /// event stream, the sidecar's `ready` receiver).
     pub fn new(
         sidecar: Arc<BridgeClient>,
         sidecar_events: mpsc::UnboundedReceiver<Value>,

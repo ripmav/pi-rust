@@ -108,19 +108,29 @@ flowchart LR
   is peer #0 with unchanged behavior; F&F fan-out to subscribed peers,
   decisions combined in architecture order, the model tool set merged
   across peers (collision → later peer's tool dropped + diagnostic).
-  The cli wires the sidecar only today — user Rust peers join once
-  WP-1208's discovery feeds the same seam.
+  Since WP-1208 the core OWNS extension discovery (below) and spawns the
+  discovered user Rust peers, which join as peers #1..N in discovery scan
+  order over the same transport seam.
 
-## Extension path — current (TS via sidecar)
+## Extension path — current (TS via sidecar, Rust as peers)
 
-- **Discovery** (by the sidecar, upstream rules): `<cwd>/.pi/extensions`
-  (project scope), agent dir (`PI_CODING_AGENT_DIR`), `--extension-dir`
-  entries.
-- **Trust:** WP-1102 — untrusted project-scope content has zero behavioral
-  effect; the core sends the resolved decision as `init.projectTrusted` and
-  the sidecar excludes untrusted project-scope TS extensions. WP-1103: trusted
-  project `.pi/` config (settings, MCP) is applied by the core; the core
-  hosts the merged MCP config itself (the sidecar hosts no MCP servers —
+- **Discovery** (owned by the CORE since WP-1208, ADR 0004): `<cwd>/.pi/extensions`
+  (project scope) → agent dir (`PI_CODING_AGENT_DIR`/`<agentDir>/extensions`)
+  → `--extension-dir` entries, alphabetical within each dir. The core
+  classifies each candidate: a directory with a `pi-ext.toml` manifest → a
+  Rust peer (spawned by the core, bridge v7 over stdio, ADR 0001); other TS
+  shapes → the explicit list handed to the sidecar in the v7 `init`
+  (`init.extensions`, `kind: "ts"`). The sidecar loads EXACTLY that list for
+  v7 inits (own discovery disabled). A missing/invalid manifest or bin is a
+  clean diagnostic + skip (never a crash; the other extensions still load).
+- **Trust:** WP-1102 (reused, no fork) — untrusted project-scope content has
+  zero behavioral effect. The core sends the resolved decision as
+  `init.projectTrusted` and the sidecar excludes untrusted project-scope TS
+  extensions; project-scope RUST extensions are gated at the core's
+  classification step (never spawned when untrusted — zero effect). Agent-scope
+  and `--extension-dir` (CLI) scope are not trust-gated (mirrors the TS side).
+  WP-1103: trusted project `.pi/` config (settings, MCP) is applied by the core;
+  the core hosts the merged MCP config itself (the sidecar hosts no MCP servers —
   E3S3/E3S5, D13 final form).
 - **Degradation:** sidecar crash or unanswered blocking command → `Degraded`
   (extension tools dropped, decisions resolve to protocol defaults, no

@@ -617,3 +617,136 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   platform-portable: cross-platform pins = no panic, no 10 s hang, death
   recorded (degraded OR failure, never a clean exit, never the hang
   message) + the exact unix degraded rule under `#[cfg(unix)]`).
+- **L17** (2026-11-29): WP-1208 delivered — PR #195
+  (`feat/wp-1208-ext-discovery`, stack #192 on #194): core-owned
+  extension discovery + bridge v7 + the WP-1102 trust gate for Rust user
+  extensions (ADR 0004). The core (new `src/discovery.rs`) scans
+  `<cwd>/.pi/extensions` (project) → `<agentDir>/extensions` (agent) → each
+  `--extension-dir` (CLI), alphabetical within each dir, deduped by absolute
+  path per kind, and classifies each candidate: a directory with a
+  `pi-ext.toml` manifest → a Rust peer (spawned over the same bridge
+  transport, joining `BridgeRuntime` as peers #1..N after the sidecar #0,
+  given the same v7 `init` + a bounded `ready` wait before the session
+  starts); other TS shapes → the explicit list. Bridge v7 is an additive
+  delta over v6: `init` gains `extensions: [{path, kind:"ts"}]` +
+  `protocolVersion: 7`; the sidecar loads EXACTLY the v7 list (own
+  discovery disabled) and a v6 init (no field) keeps its own discovery
+  (backward-compat fallback kept for robustness — documented). The `pi-ext`
+  process transport now accepts `protocolVersion` 6 or 7 and ignores the
+  sidecar-only `extensions` field. `pi-ext.toml` manifest (hand-rolled TOML
+  subset, no new dependency): `name`, optional `description`, `bin` as a
+  string or a `[bin]` table keyed by target triple (host triple from a new
+  `PI_RUST_TARGET_TRIPLE` build env). The core does not build extensions.
+  Trust (WP-1102 resolution reused, no fork): a project-scope Rust extension
+  is inert unless the project is trusted (never spawned — zero effect);
+  agent/CLI scope are not gated. A missing/invalid manifest, a missing
+  `bin` for the host triple, or a non-executable `bin` is a logged
+  diagnostic + skip (never a crash, never blocks the other extensions). The
+  startup `session_start`/`mcp_servers_change` fan-out gate is generalized
+  from "sidecar subscribed" to "any peer subscribed" (a Rust-only
+  subscriber now receives the startup events). Acceptance: 17 discovery
+  unit tests + the pi-ext v7 handshake test + three e2e —
+  `rust_project_extension_trust_gate` (untrusted → trust-gate diagnostic +
+  `hello` absent; `--approve` → spawns + `hello` returns "Hello, world!"),
+  `rust_extension_missing_bin_clean_error_others_load` (bad Rust ext
+  skipped, the v7-loaded TS ext still works), `rust_extension_nonexecutable_
+  bin_clean_error` (unix). Full workspace suite green (564 passed),
+  `cargo fmt` clean, clippy `--all-targets` no warnings. Two portability
+  fixes were required to make the e2e build on all CI OSes: (1) a pre-existing
+  latent `c_char` bug in `pi-ext/src/core.rs` — the `PiCoreApi` vtable
+  declares string params `*const u8` but the call sites passed
+  `CString::as_ptr()` (`*const c_char` = `*const i8` on x86_64), so pi-ext's
+  lib / the `pi-ext-demo` bin compiled on aarch64 but failed on x86_64 with
+  20×E0308 (latent: CI never built the rlib); fixed by `to_cstr` returning a
+  `CStr8` wrapper whose `as_ptr()` yields `*const u8` (behavior-preserving
+  byte-pointer cast, no ABI change); (2) on Windows cargo names the bin
+  `pi-ext-demo.exe`, so `pi_ext_demo_bin()` appends `.exe` under
+  `#[cfg(windows)]` (the manifest `bin` + spawn now agree). Docs:
+  `docs/bridge-protocol.md` (v7 section + `init` row + handshake),
+  `docs/architecture.md` (core-owned discovery + trust). E1S3 next: WP-1209
+  (or the next E1S story). CI 7/7 green (run 46242242533).
+- **L18** (2026-11-29): PR #195 completeness-review gap fixes 1–3
+  (same branch — the completeness review verdict was INCOMPLETE with
+  three code/doc mismatches, all in `docs/bridge-protocol.md`; all
+  fixed on the doc side — no code change, no scope added):
+  1. **Classification line ≠ code (L283):** the doc claimed a TS
+     extension is a `.ts`/`.mts`/`.cts` file, or a directory with an
+     entry point (`index.ts`/`index.js`/`main.ts`/`main.js`/
+     `package.json` `main`). `src/discovery.rs` actually classifies:
+     a file whose name ends in `.ts` or `.js` (`.mts`/`.cts` do NOT
+     end in `.ts` → ignored); a subdir carrying `pi-ext.toml` → Rust
+     peer (the manifest wins even over an `index.ts`); a manifest-free
+     subdir → its `package.json` `pi.extensions` (non-empty string
+     array, existing paths, declared order) else `index.ts` else
+     `index.js`; anything else (other files, entry-point-less subdirs)
+     is ignored. Doc rewritten to the code's exact rules, incl. the
+     ignored cases, the broken-symlink skip, and the `--extension-dir`
+     file/own-entry-point/container distinction.
+  2. **Manifest example failed to parse (L291):** the example had a
+     trailing comment after a value (`name = "my-ext"  # required…`)
+     AND both `bin = "…"` and the `[bin]` table — the shipped TOML
+     subset parser rejects both (whole-line `#` comments only; `bin`
+     as string AND table is a clean error). Rewritten as two
+     separate parseable examples (single `bin`; `[bin]` table); the
+     intro line now documents the comment subset. Verified by pasting
+     both blocks through `parse_manifest` in a throwaway unit test
+     (pass; the old forms still fail) — test removed, the diff stays
+     docs-only.
+  3. **v7-omission semantics ≠ sidecar code (L274):** the doc said a
+     v7 init omitting `extensions` loads "no user TS extensions
+     (explicitly none)". `sidecar/bridge.mjs` switches on field
+     PRESENCE, not version: `Array.isArray(command.extensions)` → load
+     exactly that list (even `[]` → no user TS extensions — the
+     "explicitly none" form); field absent (v6, or a v7 init missing
+     it) → own-discovery fallback. The core (`src/cli.rs`) always
+     sends the field (empty array when nothing was discovered), so
+     the omitted-field corner is unreachable from the core. CHANGED
+     THE DOC, not the code: the fallback is the deliberate, cheaper
+     graceful-degradation path (a buggy v7 sender degrades to
+     pre-WP-1208 behavior instead of silently losing every TS
+     extension), and the strict "none" case is the empty list. The
+     final rule is documented precisely.
+  Consistency pass over the v7 section + `src/discovery.rs` doc
+  comments: the module doc already matches the code; no stale
+  classification/manifest/v7-omission claims in `docs/architecture.md`
+  or ADR 0004. Two precision nits folded into the same section: dedup
+  is by lexical absolute path; a `--extension-dir` that is a file is
+  one TS entry whatever its extension. Docs-only diff: `cargo fmt`
+  clean, no behavior change. CI 7/7 green (run 46247152275).
+- **L19** (2026-11-29): PR #195 bug-review fixes 1–4 (same branch — the
+  bug review found 4 LOW bugs in the WP-1208 manifest parser + one docs
+  nit; all fixed, no scope added):
+  1. **Raw control chars accepted in `pi-ext.toml` basic strings**
+     (`src/discovery.rs`, `parse_basic_string`): the char loop pushed
+     any non-backslash byte, so a raw NUL (or any control char) inside a
+     string silently parsed — TOML forbids unescaped control chars in
+     basic strings. Now a clean error `raw control char '\u{0}' in
+     string` for `< 0x20` except tab and for `0x7f`; a raw tab stays
+     accepted (legal TOML) and the `\t` escape is untouched.
+  2. **BOM-prefixed manifest → misleading `unknown key` error**
+     (`src/discovery.rs`, `parse_manifest`): the invisible BOM made a
+     perfectly normal manifest read as a false "unknown key" for
+     `name`. Now a leading UTF-8 BOM is stripped before parsing (a BOM
+     is not valid TOML content anyway — same strip as
+     `read_pi_extensions` does for `package.json`).
+  3. **Empty `[bin]` table mis-reported as missing key**
+     (`src/discovery.rs`, `parse_manifest`): `name = "a"\n[bin]` said
+     `missing required key 'bin'` — the `[bin]` header alone never
+     populated the table, so the "table is empty" arm was dead code.
+     The parser now tracks that the `[bin]` section was seen and an
+     entry-less `[bin]` errors `` `bin` table is empty (expected at
+     least one target-triple key) `` — pointing at the actual problem.
+  4. **Docs undercounted a `--extension-dir`'s entries**
+     (`docs/bridge-protocol.md`, L286): "is that one TS extension"
+     implied a single entry, but the code adds ALL existing
+     `pi.extensions` paths (or the entry point). Rephrased to "is a TS
+     extension entry (all existing `pi.extensions` paths, or the entry
+     point)".
+  Tests: `manifest_string_raw_control_chars` (NUL + other control
+  chars → clean error; raw tab and the `\u0000` escape → accepted),
+  `manifest_bom_prefixed_parses`,
+  `manifest_empty_bin_table_names_the_section`. 20 discovery unit tests
+  green; e2e `rust_project_extension_trust_gate` +
+  `rust_extension_missing_bin_clean_error_others_load` still green (no
+  behavior change beyond the new rejections). CI 7/7 green
+  (run 46253428708).

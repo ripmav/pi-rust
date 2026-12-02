@@ -6,6 +6,7 @@ mod cli;
 mod client;
 mod config;
 mod corelog;
+mod discovery;
 mod edit_diff;
 mod mcp;
 mod model;

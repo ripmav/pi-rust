@@ -23,6 +23,9 @@ const ca = await import(mod(DIST));
 const { buildSystemPrompt, normalizeBuildSystemPromptOptions } = await import(mod(path.join(path.dirname(DIST), "core", "system-prompt.js")));
 // WP-1005: the llama extension factory is not re-exported by dist/index.js.
 const { default: llamaExtensionFactory } = await import(mod(path.join(path.dirname(DIST), "extensions", "llama", "index.js")));
+// WP-1208: the v7 explicit-list loader (core-owned discovery, ADR 0004) —
+// not re-exported by dist/index.js; import the built module directly.
+const { loadExtensions } = await import(mod(path.join(path.dirname(DIST), "core", "extensions", "index.js")));
 // WP-1006: pi-tui dist for the pane host (component tree walk + keybindings).
 const tui = await import(mod(path.join(path.dirname(DIST), "..", "..", "tui", "dist", "index.js")));
 const paneKeybindings = new tui.KeybindingsManager(tui.TUI_KEYBINDINGS);
@@ -514,8 +517,11 @@ export async function runBridge({ extensionDirs, agentDir }) {
 
 	// ---- init: load extensions with the original loader, bind the runner
 	async function handleInit(command) {
-		if (command.protocolVersion !== 6) {
-			output(response(command.id, "init", false, undefined, `Unsupported protocolVersion: ${command.protocolVersion} (sidecar speaks 6)`));
+		// WP-1208: v7 = v6 + `init.extensions` (the core's explicit TS list);
+		// everything else is byte-for-byte v6. Reject any other version.
+		const protocolVersion = command.protocolVersion;
+		if (protocolVersion !== 6 && protocolVersion !== 7) {
+			output(response(command.id, "init", false, undefined, `Unsupported protocolVersion: ${protocolVersion} (sidecar speaks 6/7)`));
 			await new Promise((resolve) => process.stdout.write("", resolve));
 			process.exit(1);
 		}
@@ -524,9 +530,23 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		// sidecar and sends the decision here. Absent = untrusted (safe
 		// default; every core build sends it).
 		projectTrusted = command.projectTrusted === true;
-		log(`loading extensions (dirs: ${JSON.stringify(extensionDirs)}, cwd: ${cwd})`);
 
-		const loaded = await ca.discoverAndLoadExtensions(extensionDirs, cwd, agentDir, ca.createEventBus());
+		// WP-1208 (v7, ADR 0004): the core OWNS discovery and sends the
+		// explicit TS list — load EXACTLY it (own discovery disabled). A
+		// v6 init (no `extensions` field) keeps the original own discovery:
+		// the fallback is kept deliberately (cheap; a v6 core never sends
+		// the field, so this branch is the only v6 behavior).
+		const explicit = Array.isArray(command.extensions)
+			? command.extensions.filter((e) => e && e.kind === "ts").map((e) => e.path)
+			: null;
+		let loaded;
+		if (explicit) {
+			log(`loading extensions (explicit v7 list of ${explicit.length}, cwd: ${cwd})`);
+			loaded = await loadExtensions(explicit, cwd, ca.createEventBus());
+		} else {
+			log(`loading extensions (dirs: ${JSON.stringify(extensionDirs)}, cwd: ${cwd})`);
+			loaded = await ca.discoverAndLoadExtensions(extensionDirs, cwd, agentDir, ca.createEventBus());
+		}
 		let exts = loaded.extensions;
 		if (!projectTrusted) {
 			// Trust gate: project-scope extensions (<cwd>/.pi/...) are not

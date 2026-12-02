@@ -409,3 +409,99 @@ fn trusted_project_settings_invalid_nonfatal() {
     assert!(stderr.contains("settings.json"), "{stderr}");
     let _ = std::fs::remove_dir_all(&work);
 }
+
+// --- WP-1208: Rust extension trust gate (core-owned discovery + bridge v7) ---
+
+/// The pi-ext demo binary — the stand-in Rust extension peer (WP-1208 uses
+/// it for the trust e2e). Built into the shared workspace target dir; build
+/// it if absent (a full `cargo test` already builds it via pi-ext's tests).
+/// On Windows cargo names the binary `pi-ext-demo.exe`.
+fn pi_ext_demo_bin() -> PathBuf {
+    let mut bin = repo().join("target/debug/pi-ext-demo");
+    #[cfg(windows)]
+    bin.set_extension("exe");
+    if !bin.exists() {
+        let out = Command::new("cargo")
+            .args(["build", "-p", "pi-ext", "--bin", "pi-ext-demo"])
+            .current_dir(repo())
+            .output()
+            .expect("cargo build pi-ext-demo");
+        assert!(
+            out.status.success(),
+            "building pi-ext-demo failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    bin
+}
+
+/// Write a Rust extension (a `pi-ext.toml` manifest pointing at `bin`) into
+/// the project scope at `<work>/.pi/extensions/<name>/`.
+fn write_rust_ext(work: &Path, name: &str, bin: &Path) {
+    let dir = work.join(".pi").join("extensions").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Escape backslashes for the TOML basic string (Windows paths).
+    let bin_escaped = bin.to_string_lossy().replace('\\', "\\\\");
+    let manifest =
+        format!("name = \"{name}\"\ndescription = \"WP-1208 Rust e2e\"\nbin = \"{bin_escaped}\"\n");
+    std::fs::write(dir.join("pi-ext.toml"), manifest).unwrap();
+}
+
+/// A scenario that calls the pi-ext-demo `hello` tool — present only if the
+/// Rust peer loaded.
+fn hello_scenario() -> serde_json::Value {
+    json!({
+        "user_messages": ["hi"],
+        "model_scripts": [[
+            { "tool_call": { "name": "hello", "input": { "name": "world" } } },
+            { "text": "done" }
+        ]]
+    })
+}
+
+/// WP-1208 acceptance: an untrusted project-scope Rust extension is inert
+/// (trust gate: never spawned, its tools absent — zero effect); the explicit
+/// grant (`--approve`) spawns it and its tool works.
+#[test]
+fn rust_project_extension_trust_gate() {
+    let (work, agent) = fixture("wp1208rust");
+    write_rust_ext(&work, "myrust", &pi_ext_demo_bin());
+
+    // Untrusted (headless default "ask"): the gate fires, the peer is never
+    // spawned, and its `hello` tool is absent (the scripted call fails as a
+    // model-script error — exit 2 in NDJSON mode — exactly as if the
+    // extension were not there).
+    let (code, _stdout, stderr) = run_events(&work, &agent, &hello_scenario(), &[]);
+    assert_eq!(
+        code, 2,
+        "untrusted: the scripted `hello` call must fail (model-script)\n{stderr}"
+    );
+    assert!(
+        stderr.contains("trust gate"),
+        "the project-scope Rust extension must hit the trust gate\n{stderr}"
+    );
+    assert!(
+        stderr.contains("unknown tool 'hello'"),
+        "untrusted: the Rust peer's tool must be absent (zero effect)\n{stderr}"
+    );
+
+    // Trusted (--approve): the peer is spawned, its tools load, and the
+    // scripted `hello` call executes and returns the demo's greeting.
+    let (code, stdout, stderr) = run_events(&work, &agent, &hello_scenario(), &["--approve"]);
+    assert_eq!(
+        code, 0,
+        "trusted: the Rust extension must load and work\n{stderr}"
+    );
+    assert!(!stderr.contains("trust gate"), "{stderr}");
+    let lines = event_log(&stdout);
+    let hello = lines
+        .iter()
+        .find(|l| l.get("name").and_then(serde_json::Value::as_str) == Some("hello"))
+        .expect("the scripted hello call must be attempted\n{stdout}");
+    assert_eq!(
+        hello["result_summary"], "Hello, world!",
+        "the Rust peer's hello tool must return the demo greeting\n{hello}"
+    );
+    assert_eq!(hello["blocked"], false, "{hello}");
+    let _ = std::fs::remove_dir_all(&work);
+}

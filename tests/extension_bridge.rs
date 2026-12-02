@@ -5306,3 +5306,159 @@ fn wp1405_sidecar_degraded_full_regression() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+// --- WP-1208: discovery robustness — clean errors for bad Rust manifests ---
+
+/// A minimal TS extension that registers a `goodts` tool returning "ts-ok" —
+/// proves the other extensions still load when a Rust extension is bad.
+const GOODTS_EXT: &str = r#"
+export default function goodTsExtension(pi) {
+  pi.registerTool({
+    name: "goodts",
+    label: "Good TS",
+    description: "Proves the other extensions load",
+    parameters: { type: "object", properties: {} },
+    async execute() {
+      return { content: [{ type: "text", text: "ts-ok" }] };
+    },
+  });
+}
+"#;
+
+/// One headless run (no --print): returns (exit code, stdout event log,
+/// stderr). `ext_dirs` are extra `--extension-dir` values.
+fn run_headless(
+    workdir: &std::path::Path,
+    agent: &std::path::Path,
+    scenario: &Value,
+    ext_dirs: &[&std::path::Path],
+) -> (i32, String, String) {
+    std::fs::create_dir_all(agent).unwrap();
+    let scen = workdir.join("scenario.json");
+    std::fs::write(&scen, scenario.to_string()).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi-rust"));
+    cmd.current_dir(workdir)
+        .arg("--scenario")
+        .arg(scen.display().to_string())
+        .arg("--agent-dir")
+        .arg(agent.display().to_string())
+        .arg("--session-file")
+        .arg(workdir.join("session.jsonl").display().to_string());
+    for d in ext_dirs {
+        cmd.arg("--extension-dir").arg(d.display().to_string());
+    }
+    let out = cmd.output().expect("running pi-rust");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// A scenario that calls the `goodts` tool (present only if the TS extension
+/// loaded) and then finishes.
+fn goodts_scenario() -> Value {
+    json!({
+        "user_messages": ["hi"],
+        "model_scripts": [[
+            { "tool_call": { "name": "goodts", "input": {} } },
+            { "text": "done" }
+        ]]
+    })
+}
+
+/// WP-1208 acceptance: a Rust extension whose manifest `bin` is MISSING is a
+/// clean diagnostic + skip — the run does not crash and the OTHER extensions
+/// (the healthy TS one, loaded via the v7 explicit list) still load and work.
+#[test]
+fn rust_extension_missing_bin_clean_error_others_load() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-wp1208bin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let work = tmp.join("work");
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(agent.join("extensions")).unwrap();
+
+    // A Rust extension (agent scope) whose manifest points at a missing bin.
+    let bad = agent.join("extensions").join("badbin");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(
+        bad.join("pi-ext.toml"),
+        "name = \"badbin\"\ndescription = \"missing bin\"\nbin = \"does-not-exist\"\n",
+    )
+    .unwrap();
+
+    // A healthy TS extension (agent scope) — proves the others still load.
+    std::fs::write(agent.join("extensions").join("goodts.ts"), GOODTS_EXT).unwrap();
+
+    let (code, stdout, stderr) = run_headless(&work, &agent, &goodts_scenario(), &[]);
+    assert_eq!(code, 0, "a missing bin must not crash the run\n{stderr}");
+    // The bad Rust extension is cleanly diagnosed and skipped.
+    assert!(
+        stderr.contains("badbin"),
+        "diagnostic names the extension\n{stderr}"
+    );
+    assert!(
+        stderr.contains("missing"),
+        "diagnostic says the bin is missing\n{stderr}"
+    );
+    // The healthy TS extension still loaded (v7 explicit list) and works.
+    let lines = event_log(&stdout);
+    let good = lines
+        .iter()
+        .find(|l| l.get("name").and_then(Value::as_str) == Some("goodts"))
+        .expect("the goodts call must be attempted\n{stdout}");
+    assert_eq!(
+        good["result_summary"], "ts-ok",
+        "the other extension must load\n{good}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// WP-1208 acceptance: a Rust extension whose `bin` exists but is NOT
+/// executable is a clean diagnostic + skip — no crash. (Unix-only: on
+/// Windows every existing file is considered runnable.)
+#[cfg(unix)]
+#[test]
+fn rust_extension_nonexecutable_bin_clean_error() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-wp1208nexec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let work = tmp.join("work");
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(agent.join("extensions")).unwrap();
+
+    // A bin that exists but has no execute bit.
+    let bin = tmp.join("notexec");
+    std::fs::write(&bin, "#!/bin/sh\necho hi\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let bad = agent.join("extensions").join("nonexec");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(
+        bad.join("pi-ext.toml"),
+        format!(
+            "name = \"nonexec\"\ndescription = \"non-executable bin\"\nbin = \"{}\"\n",
+            bin.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // No other extension: just assert the run survives with a clean error.
+    let scenario = json!({ "user_messages": ["hi"], "model_scripts": [[{ "text": "done" }]] });
+    let (code, _stdout, stderr) = run_headless(&work, &agent, &scenario, &[]);
+    assert_eq!(
+        code, 0,
+        "a non-executable bin must not crash the run\n{stderr}"
+    );
+    assert!(
+        stderr.contains("nonexec"),
+        "diagnostic names the extension\n{stderr}"
+    );
+    assert!(
+        stderr.contains("not executable"),
+        "diagnostic says the bin is not executable\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
