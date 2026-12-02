@@ -18,12 +18,18 @@
 //! `--pi-ext <path>` (resolved against the cwd); the source tree the
 //! running binary was built from (`<root>/target/{debug,release}/pi-rust`
 //! → `<root>/pi-ext`); an enclosing pi-rust checkout found by walking up
-//! from the cwd. When the resolved pi-ext sits in a checkout that carries
-//! a `Cargo.lock`, the lock is copied into the scaffold: the standalone
-//! build then pins the same dependency versions (and, with a shared
-//! `CARGO_TARGET_DIR`, reuses the same compiled artifacts).
+//! from the cwd. When the resolved pi-ext sits in a checkout that
+//! carries a `Cargo.lock`, the lock is copied into the scaffold,
+//! filtered to the scaffold's dependency closure (its two direct deps,
+//! their transitive build deps, pins byte-copied) and re-emitted at
+//! lock `version = 3`: the standalone build then pins the same
+//! dependency versions the checkout compiled (and, with a shared
+//! `CARGO_TARGET_DIR`, reuses the same compiled artifacts) — without
+//! workspace-member entries, and readable by cargo ≥ 1.63 (the
+//! workspace lock is v4, which cargo < 1.78 rejects outright).
 
 use anyhow::{bail, Context, Result};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: pi-rust ext new <name> [--dir <path>] [--pi-ext <path>]
@@ -62,7 +68,12 @@ fn find_pi_ext(explicit: Option<&str>) -> Result<(PathBuf, Option<PathBuf>)> {
                 abs.display()
             );
         }
-        return Ok((abs, None));
+        // The checkout root (where the `Cargo.lock` copy comes from) is
+        // the pi-ext dir's parent — the same derivation as the
+        // auto-detect paths; a vendored copy without a sibling lock
+        // simply skips the copy at the call site.
+        let root = abs.parent().map(Path::to_path_buf);
+        return Ok((abs, root));
     }
     // 1) The source tree the running binary was built from:
     //    <root>/target/{debug,release}/pi-rust → <root>/pi-ext.
@@ -102,6 +113,130 @@ fn toml_path(p: &Path) -> String {
 
 fn write_file(path: &Path, content: &str) -> Result<()> {
     std::fs::write(path, content).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))
+}
+
+/// The scaffold's direct dependencies — the roots of the lock
+/// `filtered_lock` keeps (must match `scaffold_cargo_toml`'s
+/// [dependencies]).
+const SCAFFOLD_LOCK_ROOTS: &[&str] = &["pi-ext", "serde_json"];
+
+/// The package names in a lock block's `dependencies` array: the first
+/// token of each entry — `name`, `name version`, or `name version
+/// (source…)` (the version/source are lock-internal; the name is what
+/// selects the package entry).
+fn lock_dep_names(block: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_deps = false;
+    for line in block.lines() {
+        let t = line.trim();
+        if t.starts_with("dependencies") {
+            // Single-line form: `dependencies = ["a", "b"]`.
+            if let Some(s) = t
+                .strip_prefix("dependencies = [")
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                for part in s.split(',') {
+                    if let Some(n) = lock_dep_name(part) {
+                        out.push(n);
+                    }
+                }
+            } else {
+                in_deps = true; // multi-line form: entries until `]`
+            }
+            continue;
+        }
+        if in_deps {
+            if t == "]" || t == "]," {
+                in_deps = false;
+                continue;
+            }
+            if let Some(n) = lock_dep_name(t) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+fn lock_dep_name(s: &str) -> Option<String> {
+    let s = s.trim().trim_end_matches(',').trim();
+    let s = s.strip_prefix('"')?.strip_suffix('"')?;
+    let n = s.split_whitespace().next()?.to_string();
+    (!n.is_empty()).then_some(n)
+}
+
+/// The checkout's lock, filtered to the scaffold's dependency closure
+/// (the roots + every package their `dependencies` reach) and re-emitted
+/// at `version = 3`. Correct for the standalone crate (no
+/// workspace-member entries — the workspace lock carries ~330 packages
+/// the scaffold never uses) and readable by cargo ≥ 1.63 (the workspace
+/// lock is v4 — cargo < 1.78 hard-errors on it). The kept blocks are
+/// byte-copied, so the version pins are exactly the ones the checkout
+/// compiled (the shared-`CARGO_TARGET_DIR` artifact reuse holds).
+/// `None` when a root (or a reached dep) is missing from the lock — the
+/// caller falls back to the full copy.
+fn filtered_lock(raw: &str, roots: &[&str]) -> Option<String> {
+    // The [[package]] blocks as (name, block-text); a blank line after a
+    // block is part of that block's text (byte-copied fidelity).
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut cur: Option<(String, Vec<String>)> = None;
+    for line in raw.lines() {
+        if line == "[[package]]" {
+            if let Some((n, l)) = cur.take() {
+                blocks.push((n, l.join("\n")));
+            }
+            cur = Some((String::new(), vec![line.to_string()]));
+        } else if let Some(c) = cur.as_mut() {
+            c.1.push(line.to_string());
+            // `name = "…"` — the package name field (dep entries start
+            // with a quote, so they cannot match).
+            if let Some(v) = line.strip_prefix("name = \"") {
+                if let Some(end) = v.find('"') {
+                    c.0.push_str(&v[..end]);
+                }
+            }
+        }
+    }
+    if let Some((n, l)) = cur {
+        blocks.push((n, l.join("\n")));
+    }
+
+    // The closure: roots + every package their dependencies reach.
+    let mut by_name: HashMap<&str, &String> = HashMap::new();
+    for (n, b) in &blocks {
+        by_name.entry(n.as_str()).or_insert(b);
+    }
+    let mut keep: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    for r in roots {
+        if !by_name.contains_key(r) {
+            return None; // incomplete lock — full-copy fallback
+        }
+        keep.insert((*r).to_string());
+        queue.push((*r).to_string());
+    }
+    while let Some(n) = queue.pop() {
+        let Some(block) = by_name.get(n.as_str()) else {
+            return None; // a dep without an entry — corrupt lock, fall back
+        };
+        for d in lock_dep_names(block) {
+            if keep.insert(d.clone()) {
+                queue.push(d);
+            }
+        }
+    }
+
+    let mut out = String::from(
+        "# This file is automatically @generated by Cargo.\n\
+         # It is not intended for manual editing.\n\
+         version = 3\n\n",
+    );
+    for (n, block) in &blocks {
+        if keep.contains(n.as_str()) {
+            out.push_str(block);
+        }
+    }
+    Some(out)
 }
 
 fn scaffold_cargo_toml(name: &str, pi_ext: &Path) -> String {
@@ -563,10 +698,24 @@ pub fn run(args: &[String]) -> Result<i32> {
 
     let base = dir.unwrap_or_else(|| PathBuf::from("."));
     let root = base.join(&name);
-    if root.join("Cargo.toml").exists() {
+    // Refuse a NON-EMPTY target dir: the old guard only looked for a
+    // Cargo.toml, so a prebuilt Rust extension (pi-ext.toml + bin/, no
+    // Cargo.toml — legitimate: the core never builds) would be silently
+    // clobbered, and a same-named TS extension (index.ts) would get a
+    // pi-ext.toml injected — the Rust manifest wins in discovery, so
+    // the TS extension is silently displaced. An empty (or
+    // nonexistent) dir is a fine scaffold target.
+    let mut conflicts: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten().take(3) {
+            conflicts.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    if !conflicts.is_empty() {
         bail!(
-            "{} already exists (refusing to overwrite) — remove it or scaffold into a different --dir",
-            root.display()
+            "{} already exists and is not empty ({}) — refusing to overwrite an existing extension — remove it or scaffold into a different --dir",
+            root.display(),
+            conflicts.join(", ")
         );
     }
     std::fs::create_dir_all(root.join("src"))
@@ -586,22 +735,27 @@ pub fn run(args: &[String]) -> Result<i32> {
     write_file(&root.join("README.md"), &scaffold_readme(&name))?;
     write_file(&root.join(".gitignore"), "/target\n")?;
 
-    // The checkout's Cargo.lock pins the dependency versions for the
-    // standalone build (a fresh standalone resolution could pick newer
-    // versions than the checkout compiled — and a cold registry would
-    // then download + compile a whole new tree).
+    // The checkout's Cargo.lock, filtered to this scaffold's dependency
+    // closure (see `filtered_lock`): pins the same versions the checkout
+    // compiled (a fresh standalone resolution could pick newer versions
+    // and force a cold download + compile of the whole tree), without
+    // workspace-member entries, and readable by older cargo (v3, not the
+    // workspace's v4).
     let mut lock_copied = false;
     if let Some(root_dir) = &checkout_root {
         let lock = root_dir.join("Cargo.lock");
-        if lock.is_file() && std::fs::copy(&lock, root.join("Cargo.lock")).is_ok() {
-            lock_copied = true;
+        if let Ok(raw) = std::fs::read_to_string(&lock) {
+            let content = filtered_lock(&raw, SCAFFOLD_LOCK_ROOTS).unwrap_or(raw);
+            if std::fs::write(root.join("Cargo.lock"), &content).is_ok() {
+                lock_copied = true;
+            }
         }
     }
 
     println!("scaffolded {name} in {}", root.display());
     println!("  pi-ext: {}", pi_ext_path.display());
     if lock_copied {
-        println!("  (the checkout's Cargo.lock was copied — pinned dependency versions)");
+        println!("  (the checkout's Cargo.lock was copied, filtered to the scaffold's deps — pinned versions)");
     }
     println!();
     println!("Next steps:");
@@ -609,4 +763,97 @@ pub fn run(args: &[String]) -> Result<i32> {
     println!("  cargo test              # build + run the standalone harness");
     println!("  cargo build --release   # then install (pi-ext.toml already points at target/release/{name})");
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_lock_keeps_the_dep_closure_only() {
+        let raw = r#"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "pi-rust"
+version = "1.3.2"
+dependencies = [
+ "pi-ext",
+ "reqwest",
+]
+
+[[package]]
+name = "pi-ext"
+version = "1.3.2"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "reqwest"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+dependencies = [
+ "hyper",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.210"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111111111111111111111111111111111111111111111111111111111111111"
+dependencies = [
+ "serde_derive",
+]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.210"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2222222222222222222222222222222222222222222222222222222222222222"
+
+[[package]]
+name = "serde_json"
+version = "1.0.154"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3333333333333333333333333333333333333333333333333333333333333333"
+dependencies = [
+ "serde 1.0.210",
+]
+"#;
+        let out = filtered_lock(raw, SCAFFOLD_LOCK_ROOTS).unwrap();
+        // The closure: the roots + their transitive build deps…
+        for n in ["pi-ext", "serde_json", "serde", "serde_derive"] {
+            assert!(
+                out.contains(&format!("name = \"{n}\"")),
+                "keeps {n}:\n{out}"
+            );
+        }
+        // …and nothing that only the workspace members use.
+        for n in ["pi-rust", "reqwest"] {
+            assert!(
+                !out.contains(&format!("name = \"{n}\"")),
+                "drops {n}:\n{out}"
+            );
+        }
+        // Re-emitted at v3; the pins survive byte-copied.
+        assert!(
+            out.starts_with("# This file is automatically @generated by Cargo.\n"),
+            "{out}"
+        );
+        assert!(out.contains("version = 3"), "{out}");
+        assert!(out.contains("version = \"1.0.154\""), "{out}");
+        assert!(!out.contains("version = 4"), "no v4 header: {out}");
+        // A root missing from the lock → None (the caller falls back to
+        // the full copy).
+        assert!(filtered_lock(raw, &["no-such"]).is_none());
+        // The single-line `dependencies = ["a"]` form.
+        let single = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [\"b\"]\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\n";
+        let out = filtered_lock(single, &["a"]).unwrap();
+        assert!(out.contains("name = \"b\""), "{out}");
+        assert!(!out.contains("version = 4"), "{out}");
+    }
 }

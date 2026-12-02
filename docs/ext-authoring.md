@@ -48,7 +48,10 @@ current directory) writes a working skeleton:
 
 - `<name>` is a letter followed by letters, digits, `-` or `_` (a valid
   cargo package + binary name).
-- Existing directories are refused (no overwrite).
+- Existing **non-empty** directories are refused (no overwrite) — an
+  empty directory is a fine scaffold target (refusing only a
+  `Cargo.toml` would clobber a prebuilt Rust extension or displace a
+  same-named TS one).
 - `--dir <path>` — scaffold into `<path>/<name>`.
 - `--pi-ext <path>` — which `pi-ext` crate to depend on (see below).
 
@@ -69,10 +72,14 @@ coordinate. What works:
    {debug,release}/pi-rust` → `<root>/pi-ext`); (3) an enclosing pi-rust
    checkout found by walking up from the cwd. It then writes
    `pi-ext = { path = "<resolved>" }` into the scaffold's `Cargo.toml` and
-   **copies the checkout's `Cargo.lock`** into the scaffold — the standalone
-   build pins the same dependency versions the checkout compiled (a fresh
-   standalone resolution could pick newer versions and force a cold
-   download + compile of the whole tree). The `Cargo.toml` also carries an
+   **copies the checkout's `Cargo.lock`** into the scaffold, filtered to
+   the scaffold's dependency closure and re-emitted at lock `version = 3`
+   — the standalone build pins the same dependency versions the checkout
+   compiled (a fresh standalone resolution could pick newer versions and
+   force a cold download + compile of the whole tree), without
+   workspace-member entries, and the lock stays readable by older cargo
+   (the workspace lock is v4, which cargo < 1.78 rejects). The
+   `Cargo.toml` also carries an
    empty `[workspace]` table so the crate is standalone no matter where you
    put it (a real extension dir, e.g. `~/.pi/agent/extensions/<name>/`, is
    not in the pi-rust workspace).
@@ -115,14 +122,18 @@ builds once and is installable as-is:
 | `pi-rust --extension-dir <path>` | CLI | always loaded |
 
 Rebuild and, if you moved the crate, keep `bin` pointing at the binary.
-Cross-platform: use a per-target table instead of a single `bin` (the
-build host's triple is selected):
+Cross-platform: a single `bin` works on every platform — on windows the
+core resolves the bare path to its `.exe` variant when the bare file is
+missing (`cargo build` emits `<name>.exe` there, the manifest keeps the
+bare name). To CROSS-COMPILE for other triples, use a per-target table
+instead (the build host's triple is selected; cargo puts each target's
+output under `target/<full-triple>/release/`):
 
 ```toml
 name = "my-ext"
 [bin]
-aarch64-unknown-linux-gnu = "target/aarch64/my-ext"
-x86_64-unknown-linux-gnu  = "target/x86_64/my-ext"
+aarch64-unknown-linux-gnu = "target/aarch64-unknown-linux-gnu/release/my-ext"
+x86_64-unknown-linux-gnu  = "target/x86_64-unknown-linux-gnu/release/my-ext"
 ```
 
 ## Discovery paths (what the core scans)
@@ -319,12 +330,16 @@ cd my-ext && cargo build --release
 ) | ./target/release/my-ext
 ```
 
-Expected stdout (in order): the `init` response
-(`{"id":"init-1","type":"response","command":"init","success":true,"data":{"apiVersion":0}}`),
-the `ready` catalog, the `hello` tool response
-(`data.content[0].text` = `"Hello, World!"`), the `greet` command response
-(`data.args` = `"x"`) — and nothing for the fire-and-forget
-`session_start`. Exit code 0 (stdin EOF; an explicit
+Expected stdout: first the `init` response
+(`{"id":"init-1","type":"response","command":"init","success":true,"data":{"apiVersion":0}}`)
+and the `ready` catalog (the handshake completes before dispatch
+starts), then the `hello` tool response
+(`data.content[0].text` = `"Hello, World!"`) and the `greet` command
+response (`data.args` = `"x"`) — **in either order**: the runtime runs
+one concurrent task per line, so correlate each response by its echoed
+`id` (a sequential, one-request-at-a-time pipeline IS ordered); and
+nothing for the fire-and-forget `session_start`. Exit code 0 (stdin EOF;
+an explicit
 `{"id":"…","type":"session_shutdown","event":{"type":"sessionShutdown","reason":"user"}}`
 line exits 0 as well — the scaffold's harness test drives it).
 
