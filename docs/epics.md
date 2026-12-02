@@ -13,7 +13,7 @@ From M12 on, the plan lives in this file; M1–M11 history stays in
 ## Milestones
 
 - **M11 — v1: project trust & sealing** → delivered 2026-11-21 (v1.0.0 released); history in the milestone/feature docs linked above
-- **M12 — native Rust extension platform** → E1
+- **M12 — native Rust extension platform** → delivered 2026-12-01 (E1 complete: E1S1–E1S5)
 - **M13 — custom model providers** → E2
 - **M14 — core-native model providers** → E3
 - **M15 — Provider Plugin Platform (core-native API libraries)** → E4
