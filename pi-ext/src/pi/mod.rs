@@ -683,8 +683,9 @@ pub use crate::wire::{
     MessageContent, MessageEndEvent, MessageStartEvent, MessageUpdateEvent, ModelRef,
     ModelSelectEvent, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent,
     SessionCompactFailedEvent, SessionInfoChanged, SessionShutdownEvent, SessionStartEvent,
-    ThinkingLevelSelectEvent, ToolCallEvent, ToolCallEventResult, ToolResultEvent,
-    ToolResultEventResult, TurnEndEvent, TurnStartEvent, UserBashEvent, UserBashEventResult,
+    SystemPromptOptions, ThinkingLevelSelectEvent, ToolCallEvent, ToolCallEventResult,
+    ToolResultEvent, ToolResultEventResult, TurnEndEvent, TurnStartEvent, UserBashEvent,
+    UserBashEventResult,
 };
 
 #[cfg(test)]

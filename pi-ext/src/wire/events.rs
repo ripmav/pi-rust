@@ -64,6 +64,18 @@ pub struct BeforeAgentStartEvent {
     /// command carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// The core's `BuildSystemPromptOptions` snapshot (upstream's
+    /// `event.systemPromptOptions`: `cwd`, `selectedTools`, `skills`,
+    /// `sections`, …) — filled from the command's top-level
+    /// `systemPromptOptions` field by the dispatch core, `None` when
+    /// the command carries none (WP-1214). The core-extension view is
+    /// READ-ONLY: a port changes sections through
+    /// [`BeforeAgentStartResult::sections`], the 1:1 map of the
+    /// original's in-place `event.systemPromptOptions.sections`
+    /// mutation (the sidecar's TS handlers still mutate the shared
+    /// object in place — the sidecar path is unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_options: Option<SystemPromptOptions>,
 }
 
 /// `BuildSystemPromptOptions` JSON subset the core sends with
@@ -495,6 +507,18 @@ pub struct BeforeAgentStartResult {
     pub messages: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// The section set/delete (WP-1214) — the 1:1 map of the
+    /// original's in-place `event.systemPromptOptions.sections`
+    /// mutation (the Rust handler cannot mutate the borrowed event,
+    /// so it returns the change): a string value SETs the section,
+    /// `null` DELETES it (the same null=delete semantics as
+    /// [`SystemPromptOptions::sections`]). The core applies the patch
+    /// to the run's options and renders the set sections into the
+    /// system prompt; a returned `system_prompt` (a forced prompt) is
+    /// opaque and wins — the sections render only when no handler
+    /// replaced the prompt (upstream precedence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 /// `input` response `data` (upstream `InputEventResult`): transforms

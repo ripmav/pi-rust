@@ -1352,14 +1352,44 @@ impl BridgeRuntime {
         })
     }
 
+    /// Apply one source's section set/delete patch (a string SETs a
+    /// section, any non-string value — `null` — DELETES it) to the
+    /// accumulated sections map (WP-1214: upstream's handlers share the
+    /// one options object, so a later patch wins per key).
+    fn apply_sections_patch(cur: &mut Value, patch: &serde_json::Map<String, Value>) {
+        let Some(map) = cur.as_object_mut() else {
+            return;
+        };
+        for (k, v) in patch {
+            match v {
+                Value::String(s) => {
+                    map.insert(k.clone(), json!(s));
+                }
+                _ => {
+                    map.remove(k);
+                }
+            }
+        }
+    }
+
     /// `before_agent_start`: the custom messages concatenate in order; the
     /// returned `systemPrompt` threads (each peer sees the previous peer's
-    /// final prompt, the last returned one wins).
+    /// final prompt, the last returned one wins); the section set/delete
+    /// patches thread the same way (WP-1214: each source sees the previous
+    /// source's applied sections — upstream's shared options object) and
+    /// accumulate in order in the combined answer (the core renders the
+    /// set sections into the run's prompt; a returned `systemPrompt`
+    /// replaces it — the upstream precedence lives in the agent loop).
     async fn decision_before_agent_start(&self, payload: Value) -> Decision {
         let mut prompt = payload
             .get("systemPrompt")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let mut sections = payload
+            .get("systemPromptOptions")
+            .and_then(|o| o.get("sections"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let mut messages: Vec<Value> = Vec::new();
         let mut answers: Vec<Value> = Vec::new();
         for s in self.sources() {
@@ -1367,12 +1397,23 @@ impl BridgeRuntime {
             if let Some(sp) = &prompt {
                 line["systemPrompt"] = json!(sp);
             }
+            // Thread the accumulated sections (the sidecar merges them
+            // with its own options stand-ins; a legacy line without the
+            // field gets one only when a patch is in flight).
+            if line.get("systemPromptOptions").is_some() {
+                line["systemPromptOptions"]["sections"] = sections.clone();
+            } else if !sections.as_object().is_some_and(|o| o.is_empty()) {
+                line["systemPromptOptions"] = json!({ "sections": sections.clone() });
+            }
             if let Some(data) = self.source_decision(&s, "before_agent_start", line).await {
                 if let Some(ms) = data.get("messages").and_then(Value::as_array) {
                     messages.extend(ms.iter().cloned());
                 }
                 if let Some(sp) = data.get("systemPrompt").and_then(Value::as_str) {
                     prompt = Some(sp.to_string());
+                }
+                if let Some(patch) = data.get("sections").and_then(Value::as_object) {
+                    Self::apply_sections_patch(&mut sections, patch);
                 }
                 answers.push(data);
             }
@@ -1388,6 +1429,23 @@ impl BridgeRuntime {
                     out.insert("systemPrompt".into(), json!(sp));
                     changed = true;
                 }
+            }
+            // The accumulated section set/delete (the per-answer patches in
+            // order — a later set/delete wins, the shared-object
+            // semantics). Omitted when nothing is left.
+            let mut cur = payload
+                .get("systemPromptOptions")
+                .and_then(|o| o.get("sections"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            for d in datas {
+                if let Some(patch) = d.get("sections").and_then(Value::as_object) {
+                    Self::apply_sections_patch(&mut cur, patch);
+                }
+            }
+            if cur.as_object().is_some_and(|o| !o.is_empty()) {
+                out.insert("sections".into(), cur);
+                changed = true;
             }
             // No contribution at all: null (the single-peer fast path is
             // preserved verbatim by `combine` — this arm only runs with

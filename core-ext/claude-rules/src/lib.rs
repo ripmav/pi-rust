@@ -149,6 +149,7 @@ impl Extension for ClaudeRules {
             system_prompt: Some(format!(
                 "{base}{PROJECT_RULES_HEADER}{rules_list}{PROJECT_RULES_FOOTER}"
             )),
+            sections: None,
         })
     }
 }
@@ -252,6 +253,7 @@ mod tests {
             images: None,
             message: None,
             system_prompt: system_prompt.map(str::to_string),
+            system_prompt_options: None,
         }
     }
 
@@ -427,6 +429,7 @@ mod tests {
                     "BASE PROMPT\n\n## Project Rules\n\nThe following project rules are available in .claude/rules/:\n\n- .claude/rules/testing.md\n\nWhen working on tasks related to these rules, use the read tool to load the relevant rule files for guidance.\n"
                         .to_string()
                 ),
+                sections: None,
             }
         );
 

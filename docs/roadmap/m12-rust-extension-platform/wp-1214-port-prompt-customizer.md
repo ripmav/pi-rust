@@ -1,6 +1,6 @@
 # WP-1214 — Port `prompt-customizer`
 
-**Milestone:** M12 · **Story:** E1S4 · **Size:** S · **Status:** open · **Depends on:** WP-1210
+**Milestone:** M12 · **Story:** E1S4 · **Size:** S · **Status:** done — PR #201 (stack #192, stacked on the WP-1213 branch), CI 7/7 green (run 46414504646) · **Depends on:** WP-1210
 
 ## Goal
 The `systemPromptOptions.sections` reference port

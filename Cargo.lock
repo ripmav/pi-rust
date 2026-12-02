@@ -1619,6 +1619,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "prompt-customizer"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "pi-ext",
+ "serde_json",
+]
+
+[[package]]
 name = "psm"
 version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"

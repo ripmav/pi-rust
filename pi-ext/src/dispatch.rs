@@ -282,6 +282,17 @@ pub(crate) fn dispatch_event(
                             .get("systemPrompt")
                             .and_then(Value::as_str)
                             .map(str::to_string);
+                        // The upstream `event.systemPromptOptions`
+                        // (WP-1214): the top-level command field (the
+                        // core's BuildSystemPromptOptions subset,
+                        // threaded per peer with each peer's section
+                        // changes applied), filled in so a handler
+                        // reads the same options the original's
+                        // `event.systemPromptOptions` carries.
+                        ev.system_prompt_options = v
+                            .get("systemPromptOptions")
+                            .cloned()
+                            .and_then(|o| serde_json::from_value(o).ok());
                         match ext.on_before_agent_start(&ev, ctx) {
                             Some(r) => serde_json::to_value(r).unwrap(),
                             // No additions, no prompt change: the empty
