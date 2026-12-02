@@ -50,10 +50,14 @@ jobs:
         uses: ./.github/actions/catalog-verify
 
       - name: Build
-        run: cargo build
+        # WP-1209 review fix: --workspace — the bare commands covered
+        # only the root package (the root Cargo.toml is a non-virtual
+        # manifest); `pi-ext`, `core-ext/hello` and the example cdylib
+        # never built or tested in CI (the dlopen e2e ran locally only).
+        run: cargo build --workspace
 
       - name: Test
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Sidecar smoke
         run: node sidecar/smoke.mjs
@@ -61,6 +65,9 @@ jobs:
   clippy:
     name: clippy
     # Hard gate from WP-902: the clippy baseline (0 warnings) landed here.
+    # WP-1209 review fix: --workspace — the bare command covered only the
+    # root package (it never linted `pi-ext`); `pi-ext`'s pre-existing
+    # warnings print under the wider scope but don't fail this job.
     # D14: the bundled catalog is the committed catalog/ snapshot — build.rs
     # no longer reads the upstream tree, so this job needs no upstream clone
     # or npm build.
@@ -73,7 +80,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets
+      - run: cargo clippy --workspace --all-targets
 
   fmt:
     name: rustfmt

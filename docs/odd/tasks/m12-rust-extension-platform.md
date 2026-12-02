@@ -750,3 +750,104 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `rust_extension_missing_bin_clean_error_others_load` still green (no
   behavior change beyond the new rejections). CI 7/7 green
   (run 46253428708).
+- **L20** (2026-11-29): WP-1209 delivered — PR #196
+  (`feat/wp-1209-port-hello`, stack #192 on #195): the first port
+  (ADR 0005) — `core-ext/hello` (a new workspace member), the upstream
+  `hello.ts` as a cdylib — the smallest end-to-end proof of the core
+  chain (cdylib → `pi-ext` core target → dlopen). Tool parity with
+  `hello.ts` field for field (name `hello`, label `Hello`, description
+  `A simple greeting tool`, parameters one required `name: string`
+  (`description: "Name to greet"`) — the TypeBox
+  `Type.Object({ name: Type.String(…) })` shape — and the result one
+  text block `Hello, <name>!` + `details: { greeted: <name> }`; pinned
+  by the e2e's full-tool-JSON + full-result-JSON assertions). Shape =
+  the WP-1206 example as the clean minimal reference for the remaining
+  ports (WP-1212–1216): `pi_ext_core_init_v1` entry, the `Extension`
+  trait on the vtable transport, state behind `user_data` (none —
+  stateless), no demo cruft / panic scaffolding; deps `pi-ext` +
+  `serde_json` only (what the example cdylib uses; `libloading`
+  dev-dep for the host). e2e (the WP-1206 test-host style):
+  `core-ext/hello/tests/host.rs` dlopens the cdylib — the same scenario
+  as the unmodified original's `extension_tool_call` step
+  (`{"name": "bridge"}` → exactly `Hello, bridge!` + the `details`);
+  A/B baseline: the TS original still green through the sidecar
+  (`bridge_scenario_end_to_end`, untouched). The in-core e2e (loading
+  through the real core) arrives with WP-1210. Full workspace suite
+  green (568 passed), `cargo fmt` clean, clippy no new warnings (the
+  hello crate lints clean; the CI clippy scope — `cargo clippy
+  --all-targets` on the root package — is unchanged; `pi-ext`'s
+  pre-existing lints are outside that scope and untouched). Docs: test
+  matrix `docs/tests/hello-core-host.md` (T-01…T-03), the
+  first-production-port pointer in `docs/core-extension-abi.md`'s
+  Example section. E1S4 at 1/6, next: WP-1210 (or the next E1S story).
+  CI 7/7 green (run 46258341829).
+- **L21** (2026-11-29): WP-1209 bug-review fixes 1–3 (PR #196 review
+  round):
+  1. **HIGH — CI never built or tested the `hello` crate** (nor
+     `pi-ext`, nor the example cdylib): the root `Cargo.toml` is a
+     non-virtual manifest (root package + `[workspace]`), so the CI jobs'
+     bare `cargo build` / `cargo test` / `cargo clippy --all-targets`
+     covered only the root package — the WP's central dlopen e2e ran
+     locally only. Fixed in `.github/workflows/ci.yml`: test job →
+     `cargo build --workspace` + `cargo test --workspace`, clippy job →
+     `cargo clippy --workspace --all-targets` (the hello e2e now runs in
+     CI on all three OSes). `release.yml` unchanged (it builds the root
+     binary + the provider plugins — the core-ext crates are WP-1210's
+     in-core loading, out of scope); the bench + fresh-clone `cargo
+     build --release` stay root-only on purpose (they bench/smoke the
+     `pi-rust` binary per the README; the workspace debug build is
+     covered by the test job). Consequence of the wider clippy scope:
+     `pi-ext`'s `core::init` carried a pre-existing error
+     (`not_unsafe_ptr_arg_deref` — correctness lint, deny-by-default: a
+     safe pub fn dereferenced the host's raw vtable pointer) → now
+     `unsafe fn` (the contract is its `# Safety` doc); the cdylib
+     entries are now `unsafe extern "C" fn` (the shape the test hosts
+     and the provider-plugin loader already type the symbol; the C ABI
+     is unchanged — the ABI doc is in C). The wider scope also surfaced
+     four pre-existing trivial lints in the test hosts (three
+     `clone_on_copy` on the `Copy` callback table, one rustdoc list
+     item) — removed. First CI run with the new scope (46280449031) then
+     exposed a second class of hole: the dlopen test hosts had only
+     ever compiled on aarch64 (this machine) — on x86_64, `CString
+     ::as_ptr()` (`*const c_char` = `*const i8`) mismatches the vtable's
+     `*const u8` slots (E0308 in both test files). Fixed with the same
+     portable byte-pointer pattern pi-ext's `CStr8` already uses (a
+     test-local `Cstr8` wrapper around each host's `cstr()` helper —
+     all call sites unchanged), and the missing `#[allow
+     (clippy::unnecessary_cast)]` on `CStr8` itself (the cast is a
+     no-op where `c_char` is already `u8`) — one pre-existing warning
+     gone (17 → 16). Verified with `cargo check --workspace
+     --all-targets --target x86_64-unknown-linux-gnu` (0 errors) before
+     pushing. `pi-ext`'s 16 pre-existing warnings (11 let-else,
+     4 enum size, 1 `Option::map`) + the root trust-test
+     `unused_mut` remain: they print under the wider scope, don't fail
+     the job (no `-D warnings`), and are out of scope here.
+  2. **MED — the `hello` handler had no input validation**
+     (`core-ext/hello/src/lib.rs`): a missing/non-string `name` yielded
+     a SUCCESS `Hello, !` + `details {"greeted":""}` (the
+     `unwrap_or_default` was copied from the WP-1206 example `echo`),
+     while the upstream original rejects it (zod required; the
+     in-process core returns a validation error). Now `name` is
+     required — the handler's `Err` becomes an `isError` tool result
+     (text = `hello: missing or non-string 'name'` — the in-process
+     error convention, the same shape the dispatch converts the
+     upstream's throws into). The example's `echo`
+     (`examples/pi-ext-core-example/src/lib.rs`) got the same fix: same
+     anti-pattern, and the example is the reference the next five ports
+     (WP-1212–1216) copy — a silently-accepting demo tool would have
+     inherited the bug (the demo's intentional `boom` panic scaffolding
+     stays).
+  3. **LOW — the e2e covered only the happy path**
+     (`core-ext/hello/tests/host.rs`): after the happy call,
+     `invoke_tool("hello", {})` → assert the `isError` result, then
+     re-run the happy call → assert the extension survived the error
+     call (the next five ports inherit at least happy + one error).
+  Tests: hello e2e T-04 (matrix `docs/tests/hello-core-host.md`,
+  shutdown renumbered T-05), the example e2e's T-04 extended (matrix
+  `docs/tests/pi-ext-core-host.md`: `invoke_tool("echo", {})` →
+  `isError` result). Full workspace `cargo test` green, `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors, no new warnings (the output is
+  exactly the pre-existing set above).
+  CI 7/7 green (run 46281964344) — the first run that
+  actually compiled and tested the hello crate (and `pi-ext`, the
+  example) on all three OSes.

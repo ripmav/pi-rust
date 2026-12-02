@@ -10,7 +10,8 @@
 //!
 //! ```ignore
 //! #[no_mangle]
-//! pub extern "C" fn pi_ext_core_init_v1(api: *const pi_ext::core::PiCoreApi) -> i32 {
+//! pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const pi_ext::core::PiCoreApi) -> i32 {
+//!     // SAFETY: the host passes a valid vtable for the init call.
 //!     pi_ext::core::init(api, MyExtension::default())
 //! }
 //! ```
@@ -382,13 +383,19 @@ impl Drop for InitTakedown {
 /// ABI version mismatch, already initialized, panicking `init`) — the
 /// host must skip the extension, never crash, and discard anything
 /// registered during the failed init.
-pub fn init<E: Extension + 'static>(api: *const PiCoreApi, ext: E) -> i32 {
+///
+/// # Safety
+/// `api` must be NULL or point to a valid `PiCoreApi` that the host
+/// keeps valid for the duration of the call (the extension copies what
+/// it needs).
+pub unsafe fn init<E: Extension + 'static>(api: *const PiCoreApi, ext: E) -> i32 {
     if api.is_null() {
         eprintln!("[pi-ext] core init: NULL PiCoreApi — init failed");
         return 1;
     }
-    // SAFETY: the host keeps the vtable valid for the init call; the
-    // extension copies what it needs.
+    // SAFETY: the caller's contract (see the `# Safety` section) — the
+    // host keeps the vtable valid for the init call; the extension
+    // copies what it needs.
     let api = unsafe { &*api };
     if api.abi_version != PI_EXT_CORE_API_VERSION {
         eprintln!(
@@ -646,7 +653,11 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
 struct CStr8(CString);
 impl CStr8 {
     fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr() as *const u8
+        // The cast is a no-op where `c_char` is already `u8` (aarch64).
+        #[allow(clippy::unnecessary_cast)]
+        {
+            self.0.as_ptr() as *const u8
+        }
     }
 }
 
@@ -1763,8 +1774,15 @@ mod tests {
             min
         }
         // A version mismatch fails before touching any state.
-        assert_eq!(init::<PanickingInit>(&api(999), PanickingInit), 1);
-        assert_eq!(init::<Good>(&api(PI_EXT_CORE_API_VERSION + 1), Good), 1);
+        // SAFETY: the test vtables are valid for the init calls.
+        assert_eq!(
+            unsafe { init::<PanickingInit>(&api(999), PanickingInit) },
+            1
+        );
+        assert_eq!(
+            unsafe { init::<Good>(&api(PI_EXT_CORE_API_VERSION + 1), Good) },
+            1
+        );
         // A panicking `init`: caught, clean failure, no state
         // installed (a later init can still succeed) — and no leaked
         // runtime threads (the partially-created state, incl. its
@@ -1772,7 +1790,7 @@ mod tests {
         // `Runtime::drop` blocks until the worker threads exit).
         let before = min_threads();
         assert_eq!(
-            init::<PanickingInit>(&api(PI_EXT_CORE_API_VERSION), PanickingInit),
+            unsafe { init::<PanickingInit>(&api(PI_EXT_CORE_API_VERSION), PanickingInit) },
             1
         );
         let after = min_threads();
@@ -1783,11 +1801,17 @@ mod tests {
             );
         }
         // A good init: success.
-        assert_eq!(init::<Good>(&api(PI_EXT_CORE_API_VERSION), Good), 0);
+        assert_eq!(
+            unsafe { init::<Good>(&api(PI_EXT_CORE_API_VERSION), Good) },
+            0
+        );
         // A second init on the same library: a clean failure.
-        assert_eq!(init::<Good>(&api(PI_EXT_CORE_API_VERSION), Good), 1);
+        assert_eq!(
+            unsafe { init::<Good>(&api(PI_EXT_CORE_API_VERSION), Good) },
+            1
+        );
         // NULL api: a clean failure (the version check is never
         // reached).
-        assert_eq!(init::<Good>(std::ptr::null(), Good), 1);
+        assert_eq!(unsafe { init::<Good>(std::ptr::null(), Good) }, 1);
     }
 }

@@ -363,3 +363,5 @@ ready catalog, init-time vtable calls, tool/command round-trips, the
 boundary, shutdown + re-init, version mismatch) — is the CI dlopen gate
 (`cargo test -p pi-ext-core-example`, Linux; the cdylib must at minimum
 compile on all three targets).
+The first production port of the shape is the minimal reference cdylib
+[`core-ext/hello`](../core-ext/hello/) (WP-1209, [ADR 0005](adr/0005-bridge-matrix-ports-as-core-extensions.md)) — the upstream `hello.ts` as one stateless tool (its dlopen host, `core-ext/hello/tests/host.rs`, pins the field-for-field parity with the TS original).
