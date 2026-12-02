@@ -1958,3 +1958,25 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   itself is closed by the Drop — verified 0 after full runs). PR #205
   (stack #192, on top of #204); PR body updated (lock-copy + refusal
   claims now match the code).
+
+- **L39** (2026-12-02): release-smoke bug fix (v1.4.0, all 3 build jobs
+  red) — `find_core_ext_dir` walked cwd BEFORE the executable's dir, so a
+  packed release binary run from a checkout of the repo (the release
+  smoke's layout) found the repo's `core-ext/` SOURCE dir (no manifest,
+  no packed libraries) first and loaded the bundled extensions silently
+  not at all (`smoke FAIL: core extension hello not loaded` on
+  linux-gnu/darwin/windows; the provider plugins — exe-dir-only
+  discovery — loaded fine, which is how the asymmetry was spotted).
+  Fix: the exe dir is walked first (the packed binary finds its own
+  `core-ext/` regardless of cwd); the dev-tree source hit still loads
+  nothing as before (the e2e stages via `PI_RUST_CORE_EXT_DIR`, which
+  wins over both walks). Regression e2e `packed_dir_wins_over_the_cwd_source_shadow`
+  (tests/core_ext.rs): the release layout (copied binary next to a
+  packed `core-ext/`) run from a cwd carrying a source `core-ext/`
+  shadow, no override — asserts the load line. Docs re-synced
+  (core-extension-abi.md steps + override bullet, architecture.md
+  discovery line). Local note: `bridge::tests::n_peer_sidecar_plus_two_fake_peers_kill_one`
+  fails locally on a CLEAN main too (the sidecar imports the vendored
+  `upstream/packages/coding-agent/dist/index.js`, gitignored + built by
+  the CI's upstream step — an environment artifact, not a regression;
+  green on CI).

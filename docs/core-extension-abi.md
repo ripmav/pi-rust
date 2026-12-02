@@ -382,11 +382,15 @@ that no extension is ever loaded from).
 1. **Dir discovery** — `find_core_ext_dir(cwd)` (`src/coreext.rs`, the
    `find_sidecar` pattern): the `PI_RUST_CORE_EXT_DIR` override (must be
    an existing dir), then a `core-ext/` subdirectory found within six
-   levels **upward from `cwd`**, then the same walk from the
-   **executable's dir** (a packed binary finds its own `core-ext/`
-   regardless of cwd). `None` = no packed `core-ext/` dir — no core
-   extensions (the dev mode: the repo's `core-ext/` source dirs carry no
-   `libpi-ext-*` libraries, so even a dev-tree hit loads nothing).
+   levels **upward from the executable's dir**, then the same walk from
+   `cwd`. The exe dir is FIRST: a packed binary must find its own
+   bundled `core-ext/` regardless of cwd — a cwd-upward hit on the
+   repo's `core-ext/` SOURCE dir (run from a checkout, the release
+   smoke's layout) would shadow the packed dir and load nothing
+   (v1.4.0 release smoke, 2026-12-02). `None` = no core-ext dir at
+   all — no core extensions. A dev-tree hit (the repo's `core-ext/`
+   source dirs carry no `libpi-ext-*` libraries) loads nothing (the dev
+   mode; the e2e stages via the override).
 2. **Manifest gate** — every library in the dir is loaded only through
    the dir's `manifest.json` ([shape below](#the-packed-install-layout)).
    A missing or unparseable manifest refuses **every** library (without
@@ -491,8 +495,8 @@ library per core extension:
 - `PI_RUST_CORE_EXT_DIR` overrides the dir (mirrors `PI_RUST_SIDECAR`).
   A set-but-broken value (missing path or not a directory) logs ONE
   diagnostic (`PI_RUST_CORE_EXT_DIR=… is not a directory — no core
-  extensions loaded`) and the normal discovery (cwd-upward, then the
-  executable's dir) still proceeds — it never silently yields an empty
+  extensions loaded`) and the normal discovery (the executable's dir
+  upward, then cwd) still proceeds — it never silently yields an empty
   registry.
 
 ### Decision order & the TUI surface
