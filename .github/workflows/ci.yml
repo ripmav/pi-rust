@@ -116,31 +116,65 @@ jobs:
 
       - name: Build (release)
         run: cargo build --release
+      - name: Build (release, Rust bench peer)
+        # WP-1211 (D1 re-check): the `pi-ext-demo` binary — the Rust v6
+        # peer the `--bench` loop is re-pointed at for the second run.
+        run: cargo build --release -p pi-ext --bins
       - name: Bench + compare against baseline
         run: |
-          # Three samples, compared by per-metric median: single shared-runner
-          # samples of the same code vary widely (observed throughput
-          # 5780/6579/7621 events/s), so a one-sample gate is not stable.
+          # Three samples per run, compared by per-metric median: single
+          # shared-runner samples of the same code vary widely (observed
+          # throughput 5780/6579/7621 events/s), so a one-sample gate is
+          # not stable.
+          #
+          # Two runs (WP-1211): the sidecar bench (the existing metrics)
+          # and the Rust-peer bench — the SAME `--bench` loop re-pointed
+          # at a Rust extension peer (discovered via bench-peer/pi-ext.toml;
+          # no TS extension, so the Rust-only rule skips the sidecar and
+          # every decision round-trips to the Rust peer).
+          mkdir -p bench-peer
+          printf 'name = "bench-peer"\nbin = "../target/release/pi-ext-demo"\n' > bench-peer/pi-ext.toml
           for i in 1 2 3; do
             set +e
             line="$(./target/release/pi-rust --bench --agent-dir "$(mktemp -d)" 2>>bench-stderr.log | grep '"cold_start_ms"')"
             set -e
             if [ -z "$line" ]; then
-              echo "bench sample $i produced no usable output; stderr:"
+              echo "sidecar bench sample $i produced no usable output; stderr:"
               cat bench-stderr.log
               exit 1
             fi
             echo "$line" >> bench-samples.jsonl
           done
+          for i in 1 2 3; do
+            set +e
+            line="$(./target/release/pi-rust --bench --agent-dir "$(mktemp -d)" --extension-dir bench-peer 2>>bench-stderr-rust.log | grep '"cold_start_ms"')"
+            set -e
+            if [ -z "$line" ]; then
+              echo "Rust-peer bench sample $i produced no usable output; stderr:"
+              cat bench-stderr-rust.log
+              exit 1
+            fi
+            echo "$line" >> bench-samples-rust.jsonl
+          done
           python3 - <<'EOF'
           import json, statistics, sys
-          samples = [json.loads(l) for l in open("bench-samples.jsonl") if l.strip()]
+          # (sample file, emitted key, baseline key): both bench runs emit
+          # the same JSON keys, so each baseline metric is mapped to the
+          # run that produces it (WP-1211: the Rust-peer run's
+          # bridge_events_per_sec is rust_peer_bridge_events_per_sec).
+          KEYS = [
+              ("bench-samples.jsonl", "cold_start_ms", "cold_start_ms"),
+              ("bench-samples.jsonl", "idle_rss_mb", "idle_rss_mb"),
+              ("bench-samples.jsonl", "bridge_events_per_sec", "bridge_events_per_sec"),
+              ("bench-samples-rust.jsonl", "bridge_events_per_sec", "rust_peer_bridge_events_per_sec"),
+          ]
+          samples = {f: [json.loads(l) for l in open(f) if l.strip()] for f, _, _ in KEYS}
           base = json.load(open("benches/baseline.json"))
           # Per-metric band: idle RSS is noisy on shared runners (±1.5 MB
           # jitter) — a 50% band still catches real allocation regressions.
           BAND = {"idle_rss_mb": 0.5}
           def band(k): return BAND.get(k, 0.2)
-          med = {k: statistics.median(s[k] for s in samples) for k in base}
+          med = {bk: statistics.median(s[k] for s in samples[f]) for f, k, bk in KEYS}
           bad = []
           for k, v in base.items():
               g = med[k]
@@ -153,7 +187,7 @@ jobs:
               for b in bad:
                   print(" -", b)
               sys.exit(1)
-          print("bench within band of baseline (median of 3 samples)")
+          print("bench within band of baseline (median of 3 samples per run)")
           EOF
 
   fresh-clone:

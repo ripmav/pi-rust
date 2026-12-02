@@ -635,7 +635,7 @@ sidecar/        Node sidecar (protocol server, API shim, dialogs, session view, 
 tests/          e2e integration tests (spawn core + sidecar + unmodified extensions)
 tests/fixtures/ test-only fixture extensions (clearly marked; not upstream code)
 docs/           bridge-protocol.md (protocol contract), cli-reference.md (diff-tested CLI reference), parity/ (upstream parity audits)
-benches/        baseline.json — perf baseline for the CI bench job (WP-905)
+benches/        baseline.json — perf baseline for the CI bench job (WP-905; the Rust-peer `rust_peer_bridge_events_per_sec` metric is WP-1211)
 odd/tasks/      feature spec + task log per milestone (S#/L# entries)
 upstream/       earendil-works/pi @ 64a15f4 (gitignored reference clone)
 ```
@@ -665,9 +665,11 @@ upstream/       earendil-works/pi @ 64a15f4 (gitignored reference clone)
   never the key or the URL.
 - **Bench/regression noise in CI** — the CI `bench` job compares against
   `benches/baseline.json` with a per-metric band (timing/throughput 20%,
-  idle RSS 50% — shared runners jitter RSS ±1.5 MB); refresh the
-  baseline (re-run + commit) on toolchain bumps or new hardware, not on
-  every flake.
+  idle RSS 50% — shared runners jitter RSS ±1.5 MB); two runs — the sidecar
+  bench and the Rust-peer bench (the `--bench` loop re-pointed at a Rust
+  extension peer, WP-1211), each 3 samples, compared by per-metric median;
+  refresh the baseline (re-run + commit) on toolchain bumps or new
+  hardware, not on every flake.
 
 ## Roadmap status
 

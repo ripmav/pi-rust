@@ -1,6 +1,6 @@
 # WP-1211 — Mixed session + bench re-check
 
-**Milestone:** M12 · **Story:** E1S3 · **Size:** S · **Status:** open · **Depends on:** WP-1207, WP-1208, WP-1210
+**Milestone:** M12 · **Story:** E1S3 · **Size:** S · **Status:** done — PR #198 (stack #192, stacked on the WP-1210 branch), CI 7/7 green (run 46338867267) · **Depends on:** WP-1207, WP-1208, WP-1210
 
 ## Goal
 Prove all three extension sources in one session, and measure the

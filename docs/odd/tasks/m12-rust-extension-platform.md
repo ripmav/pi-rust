@@ -1119,3 +1119,58 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   — the first run (46326463170) was red on macOS only, the pre-existing
   hello-e2e shared-target-dir race (fixed in the follow-up test commit,
   see the flake note above).
+- **L25** (2026-11-30): WP-1211 delivered — mixed session + bench
+  re-check (E1S3's last acceptance half). All three extension sources in
+  ONE session, proven end-to-end against the real binary
+  (`tests/mixed_session.rs`, matrix `docs/tests/mixed_session.md`):
+  a TS extension (`tests/fixtures/mixed-hello.ts` via the sidecar —
+  registers `hello` + `ts_greet`; its `tool_call` handler adds
+  `sidecar_touched: true` in place when the input carries a `gate`), a
+  Rust user extension (the `pi-ext-demo` bridge subprocess, discovered
+  through its `pi-ext.toml` manifest, CLI scope) and the core
+  extensions (the real `hello` cdylib + a NEW `gate` cdylib fixture —
+  `tests/fixtures/core-ext-gate`, a workspace member that subscribes
+  `tool_call` and blocks on `input.gate == "block"` — packed into a
+  `core-ext/` layout via `PI_RUST_CORE_EXT_DIR`). T-01/T-02: tools from
+  all three sources callable in one run (`hello` → the core extension —
+  the session toolResult carries its `details {greeted}`, pinning the
+  in-process responder; `ts_greet` → the sidecar; `ask` → the Rust
+  peer's dialog tool, headless no-UI default `declined`, no dialog
+  crosses the bridge) and the `hello` NAME collision across all three
+  sources: the earlier source (the core extension) wins, the sidecar's
+  and the peer's tools are dropped with the once-per-collision
+  diagnostics. T-03/T-04: the decision combination ORDER (core-ext first
+  → sidecar → user peer) with first-block-wins — the core gate blocks a
+  flagged `tool_call` (the sidecar's transform never applied, the peer
+  never asked — the short-circuit is observable in the final input), and
+  when it passes the sidecar's transform threads through while the Rust
+  peer's null response contributes nothing (the final input is EXACTLY
+  `{command, gate, sidecar_touched}`; the transformed input executes).
+  D1 performance re-check (measure only — optimization out of scope):
+  the `--bench` loop re-pointed at a Rust extension peer with NO core
+  change (with only a Rust peer discovered the Rust-only rule skips the
+  sidecar, so the existing 200 `before_agent_start` cycles round-trip to
+  the Rust peer). The CI bench job now runs TWO benches (sidecar + Rust
+  peer — `--extension-dir bench-peer`, a generated `pi-ext.toml` pointing
+  at `target/release/pi-ext-demo`; a new release build step for the demo
+  bin), each 3 samples, compared by per-metric median with the EXISTING
+  direction-aware band (`*_per_sec` → lower bound). New baseline key
+  `rust_peer_bridge_events_per_sec` (the `_per_sec` suffix keeps it on
+  the throughput direction). First run (46338082806) seeded the baseline
+  with the local 3-sample median (20702.2 / 22203.4 / 22805.7 →
+  22203.4) and went red on that metric only (the local box runs the Rust
+  round-trip ~2.5x faster than the shared runner); the baseline was
+  refreshed to the runner's 3-sample median **8675.5 events/s** (the
+  WP-905 method: baseline = median of three same-code runner samples)
+  and the re-run is green. The D1 number: on the shared runner the Rust
+  v6 peer (8675.5/s) MATCHES the Node sidecar (9051.6/s) for
+  `before_agent_start` decision round-trips — the Rust-only bench cold
+  start stays far below the sidecar's (~2 ms vs ~1.2 s, no Node
+  process). Delivered on PR #198 (stack #192, on the WP-1210 branch):
+  CI 7/7 green (run 46338867267) — the first run (46338082806) was red
+  on the bench job only, the local-vs-runner baseline seeding above
+  (fixed by the baseline-refresh commit). Tests: full workspace
+  `cargo test` green (589 passed / 0 failed — the 587 baseline + the 2
+  new mixed-session tests), `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors / no new warnings (the output is
+  exactly the pre-existing set).
