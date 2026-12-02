@@ -16,6 +16,13 @@ pub fn set_log_file(path: impl AsRef<std::path::Path>) {
     }
 }
 
+/// Restore stderr routing (test helper — only the in-crate tests assert on
+/// captured diagnostic lines).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn reset() {
+    *SINK.lock().unwrap() = None;
+}
+
 pub fn line(msg: &str) {
     let mut g = SINK.lock().unwrap();
     match g.as_mut() {

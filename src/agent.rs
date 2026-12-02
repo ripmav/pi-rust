@@ -1,10 +1,9 @@
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-use crate::client::{BridgeClient, Decision, State};
+use crate::client::Decision;
 use crate::model::{AssistantTurn, FakeDriver, ModelDriver, StreamDelta};
 use crate::provider::ProviderDriver;
 use crate::session::{now_ms, Session};
@@ -128,7 +127,10 @@ pub enum OutputMode {
 }
 
 pub struct Core {
-    pub client: Arc<BridgeClient>,
+    /// WP-1207: the N-peer bridge runtime (sidecar + N Rust extension
+    /// peers) — the agent loop talks to the runtime (fan-out + decision
+    /// combination), not to the individual clients.
+    pub rt: Arc<crate::bridge::BridgeRuntime>,
     /// WP-610: the one-shot stdout variant (headless only).
     pub out_mode: OutputMode,
     /// WP-610: Text mode — the last assistant text of the run.
@@ -136,15 +138,7 @@ pub struct Core {
     /// WP-610: Json mode — upstream-shaped event lines to stdout.
     pub json_tx: Option<mpsc::UnboundedSender<(String, Option<tokio::sync::oneshot::Sender<()>>)>>,
     pub session: Arc<Session>,
-    pub events: Arc<Mutex<HashSet<String>>>, // ready.events (subscribed event names)
-    pub ext_tools: Arc<Mutex<Vec<Value>>>,   // ready.tools entries (pass-through schemas)
-    /// WP-1003 (protocol v5): active extension tool names (ready.activeTools /
-    /// tools_activated). The model-visible ext set = ext_tools ∩ active.
-    pub ext_active_tools: Arc<Mutex<Vec<String>>>,
-    /// WP-701: extension-registered models keyed `provider/id` (ready +
-    /// providers_changed payloads); per-turn bridge routing + set_model gate.
-    pub ext_models: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
-    /// WP-1401/E3S1: the agent dir's models.json (core-native providers);
+    /// WP-701: the core-native models.json (core-native providers);
     /// empty when the file is missing or malformed (the run continues with
     /// the bundled catalog).
     pub models_json: Arc<crate::models_json::ModelsJson>,
@@ -159,7 +153,6 @@ pub struct Core {
     pub registry_slot: Arc<std::sync::OnceLock<Arc<crate::registry::ModelRegistry>>>,
     /// WP-801: skills discovered at startup (system-prompt section + /skill: expansion).
     pub skills: Arc<Vec<crate::skills::Skill>>,
-    pub ready: Mutex<Option<tokio::sync::oneshot::Sender<Value>>>, // full `ready` payload → cli
     pub log: EventLog,
     pub fail: Arc<Mutex<Option<String>>>, // first fatal scenario error
     pub model: Arc<Mutex<(Value, Option<String>)>>, // (active model, thinking level)
@@ -227,8 +220,8 @@ fn json_delta(ctx: &Core, content_index: u32, delta: &str) {
 /// hook — the single upstream emitContext runs there (sidecar resolution 4), so
 /// a subscription to `context` also routes through it.
 fn subscribed(ctx: &Core, name: &str) -> bool {
-    let ev = ctx.events.lock().unwrap();
-    ev.contains(name) || (name == "context_with_system" && ev.contains("context"))
+    ctx.rt.any_subscribed(name)
+        || (name == "context_with_system" && ctx.rt.any_subscribed("context"))
 }
 
 /// WP-702: wait until `event_task` has applied every sidecar line that
@@ -289,62 +282,42 @@ impl Core {
     }
 }
 
+/// WP-1207: the sidecar+peers event processor. `events` carries TAGGED peer
+/// events (origin peer index + the line) — the bridge runtime's per-peer
+/// pumps feed it. Runs on its own task so a nested `tool_call_request` can be
+/// answered while the agent loop awaits a decision (bidirectional liveness,
+/// no head-of-line blocking).
 pub async fn event_task(
-    mut events: mpsc::UnboundedReceiver<Value>,
+    mut events: mpsc::UnboundedReceiver<crate::bridge::PeerEvent>,
     mut tools_sync: mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
     ctx: Arc<Core>,
 ) {
     loop {
         // The events branch is listed FIRST and `biased` pins that priority:
-        // a queued sidecar event is processed before a drain ping is answered,
+        // a queued peer event is processed before a drain ping is answered,
         // which is what makes `sync_tool_set` a real "everything written before
         // the ping is applied" barrier (WP-702; WP-1003 relies on it for
         // `tools_activated` emitted before decision responses).
         tokio::select! {
             biased;
-            ev = events.recv() => {
-                let Some(ev) = ev else { break };
+            wrapped = events.recv() => {
+                let Some(wrapped) = wrapped else { break };
+                let peer = wrapped.peer;
+                let ev = wrapped.ev;
                 match ev.get("type").and_then(Value::as_str).unwrap_or("") {
-                "ready" => {
-                    let empty = Vec::new();
-                    let names: Vec<String> = ev.get("events").and_then(Value::as_array).unwrap_or(&empty)
-                        .iter().filter_map(Value::as_str).map(str::to_string).collect();
-                    ctx.events.lock().unwrap().extend(names.iter().cloned());
-                    ctx.ext_tools.lock().unwrap().clone_from(ev.get("tools").and_then(Value::as_array).unwrap_or(&empty));
-                    // WP-1003: initial active set; pre-v5 sidecars (should not
-                    // happen, protocol is lockstep) fall back to all active.
-                    let initial_active = ev
-                        .get("activeTools")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
-                        .unwrap_or_else(|| {
-                            ev.get("tools")
-                                .and_then(Value::as_array)
-                                .unwrap_or(&empty)
-                                .iter()
-                                .filter_map(|t| t.get("name").and_then(Value::as_str))
-                                .map(str::to_string)
-                                .collect()
-                        });
-                    ctx.ext_active_tools.lock().unwrap().clone_from(&initial_active);
-                    // WP-701: extension-registered models become routable.
-                    *ctx.ext_models.lock().unwrap() = parse_providers(&ev);
-                    crate::corelog::line(&format!(
-                        "[core] ready: {} extension(s), {} extension tool(s), events: {names:?}",
-                        ev.get("extensions").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
-                        ctx.ext_tools.lock().unwrap().len()
-                    ));
-                    if let Some(r) = ctx.ready.lock().unwrap().take() {
-                        let _ = r.send(ev);
-                    }
-                }
+                "ready" => ctx.rt.on_ready(peer, &ev),
                 "extension_ui_request" => {
                     let method = ev.get("method").and_then(Value::as_str).unwrap_or("");
+                    // WP-1207: remember the dialog's origin peer (the TUI
+                    // answers without the tag; the reply is routed back).
+                    if let Some(id) = ev.get("id").and_then(Value::as_str) {
+                        ctx.rt.note_ui(id, peer);
+                    }
                     if ctx.tui && matches!(method, "select" | "confirm" | "input" | "editor") {
                         // WP-604: the TUI renders the dialog and answers it over
                         // the unchanged bridge protocol.
                         if ctx.ui_tx.send(ev.clone()).is_err() {
-                            ui_default(&ctx, &ev); // TUI gone: fall back to defaults.
+                            ui_default(&ctx, &ev, peer); // TUI gone: fall back to defaults.
                         }
                     } else if ctx.tui {
                         // F&F UI channel: display-only, the TUI renders it.
@@ -365,13 +338,22 @@ pub async fn event_task(
                             "text":ev.get("text").cloned().unwrap_or(Value::Null),
                             "response":Value::Null}));
                     } else {
-                        ui_default(&ctx, &ev);
+                        ui_default(&ctx, &ev, peer);
                     }
                 }
                 // WP-1006: custom-pane lifecycle — the TUI renders it; the
                 // sidecar only sends these when the `custom` capability is
                 // on (headless runs never see them).
                 "pane_open" | "pane_update" | "pane_close" => {
+                    if let Some(id) = ev.get("id").and_then(Value::as_str) {
+                        if ev.get("type").and_then(Value::as_str) == Some("pane_open") {
+                            // WP-1207: remember the pane's origin peer (the
+                            // TUI's pane_key is routed back to it).
+                            ctx.rt.note_pane(id, peer);
+                        } else if ev.get("type").and_then(Value::as_str) == Some("pane_close") {
+                            ctx.rt.forget_pane(id);
+                        }
+                    }
                     if ctx.tui && ctx.ui_tx.send(ev.clone()).is_err() {
                         crate::corelog::line("[core] pane event dropped: TUI gone");
                     }
@@ -399,38 +381,20 @@ pub async fn event_task(
                 }
                 "providers_changed" => {
                     // WP-701: a registration arrived after ready; re-key routing.
-                    let next = parse_providers(&ev);
-                    crate::corelog::line(&format!("[core] providers_changed: {} extension model(s)", next.len()));
-                    *ctx.ext_models.lock().unwrap() = next;
+                    ctx.rt.on_providers_changed(peer, &ev);
                 }
                 "tools_changed" => {
                     // WP-702: the extension tool set changed post-ready (MCP
                     // tools register on connection, lazy reconnect, unregister)
-                    // — replace the ready.tools snapshot.
-                    let next = ev.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
-                    crate::corelog::line(&format!("[core] tools_changed: {} extension tool(s)", next.len()));
-                    ctx.ext_tools.lock().unwrap().clone_from(&next);
-                    // WP-1003: drop active entries for tools that no longer
-                    // exist (the sidecar sends the matching tools_activated in
-                    // the same tick, which then replaces the set).
-                    let known: Vec<&str> = next.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).collect();
-                    ctx.ext_active_tools.lock().unwrap().retain(|a| known.contains(&a.as_str()));
+                    // — replace the ready.tools snapshot (per peer; the model
+                    // set is merged across peers in `BridgeRuntime::model_tools`).
+                    ctx.rt.on_tools_changed(peer, &ev);
                 }
                 "tools_activated" => {
                     // WP-1003 (protocol v5): the active set changed (setActiveTools
                     // or registration) — the model-visible ext set is filtered
                     // by it in merged_tool_defs.
-                    let names: Vec<String> = ev
-                        .get("active")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect();
-                    crate::corelog::line(&format!("[core] tools_activated: {} tool(s) active", names.len()));
-                    ctx.ext_active_tools.lock().unwrap().clone_from(&names);
+                    ctx.rt.on_tools_activated(peer, &ev);
                 }
                 "set_model_request" => {
                     let id = ev.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -443,7 +407,7 @@ pub async fn event_task(
                     let reply = |success: bool, data: Value| {
                         let mut line = json!({"id":id,"type":"response","command":"set_model_request","success":success});
                         if success { line["data"] = data; } else { line["error"] = data; }
-                        ctx.client.send(line);
+                        ctx.rt.send_to(peer, line);
                     };
                     match (provider, model_id) {
                         (Some(p), Some(m)) => {
@@ -463,7 +427,7 @@ pub async fn event_task(
                                         *ctx.provider.lock().unwrap() = Some(drv);
                                         reply(true, json!({"ok":true}));
                                         if subscribed(&ctx, "model_select") {
-                                            ctx.client.fire(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
+                                            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
                                         }
                                     }
                                     Err(e) => reply(false, json!(format!("cannot switch to {p}/{m}: {e}"))),
@@ -482,7 +446,7 @@ pub async fn event_task(
                                         *ctx.provider.lock().unwrap() = Some(drv);
                                         reply(true, json!({"ok":true}));
                                         if subscribed(&ctx, "model_select") {
-                                            ctx.client.fire(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
+                                            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
                                         }
                                     }
                                     Ok(None) => reply(false, json!(format!("provider {p} is not buildable at runtime (v0)"))),
@@ -502,15 +466,14 @@ pub async fn event_task(
                                         *ctx.provider.lock().unwrap() = Some(drv);
                                         reply(true, json!({"ok":true}));
                                         if subscribed(&ctx, "model_select") {
-                                            ctx.client.fire(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
+                                            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
                                         }
                                     }
                                     Err(e) => reply(false, json!(format!("cannot switch to {p}/{m}: {e}"))),
                                 }
                             } else if ctx
-                                .ext_models
-                                .lock()
-                                .unwrap()
+                                .rt
+                                .ext_models()
                                 .contains_key(&format!("{p}/{m}"))
                             {
                                 // WP-701: extension-registered model — routable via
@@ -521,7 +484,7 @@ pub async fn event_task(
                                 ctx.session.set_model(&p, &m);
                                 reply(true, json!({"ok":true}));
                                 if subscribed(&ctx, "model_select") {
-                                    ctx.client.fire(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
+                                    ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
                                 }
                             } else if ctx.registry().resolve(&p, &m).is_none() {
                                 reply(false, json!(format!("unknown model {p}/{m}")));
@@ -535,7 +498,7 @@ pub async fn event_task(
                                         *ctx.provider.lock().unwrap() = Some(drv);
                                         reply(true, json!({"ok":true}));
                                         if subscribed(&ctx, "model_select") {
-                                            ctx.client.fire(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
+                                            ctx.rt.fan_out(json!({"type":"set_model","event":{"type":"model_select","model":model,"previousModel":prev,"source":"set"}}));
                                         }
                                     }
                                     Ok(None) => reply(false, json!(format!("provider {p} is not buildable at runtime (v0)"))),
@@ -554,9 +517,12 @@ pub async fn event_task(
                     if let Some(l) = &level {
                         ctx.session.set_thinking_level(l);
                     }
-                    ctx.client.send(json!({"id":id,"type":"response","command":"set_thinking_level_request","success":true,"data":{"ok":level.is_some()}}));
+                    ctx.rt.send_to(
+                        peer,
+                        json!({"id":id,"type":"response","command":"set_thinking_level_request","success":true,"data":{"ok":level.is_some()}}),
+                    );
                     if subscribed(&ctx, "thinking_level_select") {
-                        ctx.client.fire(json!({"type":"set_thinking_level","event":{"type":"thinking_level_select","level":level,"previousLevel":prev}}));
+                        ctx.rt.fan_out(json!({"type":"set_thinking_level","event":{"type":"thinking_level_select","level":level,"previousLevel":prev}}));
                     }
                 }
                 "set_theme_request" => {
@@ -573,7 +539,7 @@ pub async fn event_task(
                         } else {
                             line["error"] = data;
                         }
-                        ctx.client.send(line);
+                        ctx.rt.send_to(peer, line);
                     };
                     match name {
                         Some(n) if ctx.tui => match crate::tui::theme::Theme::load(&ctx.agent_dir, &n) {
@@ -592,7 +558,7 @@ pub async fn event_task(
                         None => reply(false, json!("setTheme requires a theme name")),
                     }
                 }
-                "tool_call_request" => nested_tool(&ctx, &ev).await,
+                "tool_call_request" => nested_tool(&ctx, &ev, peer).await,
                 "mcp_server_register" => {
                     // E3S5 follow-up (D13): a user extension's
                     // pi.registerMcpServer forwarded by the sidecar — the
@@ -616,14 +582,14 @@ pub async fn event_task(
                         Ok(()) => {
                             let n = name.unwrap_or_default().to_string();
                             crate::corelog::line(&format!("[core] mcp: extension-registered server \"{n}\" hosted by the core (D13 forward)"));
-                            ctx.client.send_unchecked(json!({"id":id,"type":"response","command":"mcp_server_register","success":true}));
+                            ctx.rt.send_unchecked_to(peer, json!({"id":id,"type":"response","command":"mcp_server_register","success":true}));
                             if !ctx.mcp.is_empty() {
-                                ctx.client.fire(json!({"type":"mcp_servers_change","event":{"type":"mcp_servers_change","servers":ctx.mcp.server_entries()}}));
+                                ctx.rt.fan_out(json!({"type":"mcp_servers_change","event":{"type":"mcp_servers_change","servers":ctx.mcp.server_entries()}}));
                             }
                         }
                         Err(e) => {
                             crate::corelog::line(&format!("[core] mcp: extension registration rejected: {e}"));
-                            ctx.client.send_unchecked(json!({"id":id,"type":"response","command":"mcp_server_register","success":false,"error":e}));
+                            ctx.rt.send_unchecked_to(peer, json!({"id":id,"type":"response","command":"mcp_server_register","success":false,"error":e}));
                         }
                     }
                 }
@@ -646,7 +612,7 @@ pub async fn event_task(
 /// reply. Every ui request is logged to the event log with its answer.
 /// TUI mode (WP-604) does not use this path for dialogs: the TUI renders
 /// them and answers with the user's choice.
-fn ui_default(ctx: &Core, ev: &Value) {
+fn ui_default(ctx: &Core, ev: &Value, peer: usize) {
     let (Some(id), Some(method)) = (
         ev.get("id").and_then(Value::as_str),
         ev.get("method").and_then(Value::as_str),
@@ -665,7 +631,7 @@ fn ui_default(ctx: &Core, ev: &Value) {
         Value::Null // F&F methods: no reply line
     };
     if !resp.is_null() {
-        ctx.client.send(resp.clone());
+        ctx.rt.send_to(peer, resp.clone());
     }
     ctx.log.emit(
         json!({"kind":"extension_ui_request","id":id,"method":method,
@@ -678,8 +644,9 @@ fn ui_default(ctx: &Core, ev: &Value) {
 /// Sidecar→core `tool_call_request` (nested `ctx.executeTool`): execute the
 /// named tool with the normal hooks and answer with the `AgentToolResult`.
 /// The nested result is NOT appended to the main transcript (upstream: nested
-/// calls appear only in the parent result's nestedCalls).
-async fn nested_tool(ctx: &Core, ev: &Value) {
+/// calls appear only in the parent result's nestedCalls). The reply goes back
+/// to the requesting peer (WP-1207).
+async fn nested_tool(ctx: &Core, ev: &Value, peer: usize) {
     let id = ev
         .get("id")
         .and_then(Value::as_str)
@@ -709,7 +676,8 @@ async fn nested_tool(ctx: &Core, ev: &Value) {
         }
         Err(msg) => json!({"content":[{"type":"text","text":msg}],"details":{},"isError":true}),
     };
-    ctx.client.send(
+    ctx.rt.send_to(
+        peer,
         json!({"id":id,"type":"response","command":"tool_call_request","success":true,"data":data}),
     );
 }
@@ -733,12 +701,11 @@ async fn execute_tool_call(
     barrier: bool,
 ) -> Result<(Value, bool), String> {
     let event = json!({"type":"tool_call","toolCallId":call_id,"toolName":name,"input":input});
-    // Degraded default: no block, input unchanged.
+    // Degraded default: no block, input unchanged (WP-1207: combined across
+    // the peers — first `block` wins, the others' input mutations chain).
     let data = decision_data(
         ctx,
-        ctx.client
-            .request("tool_call", json!({"event":event}))
-            .await,
+        ctx.rt.decision("tool_call", json!({"event":event})).await,
         "tool_call",
         &event,
         &json!({"result":Value::Null,"input":input}),
@@ -820,14 +787,10 @@ async fn run_tool(
     name: &str,
     input: &Value,
 ) -> Result<tools::ExecResult, ToolFailure> {
-    // Upstream precedence: an extension tool shadows the built-in of the same name.
-    let ext_hit = ctx.client.state() == State::Running
-        && ctx
-            .ext_tools
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|t| t.get("name").and_then(Value::as_str) == Some(name));
+    // Upstream precedence: an extension tool shadows the built-in of the same
+    // name. WP-1207: the tool's OWNING peer (a running one, architecture
+    // order) decides — a degraded peer's tool is not routable.
+    let ext_hit = ctx.rt.tool_owner(name).is_some();
     // E3S3: a tool of a CORE-OWNED configured MCP server executes natively —
     // no `extension_tool_call` hop (the sidecar does not hold the server).
     // The ext_hit check above wins on a name collision (upstream override
@@ -857,17 +820,19 @@ async fn run_tool(
         return Ok(tools::execute(name, input).await);
     }
     if !ext_hit && !mcp_name && !tools::is_builtin(name) {
+        // Extension tools are dropped from the model's tool set while their
+        // peer is degraded; a scripted call then records an error result
+        // instead of crossing the bridge (and instead of aborting as a
+        // model-script error — the tool WAS registered by some peer).
+        if ctx.rt.known_tool(name) {
+            return Err(ToolFailure::Other(format!(
+                "extension tool '{name}' unavailable: bridge degraded"
+            )));
+        }
         return Err(ToolFailure::Unknown(name.to_string()));
     }
-    // Extension tools are dropped from the model's tool set while degraded; a
-    // scripted call then records an error result instead of crossing the bridge.
-    if ctx.client.state() != State::Running {
-        return Err(ToolFailure::Other(format!(
-            "extension tool '{name}' unavailable: bridge degraded"
-        )));
-    }
     match ctx
-        .client
+        .rt
         .request(
             "extension_tool_call",
             json!({"toolCallId":call_id,"toolName":name,"input":input}),
@@ -942,8 +907,8 @@ async fn finalize_tool_result(
     }
     let data = decision_data(
         ctx,
-        ctx.client
-            .request("tool_result", json!({"event":event.clone()}))
+        ctx.rt
+            .decision("tool_result", json!({"event":event.clone()}))
             .await,
         "tool_result",
         &event,
@@ -1215,8 +1180,8 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         let event = json!({"type":"input","text":u.text,"source":u.source});
         let data = decision_data(
             ctx,
-            ctx.client
-                .request("input", json!({"event":event.clone()}))
+            ctx.rt
+                .decision("input", json!({"event":event.clone()}))
                 .await,
             "input",
             &event,
@@ -1289,7 +1254,7 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             json!({"event":event,"systemPrompt":system_prompt.clone(),"systemPromptOptions":spon});
         let data = decision_data(
             ctx,
-            ctx.client.request("before_agent_start", req.clone()).await,
+            ctx.rt.decision("before_agent_start", req.clone()).await,
             "before_agent_start",
             &req,
             &Value::Null,
@@ -1309,8 +1274,8 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
     }
 
     if subscribed(ctx, "agent_start") {
-        ctx.client
-            .fire(json!({"type":"agent_start","event":{"type":"agent_start"}}));
+        ctx.rt
+            .fan_out(json!({"type":"agent_start","event":{"type":"agent_start"}}));
     }
     ctx.log.emit(json!({"kind":"agent_start"}));
     jemit(ctx, json!({"type":"agent_start"}));
@@ -1349,8 +1314,8 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             let event = json!({"type":"context_with_system","messages":convo.clone()});
             let resp = decision_data(
                 ctx,
-                ctx.client
-                    .request("context_with_system", json!({"event":event.clone()}))
+                ctx.rt
+                    .decision("context_with_system", json!({"event":event.clone()}))
                     .await,
                 "context_with_system",
                 &event,
@@ -1364,7 +1329,7 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         // WP-610: turn_start now precedes the model call (the upstream
         // order; the events carry the same payload).
         if subscribed(ctx, "turn_start") {
-            ctx.client.fire(json!({"type":"turn_start","event":{"type":"turn_start","turnIndex":turn_index,"timestamp":now_ms()}}));
+            ctx.rt.fan_out(json!({"type":"turn_start","event":{"type":"turn_start","turnIndex":turn_index,"timestamp":now_ms()}}));
         }
         ctx.log
             .emit(json!({"kind":"turn_start","turnIndex":turn_index}));
@@ -1436,10 +1401,10 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         // The fake model does not stream: message_start + message_end only.
         let assistant = assistant_message(&turn, &ctx.model.lock().unwrap().0);
         if subscribed(ctx, "message_start") {
-            ctx.client.fire(json!({"type":"message_start","event":{"type":"message_start","message":assistant}}));
+            ctx.rt.fan_out(json!({"type":"message_start","event":{"type":"message_start","message":assistant}}));
         }
         if subscribed(ctx, "message_end") {
-            ctx.client.fire(
+            ctx.rt.fan_out(
                 json!({"type":"message_end","event":{"type":"message_end","message":assistant}}),
             );
         }
@@ -1564,7 +1529,7 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         }
 
         if subscribed(ctx, "turn_end") {
-            ctx.client.fire(json!({"type":"turn_end","event":{"type":"turn_end","turnIndex":turn_index,"message":assistant,"toolResults":tool_results,
+            ctx.rt.fan_out(json!({"type":"turn_end","event":{"type":"turn_end","turnIndex":turn_index,"message":assistant,"toolResults":tool_results,
                 "messageEntryId":msg_id,"toolResultEntryIds":tool_result_ids,"entries":[],"continue":true,"outcome":"completed",
                 "context":{"contextEntries":[],"contextMessages":[],"llmMessages":[],"pendingMessages":[],"canContinue":false}}}));
         }
@@ -1606,7 +1571,7 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         run_messages.clone()
     };
     if subscribed(ctx, "agent_end") {
-        ctx.client.fire(json!({"type":"agent_end","event":{"type":"agent_end","messages":run_messages.clone()}}));
+        ctx.rt.fan_out(json!({"type":"agent_end","event":{"type":"agent_end","messages":run_messages.clone()}}));
     }
     ctx.log.emit(json!({"kind":"agent_end"}));
     jemit(
@@ -1661,23 +1626,29 @@ async fn model_call<'a>(
     {
         None
     } else {
-        ctx.ext_models
-            .lock()
-            .unwrap()
-            .get(&format!("{p}/{mid}"))
-            .cloned()
+        ctx.rt.ext_models().get(&format!("{p}/{mid}")).cloned()
     };
     match ext_model {
         Some(model) => {
             let stream_id = uuid::Uuid::new_v4().to_string();
-            let rx = ctx.client.attach_stream(&stream_id);
-            let resp = ctx
-                .client
-                .request(
-                    "provider_stream",
-                    json!({"streamId":stream_id,"model":model,"messages":convo,"options":{}}),
-                )
-                .await;
+            // WP-1207: attach to the model's OWNING peer (before the request
+            // so an early stream event cannot be dropped); no owner (the peer
+            // degraded) = unavailable, as today.
+            let (rx, resp) = match ctx.rt.attach_stream(&stream_id, &model) {
+                Some(rx) => {
+                    let resp = ctx
+                        .rt
+                        .request(
+                            "provider_stream",
+                            json!({"streamId":stream_id,"model":model,"messages":convo,"options":{}}),
+                        )
+                        .await;
+                    (rx, resp)
+                }
+                None => {
+                    return Err("provider stream unavailable (peer degraded)".to_string());
+                }
+            };
             match resp {
                 Decision::Response(r) if r.get("success") == Some(&json!(true)) => {
                     let mut events = Vec::new();
@@ -1716,11 +1687,11 @@ async fn model_call<'a>(
                             break;
                         }
                     }
-                    ctx.client.detach_stream(&stream_id);
+                    ctx.rt.detach_stream(&stream_id);
                     provider_events_to_turn(&events).map_err(|e| e.to_string())
                 }
                 Decision::Response(r) => {
-                    ctx.client.detach_stream(&stream_id);
+                    ctx.rt.detach_stream(&stream_id);
                     Err(r
                         .get("error")
                         .and_then(Value::as_str)
@@ -1728,7 +1699,7 @@ async fn model_call<'a>(
                         .to_string())
                 }
                 Decision::Unavailable => {
-                    ctx.client.detach_stream(&stream_id);
+                    ctx.rt.detach_stream(&stream_id);
                     Err("provider stream unavailable (sidecar degraded)".to_string())
                 }
             }
@@ -1821,8 +1792,8 @@ fn fire_compact_failed(
     if let Some(e) = error_message {
         event["errorMessage"] = json!(e);
     }
-    ctx.client
-        .fire(json!({"type":"session_compact_failed","event":event}));
+    ctx.rt
+        .fan_out(json!({"type":"session_compact_failed","event":event}));
 }
 
 /// WP-704: one compaction attempt. `session_before_compact` decision →
@@ -1854,9 +1825,7 @@ async fn run_compaction(
             let req = json!({"event":event});
             let data = decision_data(
                 ctx,
-                ctx.client
-                    .request("session_before_compact", req.clone())
-                    .await,
+                ctx.rt.decision("session_before_compact", req.clone()).await,
                 "session_before_compact",
                 &req,
                 &Value::Null,
@@ -1963,7 +1932,7 @@ async fn run_compaction(
             "tokensBefore":tokens_before,"fromExtension":from_hook,"reason":reason}),
         );
         if subscribed(ctx, "session_compact") {
-            ctx.client.fire(json!({"type":"session_compact","event":{"type":"session_compact",
+            ctx.rt.fan_out(json!({"type":"session_compact","event":{"type":"session_compact",
                 "compactionEntry":file_entry,"fromExtension":from_hook,"reason":reason,"willRetry":false}}));
         }
         crate::corelog::line(&format!(
@@ -1984,24 +1953,10 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // name collision (upstream override semantics).
     let mcp = ctx.mcp.declared_tools();
     let defs = tools::merge_with_extensions(tools::schemas(), mcp);
-    let ext = if ctx.client.state() == State::Running {
-        // WP-1003: only ACTIVE extension tools are declared to the model
-        // (upstream: the active set is the set declared to the model).
-        let active = ctx.ext_active_tools.lock().unwrap().clone();
-        ctx.ext_tools
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|t| {
-                t.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| active.iter().any(|a| a.as_str() == n))
-            })
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // WP-1207: the model-visible extension tools — merged across ALL running
+    // peers in architecture order (degraded peers' tools dropped, name
+    // collisions: the later peer's tool is dropped + logged).
+    let ext = ctx.rt.model_tools();
     tools::merge_with_extensions(defs, ext)
 }
 /// Upstream agent-session.ts before_agent_start ingestion: the handler

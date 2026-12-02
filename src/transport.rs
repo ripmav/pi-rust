@@ -21,17 +21,46 @@ pub async fn spawn(
     mpsc::UnboundedSender<String>,
     mpsc::UnboundedReceiver<Value>,
 )> {
-    let mut child = Command::new(node)
-        .arg(sidecar)
-        .args(sidecar_args)
+    let mut args = vec![sidecar.to_string_lossy().into_owned()];
+    args.extend_from_slice(sidecar_args);
+    spawn_cmd(Path::new(node), &args, cwd, stderr).await
+}
+
+/// WP-1207: spawn an arbitrary v6-speaking process (a Rust extension peer):
+/// the same stdio contract as the sidecar — `program` + args, NDJSON on
+/// stdout, commands on stdin. (The cli uses `spawn` for the sidecar today;
+/// this is the peer seam the WP-1207 tests drive and WP-1208's discovery
+/// will feed.)
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn spawn_cmd(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    stderr: Stdio,
+) -> Result<(
+    Child,
+    mpsc::UnboundedSender<String>,
+    mpsc::UnboundedReceiver<Value>,
+)> {
+    let mut child = Command::new(program)
+        .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(stderr)
         .spawn()
-        .with_context(|| format!("spawning sidecar: {node} {}", sidecar.display()))?;
-    let stdin = child.stdin.take().context("sidecar stdin")?;
-    let stdout = child.stdout.take().context("sidecar stdout")?;
+        .with_context(|| {
+            format!(
+                "spawning {}: {}",
+                program.display(),
+                args.iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })?;
+    let stdin = child.stdin.take().context("peer stdin")?;
+    let stdout = child.stdout.take().context("peer stdout")?;
 
     // Writer: one line per command. A dead pipe ends the loop; the read side's
     // EOF then surfaces it as a transport error (protocol rule).

@@ -399,3 +399,221 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   from a separate thread — the ABI threading contract). `cargo fmt`
   clean, clippy no new warnings, full workspace `cargo test` green
   (24 lib + 27 stdio-harness + dlopen host).
+
+
+- **L14** (2026-11-29): WP-1207 delivered — PR #194
+  (`feat/wp-1207-n-peer-runtime`, stack #192 on #193): the N-peer
+  bridge runtime in the core (`src/bridge.rs`, ADR 0001) — the 1:1
+  `BridgeClient` generalized to N bridge peers: the sidecar becomes
+  peer #0 with byte-identical behavior (handshake, decision flow,
+  timeouts, exit-code semantics), Rust extension subprocesses (bridge
+  v6 over stdio) join as further peers through the same transport seam
+  (additive `transport::spawn_cmd`). One `BridgeClient` state machine
+  per peer (`Running`/`Degraded`/`Stopped`, no respawn) with its
+  `ready` registry (tools/active set/commands/shortcuts/flags/
+  providers/events); per-peer event pumps feed ONE tagged event stream
+  to the (unchanged-otherwise) event task, and the agent loop talks to
+  the runtime (`ctx.rt`), not to N clients. F&F fan-out to the
+  subscribed peers; decisions combined in architecture order (in-core
+  slot → sidecar → user peers path-sorted): first `block` wins
+  (short-circuit), `tool_call` input threads through the peers, context
+  messages thread, `input` transforms chain (`handled` short-circuits),
+  `before_agent_start` messages concatenate + `systemPrompt` threads,
+  `tool_result` merges field-level, `user_bash`/`session_before_compact`
+  first non-null wins — and ONE successful answer passes through
+  verbatim (the 1:1 behavior, byte for byte). Model tool set merged
+  across peers (active tools, architecture order); a name collision
+  drops the later peer's tool + logs a diagnostic once. A Degraded
+  peer's tools are dropped and its decisions resolve to protocol
+  defaults; the other peers continue. Req/resp routing
+  (`command`/`shortcut`/`extension_tool_call`/`provider_stream`) to the
+  owning peer (no owner = the sidecar's exact typed error); dialogs +
+  custom panes route back to their origin peer (the TUI does not know
+  which peer asked). Shutdown: `session_shutdown` to every running
+  peer — the sidecar's exit-code semantics unchanged (degraded → 3,
+  non-zero shutdown exit / hang → 2), a user peer's exit never touches
+  the run's outcome (crash isolation), a hung user peer is killed after
+  5 s (new `BridgeClient::child_kill`, `try_wait`-polling reaper). The
+  cli wires the sidecar only today — discovery + protocol v7 stay
+  WP-1208. Acceptance: `src/bridge.rs` tests + fixture
+  `tests/fixtures/fake-v6-peer.mjs` (a fake v6 peer — the
+  Rust-extension-subprocess protocol shape, no discovery): sidecar +
+  two fake v6 peers in one session, kill one mid-session → only its
+  tools drop (typed `Unknown extension tool` error), the surviving peer
+  + sidecar continue, clean shutdown; first-`block`-wins +
+  tool-collision drop. Full existing suite green (the sidecar e2e
+  harness runs through the runtime unchanged), `cargo fmt` clean,
+  clippy `--all-targets` no warnings. Docs: README architecture,
+  `docs/architecture.md` (bridge + user-extension runtime notes),
+  test matrix `docs/tests/bridge.md`. E1S3 next: WP-1208
+  (core-owned discovery + protocol v7 + trust). CI 7/7 green
+  (run 46210393785).
+- **L15** (2026-11-29): PR #194 completeness-review gap fixes 1–2
+  (same branch — the completeness review verdict was INCOMPLETE with two
+  minor gaps; both fixed, no scope added):
+  1. **Sidecar exit-code edge (minor):** a sidecar (peer #0) exiting
+     non-zero BEFORE reaching `Running` (dies mid-handshake) — the old
+     1:1 cli (pre-WP-1207, verified against
+     `origin/feat/wp-1206-pi-ext-core-target:src/cli.rs`) waited for and
+     checked the sidecar exit code ONLY when `state == Running`; a
+     pre-Running death never had its exit code read: the run continues
+     with built-ins, `degraded_seen` stays false (degrade fires only
+     Running→Degraded), the process exits 0 (the one specific error of
+     that path — a non-built-in provider with the sidecar unavailable —
+     bails at startup and is unchanged). `BridgeRuntime::shutdown`
+     instead waited for the sidecar exit unconditionally and recorded the
+     non-zero code in `fail` → exit 2/1. Fix in `src/bridge.rs`: the
+     sidecar branch now skips the wait + code check entirely unless the
+     state was `Running` (the old cli's exact gate — byte-identical
+     arms, including the `unreachable!` and the 10 s hang message); and
+     `note_state_change` no longer logs the misleading "bridge peer
+     DEGRADED" line for a peer that never reached `Running` (Stopped =
+     "bridge stopped", as before the refactor; the one-shot slot is
+     released so a later real Running→Degraded transition still logs).
+     Pinned by `sidecar_dies_mid_handshake_exit_code_unchanged`
+     (fixture `fake-v6-peer.mjs` gains `--die-after-init <code>`:
+     answers `init`, flushes, exits `<code>` before `ready` — exit 7 in
+     the test; asserts `Stopped` not `Degraded`, no `degraded_seen`,
+     `shutdown` records no failure).
+  2. **Flags aggregation (trivial):** scope bullet 3 names flags among
+     the six aggregated categories, but the runtime only had per-peer
+     storage (`flags: Mutex<Vec<Value>>`, dead code — never read). Fix in
+     `src/bridge.rs`: a `BridgeRuntime::flags()` aggregator in the same
+     shape as the other categories — architecture order (sidecar → user
+     peers, per-peer wire order); a flag-name collision: the EARLIER
+     source wins, the later one is dropped + logged once (the
+     tool-collision rule's direction, sharing the collision-once set);
+     like `ext_models` it is the peer set's registered state (no
+     liveness filter). The `flags` field's `dead_code` allow is gone.
+     Consumer check: the core has NO flag consumer yet (no `--flag` CLI
+     option, no `get_flag`, no TUI/RPC surface) — the sidecar registers
+     flags on the wire today (`ready.flags`), but nothing in the Rust
+     core reads them; `flags()` is therefore test-driven (the same
+     `cfg_attr(not(test), allow(dead_code))` convention as
+     `peer_client`/`take_peer_ready_rx`) and noted in the PR body; the
+     surface lands with WP-1208+. Fixture `fake-v6-peer.mjs` gains
+     `--flag <name:type:default>` (repeatable; boolean/number defaults
+     coerced, `extensionPath` = the peer name). Pinned by
+     `flags_aggregated_architecture_order_collision_earlier_wins`
+     (dead sidecar slot + two flag-only peers; asserts the order, the
+     earlier-source-wins collision direction, and type survival).
+  Docs: test matrix `docs/tests/bridge.md` (T-07/T-08 + fixture options).
+  Full workspace `cargo test` green (539 tests; the sidecar e2e harness
+  is the regression net), `cargo fmt` clean, clippy `--all-targets` no
+  warnings (the `flags` dead_code is gone). CI 7/7 green
+  (run 46217950678; the only first-attempt failure was the known-flaky PTY
+  test `tui_custom_pane_roundtrip` on ubuntu — the same unresponsive-screen
+  signature as the earlier main runs with unrelated diffs, passed on
+  re-run).
+- **L16** (2026-11-29): PR #194 bug-review fixes 1–5 (same branch — the
+  bug review found 5 bugs; all fixed, no scope added):
+  1. **HIGH — `input` decision combination lost the earlier peer's
+     transform / `handled` whenever a later peer answered null (or a no-op)**
+     (`src/bridge.rs`, `decision_input`): the combine closure took
+     `datas.last()` — a later peer's `data: null` (the v6 fast path for a
+     no-handler peer) or explicit `continue` (a no-op) OVERWROTE the
+     accumulated result, so the run silently used the original input
+     instead of the earlier peer's transform. Fixed to the upstream
+     `emitInput` rule (`runner.ts:1532`, the single-reference): transforms
+     chain (each peer sees the previous peer's final text, unchanged),
+     first `handled` short-circuits (later peers not asked), and a
+     null/no-op answer contributes NOTHING — the combined result (≥2
+     successful answers) is built the way upstream builds its single
+     result: `handled` → that data; a transform applied →
+     `{ action: "transform", text: <final threaded text> }`; else
+     `{ action: "continue" }`. The n=1 reduction holds by construction:
+     ONE successful answer still passes through verbatim in `combine`'s
+     1-answer branch (byte-for-byte 1:1 behavior — the 59-test sidecar
+     e2e harness is the regression net and stayed green). Also tightened
+     the threading to the upstream rule: only `action: "transform"`
+     updates the chained text (a `continue` carrying a stray `text` no
+     longer counts). Pinned by
+     `input_transform_survives_later_null_and_noop` (alpha `--transform-input
+     :A` → null `--no-handlers` → noop `continue`; the run must use
+     `hello:A`) + `input_handled_survives_later_null` (null → handled; the
+     marker survives the ≥2-answers combine).
+  2. **LOW — sidecar shutdown arm mis-handled signal death**
+     (`src/bridge.rs` `shutdown` + `src/client.rs`): the exit channel was
+     `watch<Option<i32>>`, so a signal death (`status.code() == None`) was
+     indistinguishable from "still running" — `wait_exited` consumed the
+     one `send_replace(None)` notification and then hung, so the sidecar
+     arm burned the full 10 s and recorded a misleading
+     `sidecar did not exit after session_shutdown` failure (exit 2) instead
+     of the crashed-sidecar semantics (exit 3); the `Ok(None) =>
+     unreachable!` arm was the same ambiguity as a latent panic. Fixed at
+     the root: the exit channel is now `watch<Option<Option<i32>>>`
+     (`None` = not exited / no child; `Some(Some(c))` = exit code `c`;
+     `Some(None)` = exited without a code — killed by a signal),
+     `wait_exited()` returns the triple, and the sidecar arm handles
+     `Ok(Some(None))` with the old 1:1 cli's exit-code rule for a sidecar
+     that dies without a clean exit: log + `BridgeClient::note_signal_exit`
+     (sets `degraded_seen` → run exits 3), NO shutdown failure. The user-
+     peer arm logs a signal death the same way a non-zero exit is logged
+     (crash isolation: the run's outcome is untouched). Pinned by
+     `sidecar_sigkill_mid_session_shutdown_no_panic` (kill the sidecar
+     mid-session, shut down immediately — no panic, no 10 s hang, the
+     death is recorded; platform-portable: a unix kill is a signal death →
+     degraded (exit 3), no failure; a windows kill is a non-zero exit →
+     the pre-existing non-zero-shutdown-exit rule records the failure).
+     `--die-after-init` test updated to the new signature
+     (`Some(Some(7))`).
+  3. **LOW — late `ready` activated a peer mid-run without `session_start`**
+     (`src/bridge.rs` `on_ready` + `src/cli.rs`): a peer whose `ready`
+     arrived after the session started was activated having missed the
+     startup `session_start` fan-out — its handlers ran half-initialized
+     (no session context). Fixed: `BridgeRuntime` tracks
+     `session_started` (the cli marks it at the startup fan-out point,
+     sidecar available or not) and `on_ready` sends a late peer the SAME
+     `session_start` line an early peer got (`reason: "startup"`) when it
+     subscribed — the minimal catch-up (a v6 peer records its session
+     context from `session_start`; the dispatch skips it for
+     unsubscribed peers). Documented in `docs/bridge-protocol.md`
+     (Handshake §7). Pinned by `late_ready_gets_session_start_catchup`
+     (fixture `--ready-delay 800 --session-start-prefix late:` — its input
+     handler transforms ONLY after seeing `session_start`; the
+     mid-session `input` decision returns the `late:` transform).
+  4. **LOW (diagnostic) — the per-peer DEGRADED line could be missed**
+     (`src/bridge.rs`, `note_state_change` + new observation points): the
+     gate keyed on the CURRENT state — a peer that degraded and then got
+     `Stopped` (shutdown) before any observer ran logged NOTHING (the
+     double transition swallowed the one-shot slot), and transitions
+     caused by a request timeout / write failure / mid-run child exit were
+     only observed if an UNRELATED call site (fan-out, tool-set read,
+     decision) ran later. Fixed total: the gate keys on the transition
+     FACT (`degraded_seen` — set exactly once on Running→Degraded), and
+     every path that can cause a degrade now observes it — `peer_decision`
+     post-request (timeout / write failure), `fan_out` post-fire,
+     `request` post-request, and a per-peer sweep in `shutdown` (a
+     mid-run death observed only at run end still logs). The one-shot CAS
+     keeps it EXACTLY one line per peer; a peer that never reached
+     `Running` still logs nothing. Pinned by
+     `degraded_line_total_exactly_once_per_peer` (`corelog` routed to a
+     file via a new `corelog::reset()`; alpha exit-path → exactly one line,
+     no re-log on a second observation; beta exit-path + `Stopped` before
+     observation → still exactly one line; dead sidecar slot → zero). The
+     hang (request-timeout) path degrades through the same gate — forcing
+     it needs the 30 s `INIT_TIMEOUT_MS`, which the suite does not pay.
+  5. **MED (test gap, masked #1) — `fake-v6-peer.mjs` could not simulate a
+     no-handler peer**: the fixture always answered decisions, so the
+     combination bug was invisible. Extended (faithful to the real v6
+     transport, `pi-ext/src/process.rs`/`dispatch.rs`): `--no-handlers`
+     (ready `events: []` + every decision answered `success` +
+     `data: null` — the exact v6 fast-path shape), plus the test-support
+     flags `--transform-input <suffix>`, `--handled-input`,
+     `--session-start-prefix <p>`, `--ready-delay <ms>` (bugs 1 and 3).
+     Fixture `respond` now always carries the `data` field on success
+     (explicit null) — the real `response_line` shape (previously the
+     fixture omitted it for nulls; the core normalized both, so no
+     behavior change).
+  Docs: `docs/bridge-protocol.md` (Handshake §7 late-handshake catch-up;
+  `input` decision semantics: the N-peer combine rule), test matrix
+  `docs/tests/bridge.md` (T-09–T-13 + fixture options).
+  Full workspace `cargo test` green (544 tests = 539 + 5 new; the sidecar
+  e2e harness is the regression net for the n=1 reduction), `cargo fmt`
+  clean, clippy `--all-targets` no warnings. CI 7/7 green
+  (run 46230325976; the first run's only failure was the bug-fix-2 test
+  on windows — a kill is a signal death on unix but a non-zero exit on
+  windows (std `TerminateProcess(handle, 1)`), so the test was made
+  platform-portable: cross-platform pins = no panic, no 10 s hang, death
+  recorded (degraded OR failure, never a clean exit, never the hang
+  message) + the exact unix degraded rule under `#[cfg(unix)]`).
