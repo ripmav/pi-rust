@@ -295,7 +295,13 @@ swallows it).
 
 1. Host `dlopen`s the library, `dlsym`s `pi_ext_core_init_v1`.
 2. Host fills `PiCoreApi` (`abi_version` = 1, `initial_ctx` = the
-   context-seed JSON or NULL, the vtable function pointers).
+   context-seed JSON or NULL, the vtable function pointers). The host
+   keeps the `PiCoreApi` STRUCT valid for the extension's whole
+   lifetime — the extension stores a `&'static` reference into it
+   (it must NOT be a `load`-stack local: the first post-init vtable
+   call would read freed stack — the WP-1213 segfault). The
+   `initial_ctx` POINTER itself need only stay valid for the init
+   call (the seed is copied during init).
 3. `pi_ext_core_init_v1(api)`:
    - checks `api != NULL` (NULL → log + return 1),
    - checks `abi_version` (mismatch → log + return 1),
@@ -399,7 +405,13 @@ lookups
 The `CoreHost` trait is the host's half of the vtable (the extension→host
 calls land here through the trampolines): `register_mcp_server`,
 `ui_request` (dialog methods block on the TUI answer or the headless
-default), `ui_response`, `send_user_message`, `append_entry`,
+default; the fire-and-forget `notify` lands in the event log in BOTH
+modes with the sidecar's shape per mode — TUI: the transcript line
+`kind: "notify"` (rendered `ℹ <message>`), headless: the generic no-UI
+request line `kind: "extension_ui_request"` + `response: null` (the
+`ui_default` parity — one headless NDJSON shape for "an extension UI
+request with no UI to answer", TS or core extension)),
+`ui_response`, `send_user_message`, `append_entry`,
 `set_session_name`, `set_model`, `set_thinking_level`, `execute_tool`,
 `exec`, `set_active_tools` (reserved in v1 — the core's `CoreExtHost`
 no-ops it), `pane_update`, `pane_close`, `get_flag` (default `None` —

@@ -218,6 +218,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "claude-rules"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "pi-ext",
+ "serde_json",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"

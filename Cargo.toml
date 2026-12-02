@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["pi-ext", "core-ext/hello", "core-ext/permission-gate", "examples/pi-ext-core-example", "tests/fixtures/core-ext-gate"]
+members = ["pi-ext", "core-ext/hello", "core-ext/permission-gate", "core-ext/claude-rules", "examples/pi-ext-core-example", "tests/fixtures/core-ext-gate"]
 
 [package]
 name = "pi-rust"

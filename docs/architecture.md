@@ -154,8 +154,10 @@ scaffolding (WP-1217).
 - The six bridge-matrix ports, one cdylib each:
   `libpi-ext-<name>` for `hello`, `permission-gate`, `claude-rules`,
   `prompt-customizer`, `with-deps`, `plan-mode`. `hello` is ported
-  (WP-1209) and loaded in the core (WP-1210); the rest follow
-  (WP-1212–1216). Packed into the release alongside the binary.
+  (WP-1209) and loaded in the core (WP-1210); `permission-gate`
+  (WP-1212) and `claude-rules` (WP-1213) are ported + shipped in the
+  release; the rest follow (WP-1214–1216). Packed into the release
+  alongside the binary.
 - Install layout (relative to the binary, like the sidecar):
   `<install>/core-ext/libpi-ext-<name>.{so,dylib,dll}` +
   `<install>/core-ext/manifest.json` (name, `apiVersion`, sha256 per

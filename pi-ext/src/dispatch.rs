@@ -272,12 +272,23 @@ pub(crate) fn dispatch_event(
         "before_agent_start" => {
             let data = if subscribed("before_agent_start") {
                 match event_of::<BeforeAgentStartEvent>(v) {
-                    Ok(ev) => match ext.on_before_agent_start(&ev, ctx) {
-                        Some(r) => serde_json::to_value(r).unwrap(),
-                        // No additions, no prompt change: the empty
-                        // object (sidecar shape).
-                        None => Value::Object(Default::default()),
-                    },
+                    Ok(mut ev) => {
+                        // The upstream `systemPrompt` getter: the
+                        // top-level command field (threaded by the core
+                        // — each peer sees the previous peer's final
+                        // prompt), filled in so a handler can append to
+                        // the current prompt (claude-rules parity).
+                        ev.system_prompt = v
+                            .get("systemPrompt")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        match ext.on_before_agent_start(&ev, ctx) {
+                            Some(r) => serde_json::to_value(r).unwrap(),
+                            // No additions, no prompt change: the empty
+                            // object (sidecar shape).
+                            None => Value::Object(Default::default()),
+                        }
+                    }
                     Err(e) => {
                         report("before_agent_start", &malformed_payload(&e));
                         Value::Object(Default::default())

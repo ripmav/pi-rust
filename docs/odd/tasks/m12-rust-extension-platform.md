@@ -1239,3 +1239,138 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `--workspace --all-targets` 0 errors / no new warnings (the output
   is exactly the pre-existing set). E1S4 at 2/6 (hello +
   permission-gate ported), next: WP-1213 (`claude-rules`).
+
+- **L27** (2026-11-30): WP-1213 delivered — port `claude-rules`
+  (the second E1S4 port, ADR 0005) — the FILE-I/O +
+  PROMPT-INJECTION reference port. `core-ext/claude-rules` (a new
+  workspace member, cdylib): the upstream `claude-rules.ts` with
+  byte-parity on its observable surface — (1) the WALK: the original's
+  EXACT recursive scan of `<ctx.cwd>/.claude/rules` on `session_start`
+  — `read_dir`/`readdirSync` OS dirent order (UNSORTED — the system
+  prompt is a function of the same file set), depth-first in entry
+  order, dirs recurse, regular files listed when the name ends in
+  `.md` (case-sensitive: `.MD` out, a bare `.md` and hidden
+  `.hidden.md` in), symlinks (file/dir/broken) skipped and never
+  followed (dirent types only — the original's `withFileTypes`
+  `isDirectory()`/`isFile()`), a missing dir → empty list (no notify,
+  no injection); file CONTENTS are never read (names only — the agent
+  loads a rule with the read tool), so unreadable/huge/non-UTF-8 files
+  are listed like any other by name; documented divergences (needs a
+  permission-denied / non-UTF-8 entry — unreachable by any fixture):
+  an unreadable SUBDIR makes the original's `readdirSync` THROW
+  (previous state stands); the port skips the subtree and keeps
+  walking; a non-UTF-8 NAME is rendered lossy by the original, skipped
+  by the port. (2) THE STATE (the reference pattern for WP-1214–1216):
+  the collected rules-dir-relative paths (slash-joined) in the
+  extension's `user_data`-backed instance field — a
+  `Mutex<Vec<String>>` written on every `session_start` (rescanned
+  unconditionally), read on `before_agent_start`; the original's
+  `rulesDir` closure variable is dead state — not ported. (3) THE
+  NOTIFY: only when rules are found — the original's EXACT
+  `ui.notify` `Found N rule(s) in .claude/rules/` (kind `info`).
+  (4) THE INJECTION: the original's EXACT append to
+  `event.systemPrompt` — `"\n\n## Project Rules\n\nThe following
+  project rules are available in .claude/rules/:\n\n"` + one
+  `- .claude/rules/<relative path>` bullet per file (walk order) +
+  `"\n\nWhen working on tasks related to these rules, use the read
+  tool to load the relevant rule files for guidance.\n"`; no rules →
+  no decision. TWO core-side seams completed for the port:
+  (a) PROMPT INJECTION (1:1 map of the original's `event.systemPrompt`
+  getter): the `BeforeAgentStartEvent` now carries
+  `system_prompt: Option<String>`, filled from the command's
+  top-level `systemPrompt` field by the SHARED dispatch core (both
+  transports — the bridge threads each peer's returned prompt into
+  the next peer's line, so "earlier handler changes" are visible);
+  the handler returns the FULL prompt (the core replaces, per the
+  existing contract). (b) THE `ui.notify` SEAM: a core-ext fire-and-
+  forget `notify` was dropped on BOTH sides before (TUI: the raw
+  request reached the dialog channel, which ignores non-dialogs;
+  headless: silent) — it now lands in the event log as the sidecar
+  F&F shape (`kind: "notify"`): the TUI renders it in the transcript
+  (`ℹ <message>`), headless emits the NDJSON stdout line. ONE
+  LATENT ABI BUG FOUND AND FIXED (the first port that calls a host
+  vtable function AFTER init — claude-rules' `session_start` notify —
+  segfaulted the core): `CoreExtRegistry::load` built `PiCoreApi` as a
+  STACK LOCAL; the cdylib stores a `&'static` reference into it (the
+  documented lifetime extension) — the first post-`load` vtable call
+  read freed stack. The vtable (+ the seed string its
+  `initial_ctx` points at) now lives in the `CoreExt` the registry
+  owns (process-lifetime, `CoreExtApi`), with
+  `unsafe impl Send/Sync for PiCoreApi` (the slots are `extern "C" fn`
+  pointers; the seed pointer is init-call-only) and the ABI doc's
+  init sequence carries the contract. E2E (the same scenarios as the
+  unmodified original): the dlopen host (cycle 1 = the original T5
+  fixture: subscriptions `["session_start", "before_agent_start"]`,
+  the EXACT notify `Found 1 rule(s) in .claude/rules/` (wire:
+  `method: "notify"`, `notifyType: "info"`), the BYTE-FOR-BYTE
+  injection on `systemPrompt: "BASE PROMPT"`; cycle 2 = rules dir
+  ABSENT: zero `ui_request`s, decision `{}`; cycle 3 = rules dir
+  EMPTY: the same; cycle 4 = the recursive walk: nested
+  `sub/nested.md` listed with its slash-joined path, the section
+  header/footer byte-exact) + the real core (`tests/core_ext.rs`
+  R-01: the original T5 scenario against the real binary — the load
+  line, the `kind: "notify"` stdout line with the exact text, the
+  `before_agent_start` response `systemPrompt` ENDING with the
+  byte-exact section, no `extension_error`; R-02: no rules dir → no
+  notify, decision response without `systemPrompt`) + the A/B
+  baseline (`claude_rules_system_prompt_injection`, the TS original
+  through the sidecar, untouched, green). Unit: the walk parity
+  matrix (filter/recursion/symlinks/absent/empty), the byte-exact
+  injection, no-rules-no-decision, the session-state carry (the
+  reference pattern). Release payload: the third crate in the
+  `core-ext/` payload (non-musl scope unchanged, D18) — build loop +
+  staging (the manifest now ACCUMULATES per-library entries instead of
+  the per-name shell variables — the E1S4 ports scale), the smoke
+  asserts all three load lines. Docs: README (the bundled core-ext
+  list), `core-extension-abi.md` (the vtable lifetime contract),
+  `bridge-protocol.md` (the `event.system_prompt` map), matrices
+  (`core_ext.md` R-01/R-02, new `claude-rules-core-host.md`).
+  Delivered on PR #200 (stack #192, on the WP-1212 branch): CI 7/7
+  green (run 46377734723) — the first run (46377158841) was red on
+  build (x86_64 + macOS): `CString::as_ptr()` is `*const c_char` —
+  i8 on x86_64, u8 on aarch64/Windows — so the vtable's `*const u8`
+  `initial_ctx` field only type-checked on the aarch64 dev box; fixed
+  with `as_bytes_with_nul().as_ptr()` (target-independent). Tests:
+  full workspace `cargo test` green, `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors / no NEW warnings (the output
+  is the pre-existing set). E1S4 at 3/6 (hello + permission-gate +
+  claude-rules ported), next: WP-1214 (`prompt-customizer`).
+- **L28** (2026-11-30): WP-1213 bug-review fix 1 — the HEADLESS
+  `notify` event shape. Bug (from the WP-1213 bug review): the
+  core-ext `notify` seam (L27) emitted `kind: "notify"` in BOTH
+  modes, but the sidecar's `extension_ui_request` handling is
+  MODE-DEPENDENT — the TUI arm → `kind: "notify"` (the transcript
+  line), the headless arm → `ui_default`'s generic no-UI request
+  line (`kind: "extension_ui_request"`, `response: null`) — so the
+  SAME logical event (an extension notified) had TWO shapes on the
+  headless NDJSON surface depending on the source (TS ext via the
+  sidecar → `extension_ui_request`, core-ext → `notify`). Shape
+  decision — OPTION (a), change the smaller side: the sidecar's
+  headless arm is the EXISTING wire surface (the 59+ test e2e matrix
+  + user tooling parsing the NDJSON; the WP-1210 "sidecar unchanged"
+  territory) — the sidecar stays untouched. Instead the NEW core-ext
+  seam's headless arm (`src/coreext.rs` `ui_request`) now logs the
+  SAME line the sidecar's headless arm emits — the parity-correct
+  answer, because the sidecar's headless arm is itself just the
+  generic F&F request log (a `ui_request` with no UI to answer; the
+  core-ext notify is the same thing): `kind: "extension_ui_request"`,
+  `method: "notify"`, `response: null` — ONE headless shape for "an
+  extension UI request with no UI to answer" (a TS or a core
+  extension). The TUI arm keeps `kind: "notify"` (the transcript's
+  `ℹ <message>` — the sidecar's TUI arm emits the same shape; the
+  TUI path is unaffected, `ff_events_render_in_tui` green). Re-pinned:
+  R-01 (the `kind: "extension_ui_request"` + `method: "notify"` +
+  `response: null` line with the exact message), R-02 (the no-notify
+  guard against the new shape), the `core_ext.md` matrix R-01/R-02,
+  the ABI doc's `ui_request` line, the PR #200 body (no deliberate
+  divergence — the headless surface is now one shape). Note (env,
+  not code): the worktree's `upstream/` (gitignored, untracked) had
+  been cleaned up by an earlier session — the real-sidecar tests
+  failed locally on the CLEAN HEAD (`sidecar init failed` —
+  `upstream/packages/coding-agent/dist` missing; CI clones its own,
+  unaffected); restored with a symlink to the main repo's built tree
+  (dev-box local only, gitignored, never committed). Tests: full
+  workspace `cargo test --no-fail-fast` green (606 passed / 0 failed
+  — the 606 baseline, re-pinned assertions only), `cargo fmt` clean,
+  clippy `--workspace --all-targets` 0 errors / no NEW warnings (the
+  warning set diffed against the clean HEAD: identical).

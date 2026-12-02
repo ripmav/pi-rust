@@ -193,7 +193,7 @@ jobs:
               echo "skip core extensions for $t (no cdylib on musl, no dlopen in the static core — D18)"
               continue
             fi
-            for p in hello permission-gate; do
+            for p in hello permission-gate claude-rules; do
               cargo build --release --target "$t" -p "$p"
             done
           done
@@ -255,9 +255,9 @@ jobs:
               esac
               # cargo cdylib names: lib<crate>.<ext> on unix, <crate>.<ext>
               # on Windows (no lib prefix), DASHES AS UNDERSCORES
-              # (libpermission_gate.<ext> for the permission-gate crate).
-              sha_hello=""; sha_gate=""
-              for p in hello permission-gate; do
+              # (libclaude_rules.<ext> for the claude-rules crate).
+              entries=""
+              for p in hello permission-gate claude-rules; do
                 stem="${p//-/_}"
                 src="target/${t}/release/lib${stem}.${ext}"
                 [ -f "$src" ] || src="target/${t}/release/${stem}.${ext}"
@@ -269,11 +269,12 @@ jobs:
                 else
                   sha=$(shasum -a 256 "dist/${name}/core-ext/libpi-ext-${p}.${ext}" | cut -d' ' -f1)
                 fi
-                if [ "$p" = "hello" ]; then sha_hello="$sha"; else sha_gate="$sha"; fi
+                entry="{\"name\": \"${p}\", \"apiVersion\": 1, \"sha256\": \"${sha}\"}"
+                [ -z "$entries" ] && entries="$entry" || entries="${entries}, ${entry}"
               done
               # The manifest the loader verifies (per-library sha256 — of
               # the PACKED file, computed after staging).
-              printf '{"extensions": [{"name": "hello", "apiVersion": 1, "sha256": "%s"}, {"name": "permission-gate", "apiVersion": 1, "sha256": "%s"}]}\n' "$sha_hello" "$sha_gate" > "dist/${name}/core-ext/manifest.json"
+              printf '{"extensions": [%s]}\n' "$entries" > "dist/${name}/core-ext/manifest.json"
             fi
             cp -r sidecar "dist/${name}/sidecar"
             mkdir -p "dist/${name}/upstream"
@@ -330,6 +331,9 @@ jobs:
               }
               grep -q "core extension permission-gate loaded: 0 tool(s)" "$err" || {
                 echo "smoke FAIL: core extension permission-gate not loaded in $dir"; head -10 "$err"; return 1
+              }
+              grep -q "core extension claude-rules loaded: 0 tool(s)" "$err" || {
+                echo "smoke FAIL: core extension claude-rules not loaded in $dir"; head -10 "$err"; return 1
               }
             fi
           }

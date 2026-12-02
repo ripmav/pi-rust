@@ -86,7 +86,11 @@ pub struct PiCoreApi {
     /// The host's initial context seed (JSON: `{ mode, hasUi?, cwd?,
     /// sessionName?, model?, thinkingLevel?, paneTimeoutMs? }`) or NULL
     /// (defaults: the host process's cwd, headless, the 30 s pane
-    /// timeout).
+    /// timeout). The pointer must stay valid for the INIT CALL (the
+    /// extension copies the seed during init); the STRUCT itself stays
+    /// valid for the extension's whole lifetime (the host stores it
+    /// with the loaded extension — the extension holds a `&'static`
+    /// reference into the vtable slots).
     pub initial_ctx: *const u8,
     /// `register_tool` — `ready.tools` entry JSON.
     pub register_tool: extern "C" fn(*mut c_void, *const u8),
@@ -151,6 +155,17 @@ pub struct PiCoreApi {
     /// resolves extension-side and does not cross).
     pub pane_close: extern "C" fn(*mut c_void, *const u8),
 }
+
+// SAFETY: the vtable is a table of `extern "C" fn` pointers (Send +
+// Sync by nature) + the ABI version + `initial_ctx` — a seed pointer
+// the host keeps valid for the INIT CALL only (the extension copies
+// the seed during init, single-threaded, before any callback is
+// installed; nothing reads it afterwards). The host stores the struct
+// WITH the loaded extension (`CoreExt`, registry-owned, process-
+// lifetime) and never moves it after init (the WP-1213 lifetime fix —
+// the extension holds a `&'static` reference into it).
+unsafe impl Send for PiCoreApi {}
+unsafe impl Sync for PiCoreApi {}
 
 /// The host→extension callback table the extension installs via
 /// [`PiCoreApi::install_callbacks`] (one per cdylib — one extension).
