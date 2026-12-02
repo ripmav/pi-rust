@@ -29,8 +29,8 @@ x86_64 (msvc). Requires bash, curl, tar and **node ≥ 22.19** (the
 extension sidecar runs on Node; the tarball ships the built `upstream/`
 tree, the four provider plugins in `providers/` (radius, github-copilot,
 xai, meta — the bundled OAuth logins) and the core extensions in
-`core-ext/` (`hello` + `manifest.json` — loaded in-process by the core
-at startup, no sidecar needed), no npm install
+`core-ext/` (`hello` + `permission-gate` + `manifest.json` — loaded in-process
+by the core at startup, no sidecar needed), no npm install
 needed). Exception: the Linux arm64 (musl) tarball has no `providers/`
 or `core-ext/`
 — a static musl binary cannot dlopen, so the plugins could never load

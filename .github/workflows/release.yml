@@ -193,7 +193,9 @@ jobs:
               echo "skip core extensions for $t (no cdylib on musl, no dlopen in the static core — D18)"
               continue
             fi
-            cargo build --release --target "$t" -p hello
+            for p in hello permission-gate; do
+              cargo build --release --target "$t" -p "$p"
+            done
           done
 
       - name: Stage + package
@@ -251,19 +253,27 @@ jobs:
                 *darwin*) ext="dylib" ;;
                 *) ext="so" ;;
               esac
-              # cargo cdylib name: libhello.<ext> on unix, hello.<ext> on
-              # Windows (no lib prefix).
-              hellosrc="target/${t}/release/libhello.${ext}"
-              [ -f "$hellosrc" ] || hellosrc="target/${t}/release/hello.${ext}"
-              [ -f "$hellosrc" ] || { echo "FATAL: missing core-extension artifact (Build core extensions step)"; exit 1; }
-              strip "$hellosrc" || echo "WARN: strip failed for libhello.${ext}, packaging unstripped"
-              install -m 0644 "$hellosrc" "dist/${name}/core-ext/libpi-ext-hello.${ext}"
-              if command -v sha256sum >/dev/null 2>&1; then
-                sha=$(sha256sum "dist/${name}/core-ext/libpi-ext-hello.${ext}" | cut -d' ' -f1)
-              else
-                sha=$(shasum -a 256 "dist/${name}/core-ext/libpi-ext-hello.${ext}" | cut -d' ' -f1)
-              fi
-              printf '{"extensions": [{"name": "hello", "apiVersion": 1, "sha256": "%s"}]}\n' "$sha" > "dist/${name}/core-ext/manifest.json"
+              # cargo cdylib names: lib<crate>.<ext> on unix, <crate>.<ext>
+              # on Windows (no lib prefix), DASHES AS UNDERSCORES
+              # (libpermission_gate.<ext> for the permission-gate crate).
+              sha_hello=""; sha_gate=""
+              for p in hello permission-gate; do
+                stem="${p//-/_}"
+                src="target/${t}/release/lib${stem}.${ext}"
+                [ -f "$src" ] || src="target/${t}/release/${stem}.${ext}"
+                [ -f "$src" ] || { echo "FATAL: missing core-extension artifact ${src} (Build core extensions step)"; exit 1; }
+                strip "$src" || echo "WARN: strip failed for ${stem}.${ext}, packaging unstripped"
+                install -m 0644 "$src" "dist/${name}/core-ext/libpi-ext-${p}.${ext}"
+                if command -v sha256sum >/dev/null 2>&1; then
+                  sha=$(sha256sum "dist/${name}/core-ext/libpi-ext-${p}.${ext}" | cut -d' ' -f1)
+                else
+                  sha=$(shasum -a 256 "dist/${name}/core-ext/libpi-ext-${p}.${ext}" | cut -d' ' -f1)
+                fi
+                if [ "$p" = "hello" ]; then sha_hello="$sha"; else sha_gate="$sha"; fi
+              done
+              # The manifest the loader verifies (per-library sha256 — of
+              # the PACKED file, computed after staging).
+              printf '{"extensions": [{"name": "hello", "apiVersion": 1, "sha256": "%s"}, {"name": "permission-gate", "apiVersion": 1, "sha256": "%s"}]}\n' "$sha_hello" "$sha_gate" > "dist/${name}/core-ext/manifest.json"
             fi
             cp -r sidecar "dist/${name}/sidecar"
             mkdir -p "dist/${name}/upstream"
@@ -317,6 +327,9 @@ jobs:
             if [ "${WANT_PLUGINS:-1}" = "1" ]; then
               grep -q "core extension hello loaded: 1 tool(s)" "$err" || {
                 echo "smoke FAIL: core extension hello not loaded in $dir"; head -10 "$err"; return 1
+              }
+              grep -q "core extension permission-gate loaded: 0 tool(s)" "$err" || {
+                echo "smoke FAIL: core extension permission-gate not loaded in $dir"; head -10 "$err"; return 1
               }
             fi
           }

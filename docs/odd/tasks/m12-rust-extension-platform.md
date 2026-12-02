@@ -1174,3 +1174,68 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   new mixed-session tests), `cargo fmt` clean, clippy
   `--workspace --all-targets` 0 errors / no new warnings (the output is
   exactly the pre-existing set).
+- **L26** (2026-11-30): WP-1212 delivered — port `permission-gate`
+  (the first E1S4 port, ADR 0005). `core-ext/permission-gate` (a new
+  workspace member, cdylib): the upstream `permission-gate.ts` with
+  byte-parity on its observable surface — the exact three dangerous
+  patterns (case-insensitive; a hand-rolled per-character port of the
+  fixed regex set — no `regex` dependency: JS `\b`/`\s`/`.` semantics
+  replicated, incl. `.` NOT crossing line terminators; a 38-case
+  parity matrix verified against the UNMODIFIED upstream patterns in
+  Node, quirks copied: `rm -ri x` matches — the `f` in `-rf?` is
+  optional — while `rm -f` alone / `rm -fr` / `srm` do not, `insudo`
+  / `sudoer` do not, `chmod 666\n777` (line break) / `chmodx 777` do
+  not, `chmod 1777` (substring) does); scoping = the `bash` tool's
+  `tool_call` only (any other tool is a pass-through, never a block);
+  the headless default blocks with the exact
+  `Dangerous command blocked (no UI for confirmation)` (`ctx.has_ui`
+  from the core's seed — headless never even attempts the dialog); the
+  dialog is the original's byte-for-byte prompt (U+26A0 U+FE0F +
+  `Dangerous command: … Allow?`) with options `["Yes", "No"]` — `Yes`
+  → no decision (the tool proceeds), anything else (`No` / dismissed /
+  the host's no-answer default) → `Blocked by user`; the decision
+  payload is the wire `tool_call` result (`{block, reason}` / `null`,
+  `input` never mutated). NO framework change: the WP-1210 seam
+  already renders core-ext `ui.select` in TUI mode and answers the
+  upstream no-UI default headless (verified end to end); the one
+  port-side mechanism is driving the dialog future from the SYNC
+  decision handler with a single manual poll (the core target's dialog
+  future completes in one poll — the host's `ui_request` call is the
+  side that blocks, the ABI threading contract) — the reference
+  pattern WP-1213–1216 copy. E2E (the same scenarios as the
+  unmodified original): the dlopen host (headless cycle: the original
+  scenario's `sudo true` → the exact no-UI reason, zero `ui_request`s;
+  dialog cycle at the seam with a scripted `extension_ui_response`:
+  `Yes` → no block + the captured exact prompt/options, `No` /
+  `cancelled` → `Blocked by user`; two init cycles prove the seed
+  switch) + the real core (`tests/core_ext.rs` G-01: `sudo true` AND
+  `rm -rf <victim>` blocked with the exact reason, the victim dir
+  still exists — the tool did NOT execute; G-02: a safe bash command
+  passes and executes for real) + the A/B baseline
+  (`bridge_scenario_end_to_end`, the TS original through the sidecar,
+  untouched, green). The original's TUI scenario is the generic dialog
+  round-trip (no permission-gate-specific PTY scenario exists in
+  `tests/`), so the dialog half is pinned at the seam — noted in the
+  PR. Release payload: both crates built/staged per non-musl target
+  (cargo's underscored artifact `libpermission_gate.<ext>` renamed
+  into the dash convention `libpi-ext-permission-gate.<ext>` — the
+  `lib` prefix on every platform), the manifest carries BOTH
+  libraries with per-library sha256, the smoke asserts both load
+  lines; non-musl scope unchanged (D18). Docs: README (the bundled
+  core-ext list), `core-extension-abi.md` (packed layout example),
+  matrices (`core_ext.md` G-01/G-02, new
+  `permission-gate-core-host.md`), the ci.yml comment. Windows fix
+  (first run red there only, 46352490776): G-02's execution proof was
+  a `touch <marker>` marker file — Git Bash (the Windows bash tool)
+  does not translate a backslashed path in a command string, so it is
+  now the recorded output of `echo gate-safe-ok` (no path); G-01's
+  `rm -rf` target is forward-slash (Git Bash's `/c/…` translation) so
+  a gate FAILURE on Windows would actually hit the real victim dir.
+  Delivered on PR #199 (stack #192, on the WP-1211 branch): CI 7/7
+  green (run 46354149405) — the first run (46352490776) was red on
+  windows only (the Git Bash path issue above, fixed in the follow-up
+  commit). Tests: full workspace `cargo test` green (597 passed /
+  0 failed — the 589 baseline + the 8 new), `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors / no new warnings (the output
+  is exactly the pre-existing set). E1S4 at 2/6 (hello +
+  permission-gate ported), next: WP-1213 (`claude-rules`).
