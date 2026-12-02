@@ -64,6 +64,7 @@ static HELLO_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GATE_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static RULES_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CUSTOMIZER_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DEPS_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Build the real `hello` cdylib (dev profile — the same build the test
 /// harness uses) and pack it into a `core-ext/`-layout dir. Returns the
@@ -95,6 +96,16 @@ fn packed_customizer(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBu
         sha_override,
         api,
     )
+}
+
+/// WP-1215: the real `with-deps` cdylib, packed the same way (its own
+/// build lock — see the lock comment above). The first core-ext crate
+/// with its OWN external dependency (`humantime` — the crate's own
+/// Cargo.toml, not the workspace root); the `cargo build -p with-deps`
+/// below resolves it for this member only (the root manifest is
+/// untouched).
+fn packed_deps(tmp: &Path, sha_override: Option<&str>, api: u32) -> PathBuf {
+    packed_ext("with-deps", &DEPS_BUILD_LOCK, tmp, sha_override, api)
 }
 
 /// Build the real core-extension cdylib for `pkg` (dev profile — the
@@ -781,5 +792,65 @@ fn prompt_customizer_renders_tool_guidance_in_the_real_core() {
             .any(|l| l.get("kind").and_then(Value::as_str) == Some("extension_error")),
         "unexpected extension_error\n{stdout}"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// D-01 (WP-1215, ADR 0005): the `with-deps` e2e in the REAL core —
+/// the same scenario as the unmodified TS original (the A/B baseline
+/// `tests/extension_bridge.rs`' `bridge_scenario_end_to_end` loads the
+/// original `with-deps/` dir — npm `ms` resolved — through the
+/// sidecar): the first `core-ext` crate with its OWN external
+/// dependency (`humantime`, declared in the crate's own Cargo.toml, not
+/// the workspace root) loads through the manifest gate and its
+/// `parse_duration` tool returns the original's byte-exact output for
+/// `1h` and the original's exact `Invalid duration` error for an
+/// invalid input.
+#[test]
+fn with_deps_parse_duration_in_the_real_core() {
+    let tmp = tmp_dir("deps");
+    let dir = packed_deps(&tmp, None, 1);
+    // The same scenario the unmodified original's step uses: a valid
+    // duration (`1h`) + an invalid one (the original's `ms` →
+    // `undefined` → `Invalid duration` error path).
+    let scenario = json!({
+        "user_messages": ["parse these durations"],
+        "model_scripts": [[
+            { "tool_call": { "name": "parse_duration", "input": { "duration": "1h" } } },
+            { "tool_call": { "name": "parse_duration", "input": { "duration": "not-a-duration" } } },
+            { "text": "done" }
+        ]]
+    });
+    let (code, _stdout, stderr) = run_packed(&tmp, &tmp, &scenario, &dir, &[], &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    // Startup report: the real cdylib (with its OWN `humantime` dep
+    // statically linked) loaded through the manifest gate.
+    assert!(
+        stderr.contains("core extension with-deps loaded: 1 tool(s)"),
+        "missing load report: {stderr}"
+    );
+    // The valid input: the original's byte-exact output (the `1h` step
+    // of the acceptance — `1h = 3600000 milliseconds`), NOT an error.
+    let results = tool_results(&tmp.join("session.jsonl"), "parse_duration");
+    assert_eq!(
+        results.len(),
+        2,
+        "two parse_duration toolResults; stderr: {stderr}"
+    );
+    assert_eq!(
+        results[0].0,
+        vec!["1h = 3600000 milliseconds"],
+        "the valid call must return the original's byte-exact output: {:?}",
+        results[0].0
+    );
+    assert!(!results[0].1, "the valid call must not be an error");
+    // The invalid input: the original's exact `Invalid duration` error
+    // (an error toolResult with the message as text content).
+    assert_eq!(
+        results[1].0,
+        vec!["Invalid duration: \"not-a-duration\""],
+        "the invalid call must return the original's exact error: {:?}",
+        results[1].0
+    );
+    assert!(results[1].1, "the invalid call must be an error toolResult");
     let _ = std::fs::remove_dir_all(&tmp);
 }

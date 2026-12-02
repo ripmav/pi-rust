@@ -1508,3 +1508,82 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   ("Known issues"). Suggested follow-up: a dedicated small fix WP
   (sidecar prompt-threading) once the current stack settles — the
   orchestrator's call.
+- **L32** (2026-11-30): WP-1215 delivered — PR #202
+  (`feat/wp-1215-port-with-deps`, stack #192 on #201): the fifth
+  port (ADR 0005) + the **dependency story** — `core-ext/with-deps` (a
+  new workspace member) porting the upstream `with-deps/` example
+  (the extension with its own npm dependencies): the `parse_duration`
+  tool field-for-field (name, label `Parse Duration`, description,
+  one required `duration: string`); valid input → the original's
+  `${params.duration} = ${ms(params.duration)} milliseconds` +
+  `details: {}` (the f64 millisecond value: `1h` → `1h = 3600000
+  milliseconds`, `90m` → `90m = 5400000 milliseconds`, `2 days` →
+  `2 days = 172800000 milliseconds`, `2.5ms` → `2.5ms = 2.5
+  milliseconds`); invalid input → the original's exact `ms` →
+  `undefined` → `throw new Error('Invalid duration: "<input>"')`
+  crossed as the in-process error convention (`isError: true` tool
+  result, the message as text content); missing/non-string
+  `duration` → the `hello`-style typed error (the in-process core
+  rejects it). **The first core-ext crate with an external
+  dependency**: `humantime` 2.4.0 (latest stable at pin time, the npm
+  `ms` stand-in) declared in the crate's OWN `Cargo.toml` — the
+  workspace root gains only the member entry (acceptance); core-ext
+  crates are normal standalone cargo projects (own deps, own tests),
+  which the crate module doc states for the next ports + the
+  scaffolding WP (WP-1217). Documented `humantime` ↔ npm `ms`
+  semantic deltas (crate module doc + `docs/tests/with-deps-core-
+  host.md`; the acceptance inputs are byte-exact — verified against
+  the real `ms@2.1.3`): more permissive (multi-component `1h30m`/
+  `1h 50m`, sub-millisecond `ns`/`us`/`µs`, months, `wk`/`wks`),
+  more strict (bare numbers, negative values, case-sensitive units),
+  one VALUE divergence (`1M` = one minute in `ms`, one month in
+  `humantime`), empty input errors on both (different messages),
+  >100 chars refused by `ms` / parsed by `humantime`. The cdylib
+  statically links it (`readelf`: NEEDED = libc/libm/libgcc_s only —
+  no extra runtime dependency). e2e: `core-ext/with-deps/tests/
+  host.rs` (the dlopen host — the tool field-for-field, the
+  acceptance `1h` step, the format function, the invalid-input error,
+  the missing-input typed error + survival) + `tests/core_ext.rs`
+  D-01 `with_deps_parse_duration_in_the_real_core` (the real core +
+  manifest gate: `1h` → `1h = 3600000 milliseconds` + invalid →
+  `Invalid duration: "not-a-duration"` `isError: true`); A/B
+  baseline: the unmodified original `with-deps/` (npm `ms`) still
+  green through the sidecar (`bridge_scenario_end_to_end`,
+  untouched). Release: `with-deps` joins the `core-ext/` payload
+  like the other four (build + stage loops, deterministic manifest
+  generation — the fifth entry; the cargo artifact
+  `libwith_deps.<ext>` renamed to `libpi-ext-with-deps.<ext>`); the
+  smoke now asserts ALL FIVE load lines; the release build resolves
+  the member's own dep per target (the root manifest stays clean),
+  musl still ships without `core-ext/` (D18). Docs: test matrices
+  (`docs/tests/core_ext.md` D-01 + the new
+  `docs/tests/with-deps-core-host.md`), the crate module doc
+  dependency story. Tests: full workspace `cargo test --no-fail-
+  fast` 620 passed / 0 failed — the 618 baseline (L30) + 2 new (1
+  port host, 1 real-core e2e), `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors / no NEW warnings (the
+  output is exactly the pre-existing set). E1S4 at 5/6 (hello +
+  permission-gate + claude-rules + prompt-customizer + with-deps
+  ported), next: WP-1216 (`plan-mode-guide`). CI 7/7 green
+  (run 46455286546 — attempt 1's `test / macos-latest` job was
+  CANCELLED in the runner queue after 15 min (`runner_id: 0`, zero
+  steps — an infrastructure gap, not a code failure); the job
+  re-run passes in 4m14s, all other checks unchanged).
+- **L33** (2026-11-30): WP-1215 bug review — NO code bugs (handler,
+  error paths, dependency story, linkage, release wiring, e2e all
+  verified); docs-only fix: the documented `humantime` ↔ npm `ms`
+  delta list (crate module doc PARITY section +
+  `docs/tests/with-deps-core-host.md`) was 5 items short of the
+  completeness it claimed — added, all five verified against the real
+  `ms@2.1.3` by the reviewer: (1) whitespace-padded inputs
+  (`" 1h"`/`"1h "`, incl. nbsp — `ms` errors, anchored regex;
+  `humantime` skips the whitespace), (2) leading-dot decimals (`.5s`
+  = 500 in `ms`, error in `humantime`), (3) overflow-sized numbers
+  (e.g. `123456789012345678901234567890s` — `ms` succeeds as JS f64,
+  `humantime`'s checked arithmetic errors), (4) large-value rendering,
+  inputs ≥ ~1e18 s (same value: `ms` JS exponential
+  `1.8446744073709552e+22` for `18446744073709551615s`, port Rust f64
+  Display `18446744073709552000000`), (5) sub-nanosecond
+  `0.0000000001s` (0.1 ns — `ms` `1.0000000000000001e-7
+  milliseconds`, port `0 milliseconds`, integer-ns division drops the
+  sub-ns fraction).

@@ -1,0 +1,23 @@
+[package]
+name = "with-deps"
+version = "0.1.0"
+edition = "2021"
+description = "The `with-deps` core extension (WP-1215, ADR 0005): the upstream `with-deps/` example ported to a cdylib — the dependency-story reference (the first core-ext crate with its own external dependency)"
+publish = false
+
+[lib]
+# cdylib: what the core `dlopen`s (ADR 0006); rlib: so the integration
+# tests (the dlopen host) can link against the same workspace.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pi-ext = { path = "../../pi-ext" }
+serde_json = "1"
+# The WP-1215 dependency story (ADR 0005): this crate's OWN external
+# dependency, declared HERE — not in the workspace root: core-ext crates
+# are normal standalone cargo projects (own deps, own tests). The stand-in
+# for the original's npm `ms` (its `ms(duration)` parse).
+humantime = "2.4.0"
+
+[dev-dependencies]
+libloading = "0.9"
