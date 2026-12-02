@@ -59,8 +59,11 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Resolve the executable to spawn. A relative `bin` is relative to the
-    /// extension's directory (`dir.join`); an absolute `bin` is used as-is.
+    /// Resolve the `bin` value to a path. A relative `bin` is relative to
+    /// the extension's directory (`dir.join`); an absolute `bin` is used
+    /// as-is. The windows `.exe` fallback for that path happens in
+    /// discovery (`resolve_executable` — cargo on windows emits
+    /// `<name>.exe`, while the manifest keeps the bare name).
     /// `None` when a `[bin]` table has no entry for the current target.
     pub fn resolve_bin(&self, dir: &Path) -> Option<PathBuf> {
         let rel = match &self.bin {
@@ -69,6 +72,28 @@ impl Manifest {
         }?;
         Some(dir.join(&rel))
     }
+}
+
+/// The executable to spawn for a resolved `bin`: the bare path first,
+/// then — when `windows_exe` is set (the windows suffix: `cargo build`
+/// emits `<name>.exe` there, while the manifest keeps the bare name) —
+/// the `.exe`-suffixed variant. When nothing exists the bare path is
+/// returned so the caller's "bin missing" diagnostic names the manifest
+/// value. (WP-1217 bug fix: without this, a scaffolded — or any
+/// same-host-built — extension is dead on windows.)
+fn resolve_executable(bin: &Path, windows_exe: bool) -> PathBuf {
+    if bin.exists() {
+        return bin.to_path_buf();
+    }
+    if windows_exe {
+        let mut exe = bin.as_os_str().to_os_string();
+        exe.push(".exe");
+        let exe = PathBuf::from(exe);
+        if exe.exists() {
+            return exe;
+        }
+    }
+    bin.to_path_buf()
 }
 
 /// Parse a `pi-ext.toml` manifest (a small, self-contained TOML subset:
@@ -497,6 +522,9 @@ fn add_rust(
             return;
         }
     };
+    // The windows `.exe` fallback (cargo emits `<name>.exe` there) —
+    // the manifest keeps the bare name on every platform.
+    let bin = resolve_executable(&bin, cfg!(windows));
     if !bin.exists() {
         diags.push(format!(
             "Rust extension {} ({}): bin {} missing — skipped",
@@ -648,6 +676,47 @@ bin = "b""#,
         )
         .unwrap();
         assert_eq!(m.name, "a\"b\\c");
+    }
+
+    /// The windows `.exe` fallback (a bin that exists only as
+    /// `name.exe`), tested against a fabricated dir so it runs on every
+    /// platform: the suffix-only bin resolves with the fallback on,
+    /// stays "missing" (bare path kept for the diagnostic) with it off;
+    /// a bare name resolves either way, and the bare path wins when
+    /// both exist (the suffix is a fallback, not a rename).
+    #[test]
+    fn resolves_exe_suffix_and_bare_name() {
+        let d = tmp("exe");
+        fs::write(d.join("only.exe"), "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            resolve_executable(&d.join("only"), true),
+            d.join("only.exe"),
+            "suffix-only bin resolves with the windows fallback"
+        );
+        assert_eq!(
+            resolve_executable(&d.join("only"), false),
+            d.join("only"),
+            "without the fallback the bare path is kept for the diagnostic"
+        );
+        let bare = make_bin(&d, "bare");
+        assert_eq!(
+            resolve_executable(&bare, true),
+            bare,
+            "bare name resolves with the fallback"
+        );
+        assert_eq!(
+            resolve_executable(&bare, false),
+            bare,
+            "bare name resolves without the fallback"
+        );
+        let both = make_bin(&d, "both");
+        fs::write(d.join("both.exe"), "x").unwrap();
+        assert_eq!(
+            resolve_executable(&both, true),
+            both,
+            "the bare path wins when both exist"
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

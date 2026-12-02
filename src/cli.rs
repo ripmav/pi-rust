@@ -193,6 +193,7 @@ pub const USAGE: &str = "usage: pi-rust [options]
 
 subcommands:
   auth login <provider>     log in to a provider (account or --api-key); --no-browser prints URLs
+  ext new <name>            scaffold a new Rust extension into <name>/ (--dir, --pi-ext; see docs/ext-authoring.md)
 
 env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
@@ -248,6 +249,11 @@ pub async fn run() -> Result<i32> {
             find_sidecar(c).map_err(|e| e.to_string())
         })
         .await);
+    }
+    // WP-1217: `pi-rust ext new <name>` — scaffold a new user extension
+    // (a standalone bridge-v6-speaking crate + pi-ext.toml + harness).
+    if args.first().map(String::as_str) == Some("ext") {
+        return crate::ext_new::run(&args[1..]);
     }
     let mut ext_dirs: Vec<String> = Vec::new();
     let mut agent_dir: Option<PathBuf> = None;

@@ -1,6 +1,6 @@
 # WP-1217 — Scaffolding + authoring docs
 
-**Milestone:** M12 · **Story:** E1S5 · **Size:** M · **Status:** open · **Depends on:** WP-1205, WP-1210
+**Milestone:** M12 · **Story:** E1S5 · **Size:** M · **Status:** done — PR #205 (stack #192, stacked on the WP-1216 branch), CI 7/7 green (run 46750875714) · **Depends on:** WP-1205, WP-1210
 
 ## Goal
 Making a new user extension take minutes, not an afternoon

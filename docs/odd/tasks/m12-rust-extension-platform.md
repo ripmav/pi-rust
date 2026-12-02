@@ -1799,3 +1799,162 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `tools_activated` bridge mechanism is a different path — the reset
   only touches the core's `active_tools` override, verified by the
   full suite incl. `tests/mixed_session.rs` and the TUI resume e2e).
+
+- **L37** (2026-12-01): WP-1217 delivered — the authoring scaffolding +
+  docs that close E1S5 (and E1). `pi-rust ext new <name>` (a SUBCOMMAND,
+  not a cargo template — same pattern as `auth login`; parsed in
+  `src/cli.rs` before the option loop, the USAGE line diff-locked to
+  `docs/cli-reference.md` by `tests/cli_help.rs`; templates are plain
+  strings in `src/ext_new.rs`). **Target choice:** a USER extension
+  (ADR 0001) — a separate bridge-v6-speaking process the core spawns —
+  NOT a cdylib (the `core-ext/` path is first-party only: release-packed,
+  sha256-gated, trusted by definition — ADR 0005/0006, what the porting
+  guide covers). The skeleton: `Cargo.toml` (standalone — empty
+  `[workspace]` detach, a `pi-ext` PATH dependency, `serde_json`),
+  `pi-ext.toml` (the exact keys `src/discovery.rs` accepts:
+  `name`/`description`/`bin = "target/release/<name>"`), `src/main.rs`
+  (tool `hello` + command `greet` + `on_session_start` +
+  `pi_ext::process::run(Ext)`), `tests/harness.rs` (a standalone NDJSON
+  harness — 5 tests: the v6 `init` handshake + `ready` catalog, the
+  `extension_tool_call` round-trip, the `command` round-trip, the
+  fire-and-forget `session_start` + `session_shutdown` exit 0, the v7
+  init acceptance), README + .gitignore. **The pi-ext dependency story
+  (verified, honest):** `pi-ext` is pre-stable 0.x and NOT on crates.io
+  — the scaffold writes a path dependency, resolved in order
+  `--pi-ext <path>` → the source tree the running binary was built from
+  (`<root>/target/{debug,release}/pi-rust` → `<root>/pi-ext`) → an
+  enclosing checkout from the cwd; when that checkout carries a
+  `Cargo.lock` it is copied into the scaffold (pinned versions — a fresh
+  standalone resolution could pick newer versions and force a cold
+  download + compile of the whole tree). The e2e (`tests/ext_new.rs`:
+  the real command scaffolds into a temp dir, `cargo build` succeeds,
+  `cargo test` in the scaffold is green — asserted as
+  `test result: ok. 5 passed`) points `CARGO_TARGET_DIR` at the
+  workspace's target dir, so only the scaffold's own units compile —
+  `pi-ext` (no features, so the fingerprint matches the workspace's
+  unit) + the dependency tree are reused: the e2e runs in ~3 s warm, no
+  `#[ignore]`. Docs: `docs/ext-authoring.md` — writing a NEW user
+  extension (discovery paths byte-matched to `src/discovery.rs` incl.
+  the `--extension-dir` special cases + manifest parser constraints +
+  clean-error contract; the trust gate — untrusted project scope inert,
+  the TUI prompt's 5 verbatim options, `/trust`, `--approve`/`--no-
+  approve`, `trust.json` per-path/nearest-ancestor/`null`-clears,
+  `defaultProjectTrust`, the resolution order, the trust-requiring
+  resource list; the UI surface — the TUI's advertised
+  `["select","confirm","input","editor","notify","custom"]` vs headless
+  `[]`, per-method no-UI/timeout/dismiss defaults, the `setWidget`
+  documented delta; versioning — pi-ext 0.x policy per the stability
+  contract + `protocolVersion` 6/7; standalone running — the scaffold
+  harness + a verified runnable one-shot NDJSON pipeline with the exact
+  expected output). The doc's shell example was run against the
+  scaffolded binary (output matches); the manual example deliberately
+  ends on stdin EOF (exit 0) rather than a `session_shutdown` in the
+  same burst as unresponded commands — the protocol is turn-based RPC
+  (the core always waits for command responses; a shutdown arrives only
+  at session end), and a burst-with-shutdown races the in-flight
+  command tasks (existing `pi-ext` process-runtime behavior, pinned by
+  WP-1205's one-command-at-a-time tests — not a bug to fix here; the
+  writer's queued-line drain contract holds). Linked from README
+  (§ Rust extensions) + `docs/architecture.md` (the E1 runtime section
+  is now "Implemented in full" + a new Authoring bullet). E1S5 → done,
+  M12 → delivered (E1 complete: E1S1–E1S5). Gate: fmt clean; clippy —
+  no NEW warnings (fixed 2 mine: `needless_question_mark` in the
+  dispatch, `doc_lazy_continuation` in the module doc — the scaffold
+  doc comment must not start a line with a `+`/digit in rustdoc);
+  workspace suite green locally (43 suites, 0 failures). CI run
+  46750875714: 7/7 after one macOS rerun — the first macos job was
+  cancelled at 15:00 WITHOUT running (GitHub annotation: "The job was
+  not acquired by Runner of type hosted even after multiple attempts" —
+  macOS arm64 hosted capacity; the rerun took 6m56s green). PR #205
+  (stack #192, on top of #204).
+- **L38** (2026-12-02): WP-1217 bug review — 6 bugs (1 HIGH, 1 MED,
+  4 LOW), all fixed at the root cause (the FIRST functional fix of the
+  WP — L37 was delivery):
+  (1) **HIGH — clobber of a non-empty dir without a Cargo.toml**
+  (`src/ext_new.rs`): the only guard was `Cargo.toml.exists()` — a
+  prebuilt Rust extension (pi-ext.toml + bin/, no Cargo.toml —
+  legitimate, the core never builds) had its manifest silently
+  overwritten (bin → nonexistent target/release/…), a same-named TS
+  extension (index.ts) got a pi-ext.toml injected → the Rust manifest
+  wins in discovery → the TS extension silently displaced. Fix: refuse
+  any NON-EMPTY target dir (up to 3 conflicting entries named in the
+  message); empty/absent dir fine; the doc claim is now TRUE
+  (ext-authoring.md "existing non-empty directories are refused").
+  Pin: e2e `scaffold_refuses_non_empty_dir_without_cargo_toml` — both
+  shapes refused, existing files byte-for-byte untouched (no manifest
+  / Cargo.toml injected), an empty dir still scaffolded.
+  (2) **MED — scaffolded extension dead on windows** (`src/discovery.rs`
+  + `src/ext_new.rs`): `bin = "target/release/<name>"` (bare) with no
+  `.exe` handling anywhere in the spawn path; cargo on windows emits
+  `<name>.exe` → discovery "bin missing — skipped" on a CI-matrix
+  platform. Fix at the root layer (a): `resolve_executable` tries the
+  bare path, then `bin + ".exe"` when the windows suffix applies
+  (gated on `cfg!(windows)` at the single call site) — platform-aware
+  regardless of the manifest, fixing ALL Rust extensions (core-exts +
+  user peers) on windows, not just the scaffold; the `[bin]`-table
+  alternative (b) not needed — (a) alone is complete. Pin:
+  `resolves_exe_suffix_and_bare_name` (fabricated dir — platform-
+  independent: suffix-only bin resolves with the fallback, stays
+  "missing" without it; bare name resolves either way; bare wins when
+  both exist). The doc's `[bin]` example was wrong as written
+  (`target/aarch64/my-ext` vs cargo's actual
+  `target/aarch64-unknown-linux-gnu/release/my-ext`) — fixed, + the
+  windows `.exe` note (a single bare `bin` now works same-host on
+  every platform).
+  (3) **LOW — e2e red under a custom CARGO_TARGET_DIR**
+  (`tests/ext_new.rs`): `scaffold()` passed no `--pi-ext`; auto-
+  detection needs the binary at `<checkout>/target/{debug,release}/…`
+  (parent×3 of current_exe) and the walk-up runs from the tmp cwd
+  (never a checkout). Fix: the e2e passes `--pi-ext
+  <checkout>/pi-ext` explicitly (`env!("CARGO_MANIFEST_DIR")` — robust
+  under any target-dir config); `find_pi_ext` now also derives the
+  checkout root (the lock-copy origin) from an explicit path — the
+  auto-detect paths already did, so the lock copy kept working.
+  (4) **LOW — e2e leaked temp dirs** (`tests/ext_new.rs`, ~96KB/run;
+  39 stale had accumulated): a `TempDir` struct with a Drop
+  `remove_dir_all` — per-test dirs only, NEVER the shared
+  CARGO_TARGET_DIR the scaffold's build reuses.
+  (5) **LOW — doc "Expected stdout (in order)" was schedule-
+  dependent** (ext-authoring.md): `dispatch_loop` spawns one
+  concurrent task per line (WP-1205), so the tool and command
+  responses RACE (ids still echo, EOF still exits 0). Reworded: the
+  handshake lines are ordered, the two request responses are not —
+  correlate by the echoed `id`; a sequential one-request-at-a-time
+  pipeline IS ordered.
+  (6) **LOW — copied Cargo.lock was v4** (the scaffold copied the
+  81KB workspace lock verbatim): cargo < 1.78 hard-errors on a v4
+  lock at first scaffold build, and the lock carried ~330
+  workspace-member entries irrelevant to the standalone crate.
+  Decision: KEEP the pin (reproducible builds + shared-
+  CARGO_TARGET_DIR artifact reuse — `cargo generate-lockfile` or
+  dropping the copy would re-resolve and could pick newer versions,
+  breaking the CI budget claim) but make it correct for the
+  standalone crate: the copy is now the lock FILTERED to the scaffold's
+  dependency closure (roots pi-ext + serde_json, transitive build
+  deps, blocks byte-copied so the pins are exactly the ones the
+  checkout compiled) and re-emitted at `version = 3` (readable by
+  cargo ≥ 1.63); full-copy fallback when a root is missing from the
+  lock (corrupt-lock safety). Pin: the e2e (it builds the scaffold —
+  green) + e2e lock assertions (v3 header, keeps pi-ext + serde_json,
+  drops pi-rust) + a `filtered_lock` unit test (closure walk,
+  single-line deps form, missing root → None).
+  Note (pre-existing, not a WP-1217 bug, no code change): the e2e's
+  nested cargo build in the SHARED target dir recompiles pi-ext in the
+  scaffold's feature context and overwrites the shared pi-ext rmeta
+  (identical unit hash both contexts — pi-ext's own features don't
+  change, its dependencies' do) — a later recompile of the workspace
+  in the same dev target dir can then hit dual-`Value` E0053s until
+  `cargo clean -p pi-ext`. CI is unaffected (every job finishes all
+  compilation before its test phase); the lock content is irrelevant
+  to the mechanism (features come from manifests, not the lock).
+  Gate: workspace 691 passed / 0 failed (688 baseline + 3 new pins:
+  the refusal e2e, the resolution unit test, the filtered_lock unit
+  test); fmt clean; clippy --workspace --all-targets — no NEW warnings
+  (pre-existing pi-ext 17 + tests/trust.rs 1 unchanged; 2 of my own
+  fixed pre-commit: a doc line starting with `+` = rustdoc list, and a
+  needless borrow of the const). CI run 46792646274: 7/7 (macos 7m8s,
+  windows 8m52s — the bug-2 platform, ubuntu 4m10s). Stale e2e dirs in
+  /tmp: 0 (the reviewer had removed the 39 before this fix; the leak
+  itself is closed by the Drop — verified 0 after full runs). PR #205
+  (stack #192, on top of #204); PR body updated (lock-copy + refusal
+  claims now match the code).
