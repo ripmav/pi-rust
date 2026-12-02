@@ -83,6 +83,10 @@ pub trait ExtensionUI: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>>;
     /// Set status-bar text (F&F); `None` clears.
     fn set_status(&self, key: &str, text: Option<&str>);
+    /// Set widget lines (F&F); `None` clears (upstream `setWidget`).
+    /// The pi-rust TUI has no widget area — the request lands in the
+    /// event log (the sidecar's default arm: recorded, not rendered).
+    fn set_widget(&self, _key: &str, _lines: Option<&[String]>) {}
     /// Set the terminal window/tab title (F&F).
     fn set_title(&self, title: &str);
     /// Set the core input editor text (F&F).

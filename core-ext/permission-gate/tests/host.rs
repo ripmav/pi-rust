@@ -189,7 +189,9 @@ extern "C" fn h_exec(_ud: *mut c_void, _payload: *const u8) -> *const u8 {
 extern "C" fn h_set_active_tools(_ud: *mut c_void, _payload: *const u8) {}
 extern "C" fn h_pane_update(_ud: *mut c_void, _pane_id: *const u8, _desc: *const u8) {}
 extern "C" fn h_pane_close(_ud: *mut c_void, _pane_id: *const u8) {}
-
+extern "C" fn h_get_active_tools(_ud: *mut c_void) -> *const u8 {
+    std::ptr::null() // no live-set mechanism (the port keeps its mirror)
+}
 fn vtable(seed: &str) -> (PiCoreApi, Cstr8) {
     let seed_c = cstr(seed);
     (
@@ -216,6 +218,7 @@ fn vtable(seed: &str) -> (PiCoreApi, Cstr8) {
             set_active_tools: h_set_active_tools,
             pane_update: h_pane_update,
             pane_close: h_pane_close,
+            get_active_tools: h_get_active_tools,
         },
         seed_c,
     )
@@ -268,7 +271,7 @@ fn dylib_path() -> PathBuf {
 /// the state is released by `shutdown`, a fresh `user_data` re-inits).
 fn drive_cycle(lib: &Library, seed: &str, scenarios: impl FnOnce()) {
     let entry: Symbol<InitFn> =
-        unsafe { lib.get(b"pi_ext_core_init_v1\0") }.expect("the ABI entry symbol");
+        unsafe { lib.get(b"pi_ext_core_init_v2\0") }.expect("the ABI entry symbol");
     let init = *entry;
     let (api, seed_c) = vtable(seed);
     assert_eq!(unsafe { init(&api) }, 0, "init must succeed");

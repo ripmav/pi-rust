@@ -88,7 +88,9 @@ pub fn placeholder_registry() -> Arc<CoreExtRegistry> {
 
 /// The `initial_ctx` context seed (the ABI's `{ mode, hasUi, cwd, model,
 /// thinkingLevel }` — the core target has no handshake, so the seed is the
-/// only load-time context).
+/// only load-time context) + the core's active tool names at load time
+/// (the `activeTools` seed — `pi.getActiveTools`'s starting point; the
+/// port shadows it with its own `setActiveTools` calls).
 fn context_seed(ctx: &Core, cwd: &Path) -> Value {
     let (model, thinking) = ctx.model.lock().unwrap().clone();
     json!({
@@ -97,7 +99,17 @@ fn context_seed(ctx: &Core, cwd: &Path) -> Value {
         "cwd": cwd.to_string_lossy(),
         "model": model,
         "thinkingLevel": thinking.map(Value::String).unwrap_or(Value::Null),
+        "activeTools": active_tool_names(ctx),
     })
+}
+
+/// The core's active tool names at a point in time (built-ins + the
+/// core's MCP `direct` tools + the extensions' model-visible tools —
+/// the `merged_tool_defs` universe, minus any `set_active_tools`
+/// override in flight). The seed's `activeTools` value and the
+/// `set_active_tools` host target both key off it.
+fn active_tool_names(ctx: &Core) -> Vec<String> {
+    crate::agent::merged_tool_names(ctx)
 }
 
 /// The resolved core-ext dir's packed-library check: any
@@ -122,15 +134,16 @@ pub fn has_packed_libraries(dir: &Path) -> bool {
 pub fn load_core_exts(
     ctx: &Arc<Core>,
     cwd: &Path,
+    ext_flags: std::collections::BTreeMap<String, Value>,
 ) -> (Arc<CoreExtRegistry>, Option<PathBuf>, Vec<String>) {
     let Some(dir) = find_core_ext_dir(cwd) else {
         return (
-            CoreExtRegistry::empty(Box::new(CoreExtHost::new(ctx.clone()))),
+            CoreExtRegistry::empty(Box::new(CoreExtHost::new(ctx.clone(), ext_flags))),
             None,
             Vec::new(),
         );
     };
-    let host = Box::new(CoreExtHost::new(ctx.clone()));
+    let host = Box::new(CoreExtHost::new(ctx.clone(), ext_flags));
     let (reg, report) = CoreExtRegistry::load(&dir, host, &context_seed(ctx, cwd));
     (reg, Some(dir), report)
 }
@@ -148,10 +161,20 @@ pub struct CoreExtHost {
     /// Core-ext dialog id → answer sender (the TUI's answer path resolves
     /// these through the runtime's `send_ui_response`).
     ui_wait: Mutex<HashMap<String, std::sync::mpsc::Sender<Value>>>,
+    /// The CLI extension flags (upstream `unknownFlags` — the cli's
+    /// permissive `--name[=value]` collection), resolved by
+    /// `get_flag` (the core-ext `pi.getFlag`).
+    ext_flags: std::collections::BTreeMap<String, Value>,
 }
 
 impl CoreExtHost {
-    fn new(ctx: Arc<Core>) -> Self {
+    /// `pub(crate)`: the cli's startup builds it inside `load_core_exts`;
+    /// the active-set unit test (agent.rs) drives the real host target
+    /// the same way (WP-1216 bug fix 2 pin).
+    pub(crate) fn new(
+        ctx: Arc<Core>,
+        ext_flags: std::collections::BTreeMap<String, Value>,
+    ) -> Self {
         // The host is built inside the main runtime (the cli's startup
         // async fn) — the handle is captured here, not per call.
         let handle = tokio::runtime::Handle::current();
@@ -159,6 +182,7 @@ impl CoreExtHost {
             ctx,
             handle,
             ui_wait: Mutex::new(HashMap::new()),
+            ext_flags,
         }
     }
 
@@ -259,6 +283,16 @@ impl CoreHost for CoreExtHost {
         crate::corelog::line(line);
     }
 
+    /// The CLI value for `--<name>` (the core-ext `pi.getFlag`): the
+    /// cli's permissive extension-flag collection (upstream
+    /// `unknownFlags` — `--name=value`, `--name value`, a bare
+    /// `--name` = `true`; last occurrence wins, the scan stops at
+    /// `--`). `None` = no occurrence (the extension falls back to the
+    /// registered default).
+    fn get_flag(&self, name: &str) -> Option<Value> {
+        self.ext_flags.get(name).cloned()
+    }
+
     /// A load-time MCP forward: the core hosts the server itself (D13) —
     /// the sidecar's registration path is gone, so the core-ext path is
     /// the same `register_server` (the typed error is the vtable's error
@@ -320,8 +354,38 @@ impl CoreHost for CoreExtHost {
                         "response": Value::Null,
                     }));
                 }
-            } else if self.ctx.tui && self.ctx.ui_tx.send(req.clone()).is_err() {
-                crate::corelog::line("[core] core-ext ui fire-and-forget dropped: TUI gone");
+            } else if self.ctx.tui {
+                // F&F display channel, parity with the sidecar's
+                // `extension_ui_request` arm (`agent.rs`): the TUI
+                // renders from the EVENT LOG (`setStatus` → the footer,
+                // `setTitle`, `set_editor_text`); unknown F&F methods
+                // (the `setWidget` the plan-mode port uses) land as
+                // `extension_ui_request` lines — the sidecar's default
+                // arm (recorded, not rendered).
+                let kind = match method {
+                    "setStatus" => "set_status",
+                    "setTitle" => "set_title",
+                    "set_editor_text" => "set_editor_text",
+                    _ => "extension_ui_request",
+                };
+                self.ctx.log.emit(json!({"kind":kind,
+                    "id": id,
+                    "method": method,
+                    "title": req.get("title").cloned().unwrap_or(Value::Null),
+                    "message": req.get("message").cloned().unwrap_or(Value::Null),
+                    "statusKey": req.get("statusKey").cloned().unwrap_or(Value::Null),
+                    "statusText": req.get("statusText").cloned().unwrap_or(Value::Null),
+                    "text": req.get("text").cloned().unwrap_or(Value::Null),
+                    "response": Value::Null}));
+            } else {
+                // Headless: the `ui_default` line (the sidecar's shape
+                // for an F&F request with no UI to render).
+                self.ctx.log.emit(json!({"kind":"extension_ui_request",
+                    "id": id,
+                    "method": method,
+                    "title": Value::Null,
+                    "message": req.get("message").cloned().unwrap_or(Value::Null),
+                    "response": Value::Null}));
             }
             return None;
         }
@@ -353,6 +417,56 @@ impl CoreHost for CoreExtHost {
         let Some(text) = msg.get("text").and_then(Value::as_str) else {
             return;
         };
+        // WP-1216: upstream `sendMessage` — a `customType` message
+        // persists as a `custom_message` (delivered to the conversation
+        // of later runs; `display: true` ones stream to the UI) and
+        // `triggerTurn` additionally enqueues the custom-triggered run
+        // (`before_agent_start` `messageType: "custom"`). Without a
+        // `customType` the legacy plain-user-message path stands.
+        if let Some(custom_type) = msg.get("customType").and_then(Value::as_str) {
+            crate::corelog::line(&format!(
+                "[core] core-ext {ext} sent a {custom_type} custom message"
+            ));
+            let content: Vec<Value> = vec![json!({"type":"text","text":text})];
+            let display = msg.get("display").and_then(Value::as_bool).unwrap_or(true);
+            self.ctx
+                .session
+                .append_custom_message(custom_type, content, display);
+            if display {
+                // The display:true card streams like any message (TUI
+                // transcript + NDJSON `message_start`/`message_end`).
+                let wire = json!({"role":"custom","customType":custom_type,
+                    "content":[{"type":"text","text":text}],"display":true,
+                    "timestamp":crate::session::now_iso()});
+                if self.ctx.rt.any_subscribed("message_start") {
+                    self.ctx
+                        .rt
+                        .fan_out(json!({"type":"message_start","event":{"type":"message_start","message":wire.clone()}}));
+                }
+                if self.ctx.rt.any_subscribed("message_end") {
+                    self.ctx
+                        .rt
+                        .fan_out(json!({"type":"message_end","event":{"type":"message_end","message":wire.clone()}}));
+                }
+                crate::agent::jemit(
+                    &self.ctx,
+                    json!({"type":"message_start","message":wire.clone()}),
+                );
+                crate::agent::jemit(&self.ctx, json!({"type":"message_end","message":wire}));
+            }
+            if msg.get("triggerTurn") == Some(&json!(true)) {
+                let _ = self.ctx.msg_tx.send(Item::User(crate::agent::QueuedUser {
+                    text: text.to_string(),
+                    source: "extension",
+                    steps: vec![],
+                    images: vec![],
+                    compact_summary: DEFAULT_COMPACT_SUMMARY.to_string(),
+                    custom_trigger: Some(json!({"role":"custom","customType":custom_type,
+                        "content":[{"type":"text","text":text}],"display":true})),
+                }));
+            }
+            return;
+        }
         crate::corelog::line(&format!("[core] core-ext {ext} sent a user message"));
         let _ = self.ctx.msg_tx.send(Item::User(crate::agent::QueuedUser {
             text: text.to_string(),
@@ -360,6 +474,7 @@ impl CoreHost for CoreExtHost {
             steps: vec![],
             images: vec![],
             compact_summary: DEFAULT_COMPACT_SUMMARY.to_string(),
+            custom_trigger: None,
         }));
     }
 
@@ -413,10 +528,39 @@ impl CoreHost for CoreExtHost {
         self.exec(req)
     }
 
-    /// Reserved in v1 (the ABI documents the v1 host may no-op the slot —
-    /// the active set is derived from the registered tools'
-    /// `defaultActive`/`exposure`).
-    fn set_active_tools(&self, _ext: &str, _tools: &Value) {}
+    /// The core extension's active tool set (the `set_active_tools` v1
+    /// slot — WP-1216 honored it for real): the core filters the model's
+    /// tool declarations by the names (`merged_tool_defs`). A
+    /// non-array / non-string payload is a host-side protocol error —
+    /// logged + ignored (the extension keeps running).
+    fn set_active_tools(&self, ext: &str, tools: &Value) {
+        let Some(names) = tools.as_array() else {
+            crate::corelog::line(&format!(
+                "[core] core-ext {ext} set_active_tools: not an array — ignored"
+            ));
+            return;
+        };
+        let names: Vec<String> = names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        crate::corelog::line(&format!(
+            "[core] core-ext {ext} set the active tools: {names:?}"
+        ));
+        *self.ctx.active_tools.lock().unwrap() = Some(names);
+    }
+
+    /// The core extension's active tool read (the `get_active_tools`
+    /// v2 slot — WP-1216 bug fix): the LIVE active set — the same
+    /// source `merged_tool_defs` filters from (built-ins, MCP `direct`
+    /// tools, the extensions' model-visible tools, minus any
+    /// `set_active_tools` override in flight), so a mid-session snapshot
+    /// (e.g. plan-mode's `toolsBeforePlanMode`) captures tools added
+    /// after load.
+    fn get_active_tools(&self, _ext: &str) -> Option<Vec<String>> {
+        Some(active_tool_names(&self.ctx))
+    }
 
     fn ui_response(&self, id: &str, response: &Value) -> bool {
         self.ui_wait

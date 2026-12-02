@@ -14,10 +14,11 @@
 //!   top-level `systemPromptOptions` field by the shared dispatch core
 //!   (WP-1214: the core builds it FRESH each run from the current
 //!   tool set + discovered skills, so the snapshot reflects the
-//!   CURRENT active tools — `set_active_tools` is a reserved no-op in
-//!   v1, so the active set cannot change mid-session yet, and a real
-//!   implementation would be picked up by the fresh-snapshot design
-//!   with no port change). The original re-computes from the FRESH
+//!   CURRENT active tools — including any core-ext `set_active_tools`
+//!   override, which is REAL since WP-1216 (the core filters the
+//!   model's tool declarations by the set) — a change is picked up by
+//!   the fresh-snapshot design with no port change). The original
+//!   re-computes from the FRESH
 //!   options on every `before_agent_start` — the port does too (no
 //!   session cache; the handler is stateless).
 //! - **The guidance** (the original's EXACT `buildToolGuidance`): the
@@ -49,12 +50,13 @@
 //! slot: `alpha, , beta`); the port drops non-string names
 //! (`alpha, beta`). The core's skills always carry a `name`.
 //!
-//! The entry is the ABI symbol `pi_ext_core_init_v1` (see
+//! The entry is the ABI symbol `pi_ext_core_init_v2` (see
 //! `docs/core-extension-abi.md`).
 
 use pi_ext::core::{PiCoreApi, PI_EXT_CORE_API_VERSION};
 use pi_ext::pi::{
-    BeforeAgentStartEvent, BeforeAgentStartResult, Extension, ExtensionContext, SystemPromptOptions,
+    BeforeAgentStartEvent, BeforeAgentStartResult, Extension, ExtensionContext, Pi,
+    SystemPromptOptions,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -115,6 +117,8 @@ impl Extension for PromptCustomizer {
 
     fn on_before_agent_start(
         &self,
+        _pi: &Pi,
+
         event: &BeforeAgentStartEvent,
         _ctx: &ExtensionContext,
     ) -> Option<BeforeAgentStartResult> {
@@ -146,8 +150,8 @@ impl Extension for PromptCustomizer {
 /// The host must pass a NULL or valid `PiCoreApi` it keeps valid for
 /// the init call (the `pi_ext::core::init` contract).
 #[no_mangle]
-pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
-    debug_assert_eq!(PI_EXT_CORE_API_VERSION, 1);
+pub unsafe extern "C" fn pi_ext_core_init_v2(api: *const PiCoreApi) -> i32 {
+    debug_assert_eq!(PI_EXT_CORE_API_VERSION, 2);
     // SAFETY: the caller's contract (see the `# Safety` section).
     pi_ext::core::init(api, PromptCustomizer)
 }
@@ -156,6 +160,15 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A `pi` for the direct handler calls (the `NullTransport` no-op
+    /// stand-in — the handlers under test take no `pi` action).
+    fn test_pi() -> Pi {
+        Pi::new(
+            ExtensionContext::default(),
+            Box::new(pi_ext::pi::NullTransport),
+        )
+    }
 
     /// One event with the given options (the wire shape the core
     /// sends: `selectedTools` + `skills` under the top-level
@@ -184,7 +197,7 @@ mod tests {
 
     fn result_sections(event: &BeforeAgentStartEvent) -> BTreeMap<String, Option<String>> {
         PromptCustomizer
-            .on_before_agent_start(event, &test_ctx())
+            .on_before_agent_start(&test_pi(), event, &test_ctx())
             .expect("always answers a section change")
             .sections
             .expect("always carries the section change")
@@ -305,7 +318,7 @@ mod tests {
         let with = event(Some(options(Some(vec!["read"]), Some(json_skills(&["a"])))));
         let without = event(Some(options(None, None)));
         let ctx = test_ctx();
-        let first = ext.on_before_agent_start(&with, &ctx).unwrap();
+        let first = ext.on_before_agent_start(&test_pi(), &with, &ctx).unwrap();
         assert_eq!(
             first
                 .sections
@@ -319,10 +332,12 @@ mod tests {
              - Available skills: a."
         );
         // The very next turn, new options: the guidance follows.
-        let second = ext.on_before_agent_start(&without, &ctx).unwrap();
+        let second = ext
+            .on_before_agent_start(&test_pi(), &without, &ctx)
+            .unwrap();
         assert_eq!(second.sections.unwrap().get("tool_guidance"), Some(&None));
         // …and back (no latching in either direction).
-        let third = ext.on_before_agent_start(&with, &ctx).unwrap();
+        let third = ext.on_before_agent_start(&test_pi(), &with, &ctx).unwrap();
         assert!(third
             .sections
             .unwrap()

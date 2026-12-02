@@ -1587,3 +1587,215 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `0.0000000001s` (0.1 ns — `ms` `1.0000000000000001e-7
   milliseconds`, port `0 milliseconds`, integer-ns division drops the
   sub-ns fraction).
+- **L34** (2026-12-01): WP-1216 delivered — the `plan-mode` port (the
+  deep-API reference, 598 lines upstream) + the porting guide that
+  closes E1S4. Port: `core-ext/plan-mode` (cdylib+rlib; own `regex` dep
+  for the 33 destructive + 50 safe bash allowlist patterns — one
+  redirect pattern hand-written, the `regex` crate has no lookahead —
+  the count corrected in L35) —
+  the ONLY port exercising the full surface: `registerFlag("plan")` +
+  the cli's permissive extension-flag collection (`unknownFlags`
+  parity: unknown `--name[=value]` flags pass through instead of
+  erroring, resolved by a new `CoreExtHost::get_flag`), commands
+  `plan`/`todos`, shortcut `ctrl+alt+p`, the `tool_call` bash
+  allowlist block (the original's exact reason), the
+  `context_with_system` stale-plan filter (upstream `context` maps to
+  the core's live event), `before_agent_start` injection
+  (`[PLAN MODE ACTIVE]` / the execution context; the custom-triggered
+  run's `messageType: "custom"` skips it), `turn_end`/`agent_end`
+  `[DONE:n]` tracking + the `agent_end` select/editor dialogs (a
+  std-only `block_on` — the core's UI round-trip is a synchronous
+  vtable call), `getActiveTools`/`setActiveTools` — REAL in the core
+  for the first time (vtable → `Core.active_tools` → `merged_tool_defs`
+  filters the model's tool declarations; seeded at load from the
+  built-ins + MCP `direct` tools), `appendEntry` + the
+  session-entries resume-restore (the new `SessionStartEvent.entries`
+  seam, filled by the core from the session file at the fan-out; the
+  post-`plan-mode-execute` completion re-scan), `sendMessage`/
+  `sendUserMessage` (`customType`/`display`/`triggerTurn`/`deliverAs`
+  — the custom-triggered run: no user message, no `input` decision,
+  `messageType: "custom"`), `select`/`editor`/`notify`/`setStatus`/
+  `setWidget` (new `ExtensionUI::set_widget` — recorded in the TUI
+  event log, the documented no-widget-area delta; theme = identity).
+  Framework: every `Extension` handler + command/shortcut closure now
+  receives `&Pi` (upstream's factory-captured `pi` — plan-mode's
+  toggle/agent_end call pi actions from handlers), `send_message` +
+  `get_active_tools`/`set_active_tools` on `Pi`/`ExtensionTransport`
+  (all five earlier ports updated in-tree). Core: the
+  `custom_message` entry type (`append_custom_message`, joins the
+  transcript as `role: "custom"`, converted to a user message by
+  `convert_to_llm`), the cli extension-flag collection, the
+  `session_start` `entries` fan-out, and a wire fix the port exposed:
+  the core's stored tool-call form (`input`) now deserializes into the
+  wire `ToolCall` (`arguments` alias) and a filtered `context` result
+  is normalized back before the provider call (before WP-1216 no
+  core-ext subscribed to `context_with_system`, so the mismatch was
+  latent). Tests: the original's vitest matrices 1:1 (patterns + flow
+  units), `tests/host.rs` (three dlopen cycles: `--plan` flag flow,
+  resume re-scan, refine-editor path), real-core e2e ×3 in
+  `tests/core_ext.rs` (PM1 `--plan` flag + allowlist + the real
+  `set_active_tools` target, PM2 `--command plan` toggle, PM3
+  session-entries resume → `plan-complete` card persisted through the
+  real `send_message` host). A/B baseline: the unmodified original
+  through the sidecar (`plan_mode_command_end_to_end`) untouched.
+  Release: `plan-mode` is the SIXTH crate in the `core-ext/` payload
+  (build + stage loops, the sixth manifest entry, the smoke now
+  asserts all six load lines). Docs: the porting guide
+  (`docs/core-ext-porting-guide.md` — the per-extension mapping table,
+  the general recipe, the hard parts, the documented deltas; links all
+  six ports), README + architecture.md (six-crate payload), test
+  matrices. E1S4 COMPLETE (6/6 ports). CI 7/7 green
+  (run 46573533083).
+- **L35** (2026-12-01): WP-1216 completeness review — 9 gaps, all
+  test/doc completeness (no functional bugs); fixed:
+  (1) broken ADR links in `docs/core-ext-porting-guide.md` (the guide
+  is IN `docs/` — `../adr/` → `./adr/`, and the 0006 filename was
+  wrong: `0006-core-ext-release-payload.md` doesn't exist — the real
+  ADR 0006 is `0006-core-extensions-load-in-process-as-so.md`; all
+  other relative links verified to resolve). (2) `docs/stability-contract.md`
+  0.x record: the WP-1216 breaking `&Pi` handler-signature change
+  (every `Extension` handler + `Command`/`Shortcut` handler now takes
+  `&Pi` — upstream's factory-captured `pi`) got its migration note,
+  matching the WP-1206 `ProviderStreamFn` entry's format. (3) scope-14
+  regression pin, both directions: the stored tool-call form
+  (`input` key) deserializing into the wire `ToolCall` (new
+  `pi-ext/tests/wire.rs` test, the `arguments` alias) + a
+  handler-returned filtered context normalizing back to the stored
+  form (the inline normalize loop in `src/agent.rs` extracted to
+  `normalize_stored_tool_calls`, unit-tested — assistant-only gate,
+  already-stored untouched). (4) unit matrix reconciled 1:1 with the
+  upstream vitest: the port was 37 units (31 patterns + 6 flow) vs the
+  original's 43 cases (39 `plan-mode-utils` + 4
+  `plan-mode-extension`) — the merged patterns tests split back out
+  (cleanStepText 3→6, extractDoneSteps 4→8, markCompletedSteps 4→5)
+  and the three missing extension-flow cases added as unit tests
+  (`does_not_prompt_when_response_contains_no_plan` — agent_end → no
+  select, no send; `queues_plan_refinement_as_follow_up_user_message`
+  — the editor text → `sendUserMessage` followUp;
+  `queues_plan_execution_as_follow_up_custom_message` — active set
+  restored + `plan-mode-execute` custom message triggerTurn+followUp;
+  they were previously e2e-only) via a recording
+  transport+UI stand-in for the original's `setup` mock;
+  `preserves_custom_active_tools_while_toggling_plan_mode` added as
+  the 1:1 port of case 1 (the `echo_tool` round trip) — the suite is
+  now 52 units: 43 upstream cases 1:1 + 9 port-specific pins (the 6
+  pre-existing + the 3 new `todos` command format tests). (5) the
+  stale "set_active_tools is a reserved no-op in v1 / the active set
+  cannot change mid-session" statements fixed to the truth (the
+  core-ext slot is wired to the core's active-set mechanism —
+  `merged_tool_defs` filters the model's tool declarations, seeded
+  from built-ins + MCP direct tools + the extensions' model-visible
+  tools at load): `src/agent.rs` comment, `pi-ext/src/core.rs` vtable
+  doc, `pi-ext/src/host.rs` (trait default + `active_tools` read +
+  vtable shim), `pi-ext/src/pi/mod.rs` trait default,
+  `core-ext/prompt-customizer` module doc,
+  `docs/core-extension-abi.md`, `docs/bridge-protocol.md`,
+  `docs/tests/core_ext.md` C-01 row (the WP-1214-era task-log lines
+  (L29) are dated records of what was true then — left as history). (6) the `--`
+  doc-vs-code on the core-ext flag scan: CODE fixed to match the doc
+  + upstream (the upstream `parseArgs` STOPS the flag scan at `--` —
+  everything after is positional; the pi-rust cli arm used to bail
+  `unknown argument: --`) — the scan now stops at `--` (the
+  permissive collection extracted to the pure `ext_flag_step`, unit
+  tested: collect semantics + stop + a remainder after `--` is an
+  error — pi-rust has no positional input, its prompt comes from
+  `--prompt`/`--scenario`/`--template`); the user-process
+  `cli_flag_value_from_args` scan already stopped at `--` (unchanged).
+  (7) the `setActiveTools` last hop pinned at the unit level: the
+  `merged_tool_defs` active-set filter extracted to
+  `filter_active_tool_defs` + a unit test (only the active tools'
+  declarations survive, order kept, unknown names match nothing,
+  empty set = nothing visible) — the PM1 e2e observes the host call,
+  the unit test pins the filtering. (8) pattern counts: the
+  "36 destructive + 53 safe" doc claim was wrong — counted against
+  the original's `utils.ts` (33 destructive — 32 regexes + the
+  hand-written output-redirect — and 50 safe) and the port's
+  `patterns.rs` (32 + 1 / 50 — 1:1 with the original):
+  `core-ext/plan-mode/Cargo.toml` + `patterns.rs` module doc fixed.
+  (9) the `todos` command output format pinned: 3 unit tests driving
+  `todos_command` with the recording UI — the exact strings for no
+  todos (`No todos. Create a plan first with /plan`, info), mixed
+  progress (`Plan Progress:\n1. ✓ First\n2. ○ Second`) and all done
+  (`1. ✓ First\n2. ✓ Second`). Docs: the PR body's unit count
+  corrected (was "37 pattern + 6 flow units" — the true count: 52
+  units = the original's 43 vitest cases 1:1 + 9 port pins).
+  Round 2 (completeness re-review): gap 5 was not fully closed — two
+  stale "set_active_tools reserved in v1" statements survived in
+  `docs/core-extension-abi.md` (the extension→host payload paragraph,
+  line ~206, and the `CoreHost` trait list, line ~418) — both rewritten
+  to the functional behavior (the core-ext's `pi.set_active_tools`
+  wires into the core's active set; the model's tool declarations are
+  filtered by it); `docs/bridge-protocol.md:112` verified fine, already
+  the WP-1216 "REAL since WP-1216" wording; full-repo grep for
+  reserved/no-op/inert near `set_active_tools` clean afterwards (only
+  historical task-log lines remain, left as history).
+- **L36** (2026-12-01): WP-1216 bug review — 2 MED bugs, both fixed at
+  the root cause (this is the FIRST functional fix of the WP — L34/L35
+  were port + completeness only):
+  (1) **`custom_message` entries dropped from the resume transcript**
+  (`src/session.rs`): `entry_message` returned a message only for
+  `type == "message"`, so the load-time projection (`project_messages` →
+  `load`) silently dropped `custom_message` entries — while
+  `append_custom_message` pushes the equivalent message IN MEMORY (the
+  stated intent: "participates in the LLM context of later runs").
+  Fix: `entry_message` (now `Option<Value>`, owned) reconstructs the
+  `role:"custom"` message from a `custom_message` entry (the exact
+  field set `append_custom_message` stores: `customType`, `content`,
+  `display`, `timestamp` — only when a `content` key is present), so
+  resume == live transcript; the projection stays entry-typed
+  (message + custom_message only — `custom` STATE entries and
+  plan-mode entries are still not messages). Pins:
+  `custom_message_projects_into_the_resume_transcript` (append a
+  custom message + a plan-mode state entry, close, `load`, assert the
+  resumed transcript is field-identical to the live one and the plan
+  entry projected nothing) + `entry_message_discrimination_is_exact`
+  (5 raw entry shapes, only the two message forms project).
+  (2) **the core `active_tools` override is never reset / the
+  `get_active_tools` read is a stale load-time snapshot** (real
+  triggers: (a) cross-session leak — a plan-mode session's filtered
+  set survives into a later session in the same process; (b) fault
+  persistence — the extension faulting mid-plan-mode leaves the
+  filtered set in flight forever; (c) stale snapshot —
+  `pi.getActiveTools` returned the load-time seed, so a mid-session
+  `toolsBeforePlanMode` snapshot missed tools added after load, e.g.
+  late MCP `direct` tools, or another extension's set). Fix:
+  (a/b) `reset_active_tools` (the core's `active_tools` → `None`)
+  runs at EVERY core-level `session_start` (fresh start + TUI
+  `--resume`), before the extensions' `session_start` handlers — the
+  resume path re-scans plan-mode state and re-applies, so an
+  in-flight filtered set is never carried over and a faulted
+  extension can never wedge a later session; (c) the core-extension
+  C ABI moved to **v2** (`PI_EXT_CORE_API_VERSION` 1 → 2, entry
+  `pi_ext_core_init_v1` → `pi_ext_core_init_v2`, per the strict
+  evolution policy — a vtable slot was added): the new
+  `PiCoreApi.get_active_tools` slot lets the host answer with its
+  LIVE active set (the core's `CoreExtHost` returns
+  `active_tool_names` — the same source `merged_tool_defs` filters
+  from); `CoreTransport::get_active_tools` consults it and falls back
+  to the local mirror only when a host returns NULL (older hosts /
+  simple test hosts); `pi.getActiveTools` now returns the live set.
+  The v2 host's `CoreHost` trait gains `get_active_tools` (default
+  `None` = no live-set mechanism). All in-tree ports + the raw-ABI
+  test stubs + manifests rebuilt to v2 (entry symbol, `abi_version`
+  checks, `apiVersion` 2). Pin: `session_start_reset_clears_the_
+  previous_sessions_override` (real `CoreExtHost::set_active_tools`
+  filters `merged_tool_names` → `reset_active_tools` → the full
+  built-in set is back) + plan-mode dlopen-host **cycle 4**
+  (`mcp_late_tool` joins the live set after load → the snapshot and
+  the restore both include it — the v1 seed could not).
+  Docs: `docs/core-extension-abi.md` (version 2, vtable listing +
+  payload + sequence + manifest example + the `CoreHost` trait list),
+  `docs/core-ext-porting-guide.md` (entry symbol),
+  `docs/architecture.md` (entry symbol),
+  `docs/stability-contract.md` (0.x breaking record for the v2 ABI),
+  the `docs/tests/` matrices (pi-ext-host T-01/T-03, all
+  `*-core-host` entry-symbol cells, plan-mode-core-host H-04).
+  Gate: workspace `cargo test` 685 (682 baseline + 3 new pins —
+  2 session + 1 agent-reset; plan-mode cycle 4 inside the existing
+  host test), `cargo fmt` clean, clippy no NEW warnings (the 18
+  pre-existing locations unchanged; 12 of them are the same
+  `let...else` warnings shifted by the core.rs additions), the
+  59+ sidecar e2e net untouched and green (the WP-1003
+  `tools_activated` bridge mechanism is a different path — the reset
+  only touches the core's `active_tools` override, verified by the
+  full suite incl. `tests/mixed_session.rs` and the TUI resume e2e).

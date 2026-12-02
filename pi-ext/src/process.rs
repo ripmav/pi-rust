@@ -1305,6 +1305,7 @@ async fn run_command<E: Extension>(b: &Arc<Bridge>, ext: &E, pi: &Pi, v: Value) 
         rtype.as_str(),
         &v,
         ext,
+        &pi,
         &ctx,
         &|n| b.subscribed(n),
         &|e, m| b.emit_error(e, m),
@@ -1824,6 +1825,16 @@ impl ExtensionUI for BridgeUi {
             }));
     }
 
+    fn set_widget(&self, key: &str, lines: Option<&[String]>) {
+        self.0
+            .emit_typed(&SidecarEvent::ExtensionUiRequest(UiRequest::SetWidget {
+                id: next_id("d"),
+                widget_key: key.to_string(),
+                widget_lines: lines.map(|l| l.to_vec()),
+                widget_placement: None,
+            }));
+    }
+
     fn set_title(&self, title: &str) {
         self.0
             .emit_typed(&SidecarEvent::ExtensionUiRequest(UiRequest::SetTitle {
@@ -1906,8 +1917,12 @@ mod tests {
     /// wins + the conflict diagnostic (position kept, like Map.set).
     #[test]
     fn resolve_shortcuts_dedupes_lowercased_keys() {
-        let s1 = Shortcut::new("Ctrl+D", |_ctx: &ExtensionContext| Box::pin(async {}));
-        let s2 = Shortcut::new("ctrl+d", |_ctx: &ExtensionContext| Box::pin(async {}));
+        let s1 = Shortcut::new("Ctrl+D", |_ctx: &ExtensionContext, _pi: &Pi| {
+            Box::pin(async {})
+        });
+        let s2 = Shortcut::new("ctrl+d", |_ctx: &ExtensionContext, _pi: &Pi| {
+            Box::pin(async {})
+        });
         let (resolved, diags) = resolve_shortcuts(&[s1, s2], &BTreeMap::new(), "ext-a");
         assert_eq!(resolved.len(), 1, "deduped: {resolved:?}");
         assert_eq!(resolved[0].key, "ctrl+d", "the later registration wins");

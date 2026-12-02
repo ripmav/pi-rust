@@ -29,12 +29,12 @@
 //!   a blocked call as the toolResult `Blocked by extension: <reason>`
 //!   and does not execute the tool.
 //!
-//! The entry is the ABI symbol `pi_ext_core_init_v1` (see
+//! The entry is the ABI symbol `pi_ext_core_init_v2` (see
 //! `docs/core-extension-abi.md`).
 
 use pi_ext::core::{PiCoreApi, PI_EXT_CORE_API_VERSION};
 use pi_ext::pi::{
-    Extension, ExtensionContext, ToolCallEvent, ToolCallEventResult, UiDialogOptions,
+    Extension, ExtensionContext, Pi, ToolCallEvent, ToolCallEventResult, UiDialogOptions,
 };
 use serde_json::Value;
 use std::future::Future;
@@ -50,6 +50,8 @@ impl Extension for PermissionGate {
 
     fn on_tool_call(
         &self,
+        _pi: &Pi,
+
         event: &ToolCallEvent,
         ctx: &ExtensionContext,
     ) -> Option<ToolCallEventResult> {
@@ -129,8 +131,8 @@ where
 /// The host must pass a NULL or valid `PiCoreApi` it keeps valid for the
 /// init call (the `pi_ext::core::init` contract).
 #[no_mangle]
-pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
-    debug_assert_eq!(PI_EXT_CORE_API_VERSION, 1);
+pub unsafe extern "C" fn pi_ext_core_init_v2(api: *const PiCoreApi) -> i32 {
+    debug_assert_eq!(PI_EXT_CORE_API_VERSION, 2);
     // SAFETY: the caller's contract (see the `# Safety` section).
     pi_ext::core::init(api, PermissionGate)
 }
@@ -139,6 +141,15 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const PiCoreApi) -> i32 {
 mod tests {
     use super::*;
     use std::pin::Pin;
+
+    /// A `pi` for the direct handler calls (the `NullTransport` no-op
+    /// stand-in — the handlers under test take no `pi` action).
+    fn test_pi() -> Pi {
+        Pi::new(
+            ExtensionContext::default(),
+            Box::new(pi_ext::pi::NullTransport),
+        )
+    }
 
     /// The pattern parity matrix: the original's three regexes
     /// (case-insensitive JS) against the port's matchers. `true` =
@@ -292,7 +303,7 @@ mod tests {
         let ctx = ctx_with(ui.clone(), false);
         let ext = PermissionGate;
         let r = ext
-            .on_tool_call(&tool_call("bash", "sudo true"), &ctx)
+            .on_tool_call(&test_pi(), &tool_call("bash", "sudo true"), &ctx)
             .expect("dangerous bash must decide");
         assert_eq!(r.block, Some(true));
         assert_eq!(
@@ -312,13 +323,16 @@ mod tests {
         // `Yes` → no decision (the tool proceeds).
         let ui = RecUi::new(Some("Yes".into()));
         let ctx = ctx_with(ui.clone(), true);
-        assert_eq!(ext.on_tool_call(&tool_call("bash", command), &ctx), None);
+        assert_eq!(
+            ext.on_tool_call(&test_pi(), &tool_call("bash", command), &ctx),
+            None
+        );
 
         // `No` → `Blocked by user`.
         let ui = RecUi::new(Some("No".into()));
         let ctx = ctx_with(ui.clone(), true);
         let r = ext
-            .on_tool_call(&tool_call("bash", command), &ctx)
+            .on_tool_call(&test_pi(), &tool_call("bash", command), &ctx)
             .expect("`No` must block");
         assert_eq!(r.block, Some(true));
         assert_eq!(r.reason.as_deref(), Some("Blocked by user"));
@@ -328,7 +342,7 @@ mod tests {
         let ui = RecUi::new(None);
         let ctx = ctx_with(ui.clone(), true);
         let r = ext
-            .on_tool_call(&tool_call("bash", command), &ctx)
+            .on_tool_call(&test_pi(), &tool_call("bash", command), &ctx)
             .expect("no answer must block");
         assert_eq!(r.block, Some(true));
         assert_eq!(r.reason.as_deref(), Some("Blocked by user"));
@@ -339,7 +353,7 @@ mod tests {
         let ui = RecUi::new(Some("Yes".into()));
         let ctx = ctx_with(ui.clone(), true);
         let ext = PermissionGate;
-        let _ = ext.on_tool_call(&tool_call("bash", "sudo true"), &ctx);
+        let _ = ext.on_tool_call(&test_pi(), &tool_call("bash", "sudo true"), &ctx);
         let calls = ui.select_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(
@@ -363,11 +377,11 @@ mod tests {
             tool_name: "write".into(),
             input: serde_json::json!({ "command": "sudo true" }),
         };
-        assert_eq!(ext.on_tool_call(&write, &ctx), None);
+        assert_eq!(ext.on_tool_call(&test_pi(), &write, &ctx), None);
         // Safe bash commands.
         for cmd in ["echo ok", "rm file", "ls -la", "chmod 644 x", ""] {
             assert_eq!(
-                ext.on_tool_call(&tool_call("bash", cmd), &ctx),
+                ext.on_tool_call(&test_pi(), &tool_call("bash", cmd), &ctx),
                 None,
                 "safe bash {cmd:?} must pass"
             );

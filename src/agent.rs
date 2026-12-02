@@ -21,6 +21,15 @@ pub struct QueuedUser {
     pub images: Vec<(String, String)>,
     /// WP-704: the fake driver's compaction summary (scenario `compact_summary`).
     pub compact_summary: String,
+    /// WP-1216: a run triggered by a custom message (the core-ext
+    /// `sendMessage` with `triggerTurn` — the plan-mode execute path).
+    /// The custom message is already persisted to the session (it is in
+    /// the transcript); instead of a user message it is the trigger, and
+    /// the run's `before_agent_start` carries `messageType: "custom"` +
+    /// the message (a handler that gates on `messageType === "user"`
+    /// skips it — the context of the last prompt is already in the
+    /// conversation).
+    pub custom_trigger: Option<Value>,
 }
 
 pub enum Item {
@@ -196,10 +205,16 @@ pub struct Core {
     /// fake model has no catalog contextWindow, so without the override the
     /// auto trigger stays off for it.
     pub compact_override: Option<(u64, u64, u64)>,
+    /// WP-1216: the core extension's active tool override (the
+    /// `set_active_tools` v1 slot, now honored): `Some(names)` = filter
+    /// the merged tool definitions by these names (`merged_tool_defs`);
+    /// `None` = no override. Names the core doesn't know are dropped
+    /// from the declarations (they simply match nothing).
+    pub active_tools: Mutex<Option<Vec<String>>>,
 }
 
 /// WP-610: Json mode — write one upstream-shaped event line.
-fn jemit(ctx: &Core, v: Value) {
+pub(crate) fn jemit(ctx: &Core, v: Value) {
     if ctx.out_mode == OutputMode::Json || ctx.out_mode == OutputMode::Rpc {
         let _ = ctx.json_tx.as_ref().unwrap().send((v.to_string(), None));
     }
@@ -377,7 +392,7 @@ pub async fn event_task(
                     let text = ev.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
                     crate::corelog::line(&format!("[core] extension user_message: {text}"));
                     // Steer for v0 = append to the same queue (drained in order).
-                    let _ = ctx.msg_tx.send(Item::User(QueuedUser { text, source: "extension", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string() }));
+                    let _ = ctx.msg_tx.send(Item::User(QueuedUser { text, source: "extension", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(), custom_trigger: None }));
                 }
                 "providers_changed" => {
                     // WP-701: a registration arrived after ready; re-key routing.
@@ -1180,8 +1195,14 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
     };
 
     // `input` decision: transforms chain; "handled" drops the input (no turn).
+    // WP-1216: a custom-triggered run (the core-ext `sendMessage`
+    // `triggerTurn`) has no user input — no `input` decision, no user
+    // message: the trigger (already persisted to the session) stands in
+    // for both, and the run's `before_agent_start` carries
+    // `messageType: "custom"` + the message.
+    let mut custom_trigger = u.custom_trigger.clone();
     let mut text = u.text.clone();
-    if subscribed(ctx, "input") {
+    if custom_trigger.is_none() && subscribed(ctx, "input") {
         let event = json!({"type":"input","text":u.text,"source":u.source});
         let data = decision_data(
             ctx,
@@ -1206,22 +1227,29 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         }
     }
 
-    let mut user_content: Vec<Value> = vec![json!({"type":"text","text":text})];
-    for (mime, data) in &u.images {
-        user_content.push(json!({"type":"image","mimeType":mime,"data":data}));
-    }
-    let user_msg =
-        json!({"role":"user","content":user_content,"timestamp":crate::session::now_iso()});
-    ctx.session.append_message(&user_msg);
     let is_rpc = ctx.out_mode == OutputMode::Rpc;
-    // WP-802: in Rpc mode the user message events follow agent_start +
-    // turn_start (upstream order); other modes keep the early start.
-    if !is_rpc {
-        jemit(
-            ctx,
-            json!({"type":"message_start","message":user_msg.clone()}),
-        );
-    }
+    let user_msg: Value = if let Some(trigger) = &custom_trigger {
+        // The custom trigger message (role "custom" + content) — the
+        // RPC wire slots use it where a user message would be.
+        trigger.clone()
+    } else {
+        let mut user_content: Vec<Value> = vec![json!({"type":"text","text":text})];
+        for (mime, data) in &u.images {
+            user_content.push(json!({"type":"image","mimeType":mime,"data":data}));
+        }
+        let user_msg =
+            json!({"role":"user","content":user_content,"timestamp":crate::session::now_iso()});
+        ctx.session.append_message(&user_msg);
+        // WP-802: in Rpc mode the user message events follow agent_start +
+        // turn_start (upstream order); other modes keep the early start.
+        if !is_rpc {
+            jemit(
+                ctx,
+                json!({"type":"message_start","message":user_msg.clone()}),
+            );
+        }
+        user_msg
+    };
 
     // `before_agent_start`: prepend returned custom messages; a returned
     // systemPrompt (present only when a handler changed it) replaces the prompt
@@ -1243,15 +1271,23 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
     // context, so the barrier cannot self-deadlock event_task.
     sync_tool_set(ctx).await;
     if subscribed(ctx, "before_agent_start") {
-        let event = json!({"type":"before_agent_start","messageType":"user","prompt":text});
+        let event = if custom_trigger.is_some() {
+            // The custom-triggered run (WP-1216): the upstream
+            // `messageType: "custom"` event — handlers gate on it (the
+            // plan-mode injection skips it: the context of the last
+            // prompt is already in the conversation).
+            json!({"type":"before_agent_start","messageType":"custom","message":custom_trigger.take().unwrap()})
+        } else {
+            json!({"type":"before_agent_start","messageType":"user","prompt":text})
+        };
         // BuildSystemPromptOptions subset for the sidecar: core cwd, currently
         // active built-in tool names, the discovered skills, empty sections
         // (handlers mutate in place). Built FRESH each run, so the snapshot
         // reflects the CURRENT active tools (the original's per-turn
-        // `event.systemPromptOptions` read, WP-1214). `set_active_tools` is
-        // a reserved no-op in v1 (the active set cannot change mid-session
-        // yet); a real implementation would be picked up by the fresh
-        // snapshot with no port change.
+        // `event.systemPromptOptions` read, WP-1214) — including any
+        // core-ext `set_active_tools` override (WP-1216: the active set
+        // CAN change mid-session; the fresh snapshot picks it up with no
+        // port change).
         let selected_tools: Vec<String> = merged_tool_defs(ctx)
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
@@ -1353,6 +1389,10 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             );
             if let Some(ms) = resp.as_array() {
                 convo = ms.clone();
+                // A handler-returned conversation re-serialized the wire
+                // shape — normalize it back to the stored form (the
+                // provider + `convert_to_llm` see `input`).
+                normalize_stored_tool_calls(&mut convo);
             }
         }
 
@@ -1987,7 +2027,80 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // peers in architecture order (degraded peers' tools dropped, name
     // collisions: the later peer's tool is dropped + logged).
     let ext = ctx.rt.model_tools();
-    tools::merge_with_extensions(defs, ext)
+    let defs = tools::merge_with_extensions(defs, ext);
+    // WP-1216: the core extension's active tool override (the
+    // `set_active_tools` v1 slot) — the model's declarations are filtered
+    // by the set (upstream `getActiveTools` semantics: the active set
+    // decides what the model sees; unknown names match nothing).
+    let Some(names) = ctx.active_tools.lock().unwrap().clone() else {
+        return defs;
+    };
+    filter_active_tool_defs(defs, &names)
+}
+
+/// The core extension's active-tool override (the `set_active_tools`
+/// slot, WP-1216) — the model's tool declarations are filtered by the
+/// set (upstream `getActiveTools` semantics: the active set decides
+/// what the model sees; names the core doesn't know match nothing —
+/// they simply name no declaration).
+fn filter_active_tool_defs(defs: Vec<Value>, names: &[String]) -> Vec<Value> {
+    let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    defs.into_iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| names.contains(n))
+        })
+        .collect()
+}
+
+/// The wire tool-call form is `arguments`; the core's stored form
+/// (what the provider + the next turn's `convert_to_llm` see) is
+/// `input` — normalize a handler-returned conversation back (the
+/// filtered messages re-serialized the wire shape). A block carrying
+/// BOTH keys is left untouched (the stored key wins).
+fn normalize_stored_tool_calls(convo: &mut [Value]) {
+    for m in convo.iter_mut() {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for b in blocks.iter_mut() {
+            if b.get("type").and_then(Value::as_str) == Some("toolCall")
+                && b.get("arguments").is_some()
+                && b.get("input").is_none()
+            {
+                if let Some(obj) = b.as_object_mut() {
+                    let args = obj.remove("arguments").unwrap();
+                    obj.insert("input".into(), args);
+                }
+            }
+        }
+    }
+}
+
+/// The merged tool definitions' names (the `set_active_tools` host
+/// target's universe read: built-ins + MCP `direct` + the extensions'
+/// model-visible tools, filtered by the active-set override when one is
+/// in flight).
+pub(crate) fn merged_tool_names(ctx: &Core) -> Vec<String> {
+    merged_tool_defs(ctx)
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+/// WP-1216 bug fix 2: a NEW SESSION starts with the built-in tool set —
+/// the previous session's core-ext `set_active_tools` override (e.g. a
+/// plan-mode filter, or a set left in flight by a faulted extension)
+/// does not leak into it. The cli calls this at every session start
+/// (the startup `session_start` fan-out point and the in-process TUI
+/// resume) BEFORE the extensions run their `session_start` handlers, so
+/// a core-ext's resume-restore runs on a clean slate.
+pub(crate) fn reset_active_tools(ctx: &Core) {
+    *ctx.active_tools.lock().unwrap() = None;
 }
 /// Upstream agent-session.ts before_agent_start ingestion: the handler
 /// result is `Pick<CustomMessage, "customType" | "content" | "display" |
@@ -2717,5 +2830,189 @@ mod wp1214_sections_tests {
             &map(json!({"empty": "", "drop": null, "keep": "yes"})),
         );
         assert_eq!(out, "BASE\n\n<keep>\nyes\n</keep>");
+    }
+}
+
+#[cfg(test)]
+mod wp1216_tool_call_tests {
+    use super::{filter_active_tool_defs, normalize_stored_tool_calls};
+    use serde_json::{json, Value};
+
+    /// The `set_active_tools` last hop: the model's tool declarations
+    /// are filtered by the active set (only the active tools'
+    /// declarations survive; order kept; unknown names match nothing).
+    #[test]
+    fn active_tools_filter_keeps_only_the_set() {
+        let defs = vec![
+            json!({"name": "read"}),
+            json!({"name": "bash"}),
+            json!({"name": "edit"}),
+            json!({"name": "questionnaire"}),
+        ];
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // An empty set (the extension set NO tools) matches nothing —
+        // the no-override case is the caller's `None`, which never
+        // reaches the filter.
+        assert!(filter_active_tool_defs(defs.clone(), &[]).is_empty());
+        // The plan-mode set: only the declared actives survive.
+        assert_eq!(
+            filter_active_tool_defs(
+                defs.clone(),
+                &names(&["bash", "read", "grep", "find", "ls", "questionnaire"])
+            ),
+            vec![
+                json!({"name": "read"}),
+                json!({"name": "bash"}),
+                json!({"name": "questionnaire"})
+            ]
+        );
+        // Names the core doesn't know match nothing (empty set).
+        assert!(filter_active_tool_defs(defs.clone(), &names(&["nonexistent"])).is_empty());
+    }
+
+    /// A filtered `context_with_system` result re-serialized the wire
+    /// tool-call form (`arguments`) — it is normalized back to the
+    /// stored form (`input`) before the provider call.
+    #[test]
+    fn context_result_tool_calls_normalize_back_to_stored_form() {
+        let mut convo: Vec<Value> = vec![
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": "calling"},
+                {"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "ls"}},
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "toolCall", "id": "t2", "name": "bash", "arguments": {"x": 1}},
+            ]}),
+            json!({"role": "assistant", "content": [
+                {"type": "toolCall", "id": "t3", "name": "bash", "input": {"x": 2}},
+            ]}),
+        ];
+        normalize_stored_tool_calls(&mut convo);
+        // The wire-form assistant toolCall is renamed to the stored key.
+        assert_eq!(
+            convo[0]["content"][1],
+            json!({"type": "toolCall", "id": "t1", "name": "bash", "input": {"command": "ls"}})
+        );
+        assert_eq!(
+            convo[0]["content"][0],
+            json!({"type": "text", "text": "calling"})
+        );
+        // Non-assistant messages are untouched (the gate).
+        assert_eq!(convo[1]["content"][0]["arguments"], json!({"x": 1}));
+        assert!(convo[1]["content"][0].get("input").is_none());
+        // Already-stored blocks are untouched.
+        assert_eq!(convo[2]["content"][0]["input"], json!({"x": 2}));
+        assert!(convo[2]["content"][0].get("arguments").is_none());
+    }
+}
+
+#[cfg(test)]
+mod wp1216_session_reset_tests {
+    use super::*;
+    use pi_ext::host::CoreHost;
+
+    /// A minimal `Core` for unit-driving the active-set mechanism: dead
+    /// sidecar (no peers), a fresh session, no MCP servers — the model's
+    /// tool universe is the built-in schemas alone. Returns the core +
+    /// its scratch dir (the test cleans it up).
+    fn minimal_core() -> (Arc<Core>, std::path::PathBuf) {
+        let (dead, ev) = crate::client::BridgeClient::dead();
+        let (rt, _events, _ready) = crate::bridge::BridgeRuntime::new(
+            crate::coreext::placeholder_registry(),
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            Vec::new(),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "pi-rust-core-reset-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tools_sync_tx, _tools_sync_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mcp, _) = crate::mcp::McpHost::new(None, &dir);
+        let ctx = Arc::new(Core {
+            rt: Arc::new(rt),
+            out_mode: OutputMode::Ndjson,
+            text_final: Arc::default(),
+            json_tx: None,
+            session: Arc::new(Session::create(dir.join("s.jsonl"), "/w").unwrap()),
+            models_json: Arc::default(),
+            plugins: Arc::default(),
+            registry_slot: Arc::default(),
+            skills: Arc::new(Vec::new()),
+            log: EventLog::start(false),
+            fail: Arc::default(),
+            model: Arc::new(Mutex::new((
+                json!({"provider":"fake","id":"fake-model"}),
+                None,
+            ))),
+            msg_tx,
+            done: Mutex::new(None),
+            provider: Arc::new(Mutex::new(None)),
+            agent_dir: Arc::new(std::path::PathBuf::from("/")),
+            usage_total: Arc::default(),
+            run_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cost_total: Arc::default(),
+            tui: false,
+            project_trusted: true,
+            mcp: Arc::new(mcp),
+            ui_tx,
+            tools_sync_tx,
+            compact_override: None,
+            active_tools: Mutex::new(None),
+        });
+        (ctx, dir)
+    }
+
+    /// WP-1216 bug fix 2 (pins a + b): session 1's core-ext
+    /// `set_active_tools` override (the plan-mode pattern) must NOT leak
+    /// into session 2 — the session-start reset restores the FULL
+    /// built-in set. The reset is the CORE's (it runs at every session
+    /// start, before the extensions' `session_start` handlers), so it
+    /// holds even when the extension FAULTS while its filtered set is in
+    /// flight (trigger b: no restore call ever comes).
+    #[tokio::test]
+    async fn session_start_reset_clears_the_previous_sessions_override() {
+        let (ctx, dir) = minimal_core();
+        let full = tools::schemas()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect::<Vec<_>>();
+        assert!(
+            full.iter().any(|n| *n == "write"),
+            "the built-ins include write"
+        );
+        // Session 1: the core-ext (the plan-mode pattern) filters the
+        // model's tool set through the REAL host target.
+        let host = crate::coreext::CoreExtHost::new(ctx.clone(), std::collections::BTreeMap::new());
+        let plan_set = json!(["bash", "read", "grep", "find", "ls", "questionnaire"]);
+        host.set_active_tools("plan-mode", &plan_set);
+        let filtered = merged_tool_names(&ctx);
+        assert!(filtered.iter().any(|n| n == "bash"), "{filtered:?}");
+        assert!(
+            !filtered.iter().any(|n| n == "write" || n == "edit"),
+            "the plan filter is in flight: {filtered:?}"
+        );
+        // The extension faults while the filter is in flight (trigger b):
+        // its restore never runs.
+        //
+        // Session 2 starts: the core resets before the `session_start`
+        // fan-out — the model's declarations go back to the FULL
+        // built-in set (no plan-mode residue).
+        reset_active_tools(&ctx);
+        let resumed = merged_tool_names(&ctx);
+        assert_eq!(
+            resumed, full,
+            "the full built-in set, in the core's built-in order"
+        );
+        assert!(
+            resumed.iter().any(|n| n == "write" || n == "edit"),
+            "the plan-disabled tools are back: {resumed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

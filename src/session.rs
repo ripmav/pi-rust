@@ -90,6 +90,30 @@ impl Inner {
         );
     }
 
+    /// WP-1216: the upstream `custom_message` entry (extension custom
+    /// message) — entry-level `customType`/`content`/`display`
+    /// (the `CustomMessageEntry` shape), joined into the in-memory
+    /// transcript as a `role: "custom"` message (it flows into
+    /// `build_conversation` + `convert_to_llm` and the `agent_end`
+    /// `messages`).
+    fn append_custom_message(
+        &mut self,
+        custom_type: &str,
+        content: Vec<Value>,
+        display: bool,
+    ) -> String {
+        let id = new_entry_id();
+        let ts = now_iso();
+        let msg = json!({"role":"custom","customType":custom_type,"content":content,
+            "display":display,"timestamp":ts});
+        self.push(
+            json!({"type":"custom_message","id":id,"parentId":self.leaf_id,
+            "timestamp":ts,"customType":custom_type,"content":content,"display":display}),
+        );
+        self.messages.push(msg);
+        id
+    }
+
     fn set_name(&mut self, name: Option<String>) {
         if name.as_deref() == self.name.as_deref() {
             return;
@@ -420,11 +444,33 @@ pub fn should_compact(context_tokens: u64, context_window: u64, reserve_tokens: 
 }
 
 /// The AgentMessage of a `message` entry (None for non-message entries).
-fn entry_message(entry: &Value) -> Option<&Value> {
-    if entry.get("type").and_then(Value::as_str) == Some("message") {
-        entry.get("message")
-    } else {
-        None
+/// A `custom_message` entry (the extension custom message, the
+/// `append_custom_message` writer) projects the in-memory `role: "custom"`
+/// message reconstructed from the entry-level `customType`/`content`/
+/// `display` — the SAME message the writer joins into the transcript, so
+/// a resumed session keeps the custom message in the LLM context (the
+/// writer's stated intent; `convert_to_llm` turns it into a user
+/// message). `custom` entries (extension state, e.g. plan-mode) are state,
+/// not messages: None — the discrimination is on the entry TYPE (plus the
+/// writer's `content` field), never a broad "not a message".
+fn entry_message(entry: &Value) -> Option<Value> {
+    match entry.get("type").and_then(Value::as_str) {
+        Some("message") => entry.get("message").cloned(),
+        Some("custom_message") => {
+            // The `append_custom_message` writer always stores `content`;
+            // an entry without it (the `append_message` fallback shape,
+            // which carries the message object, not content) stays
+            // unprojected, exactly as before this fix.
+            let content = entry.get("content")?;
+            Some(json!({
+                "role": "custom",
+                "customType": entry.get("customType").cloned().unwrap_or(Value::Null),
+                "content": content,
+                "display": entry.get("display").cloned().unwrap_or(Value::Null),
+                "timestamp": entry.get("timestamp").cloned().unwrap_or(Value::Null),
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -467,7 +513,7 @@ pub fn find_cut_point(
     keep_recent_tokens: u64,
 ) -> CutPoint {
     let cut_points: Vec<usize> = (start..end)
-        .filter(|&i| entry_message(entries.get(i).unwrap()).is_some_and(is_cut_point))
+        .filter(|&i| entry_message(entries.get(i).unwrap()).is_some_and(|m| is_cut_point(&m)))
         .collect();
     if cut_points.is_empty() {
         return CutPoint {
@@ -480,7 +526,9 @@ pub fn find_cut_point(
     let mut accumulated = 0u64;
     let mut cut_index = cut_points[0];
     for i in (start..end).rev() {
-        let tokens = entry_message(&entries[i]).map(estimate_tokens).unwrap_or(0);
+        let tokens = entry_message(&entries[i])
+            .map(|m| estimate_tokens(&m))
+            .unwrap_or(0);
         if tokens == 0 {
             continue;
         }
@@ -505,13 +553,13 @@ pub fn find_cut_point(
         cut_index -= 1;
     }
 
-    let starts_turn = entry_message(&entries[cut_index]).is_some_and(is_turn_start);
+    let starts_turn = entry_message(&entries[cut_index]).is_some_and(|m| is_turn_start(&m));
     let turn_start_index = if starts_turn {
         None
     } else {
         (start..=cut_index)
             .rev()
-            .find(|&i| entry_message(&entries[i]).is_some_and(is_turn_start))
+            .find(|&i| entry_message(&entries[i]).is_some_and(|m| is_turn_start(&m)))
     };
     CutPoint {
         first_kept_index: cut_index,
@@ -601,7 +649,7 @@ pub fn prepare_compaction(
         .to_string();
     let messages_to_summarize: Vec<Value> = domain[..first_kept]
         .iter()
-        .filter_map(|e| entry_message(e).cloned())
+        .filter_map(entry_message)
         .filter(|m| m.get("role").and_then(Value::as_str) != Some("system"))
         .collect();
     if messages_to_summarize.is_empty() {
@@ -722,10 +770,7 @@ pub fn project_messages(entries: &[Value]) -> Vec<Value> {
         .iter()
         .rposition(|e| e.get("type").and_then(Value::as_str) == Some("compaction"))
     else {
-        return entries
-            .iter()
-            .filter_map(|e| entry_message(e).cloned())
-            .collect();
+        return entries.iter().filter_map(entry_message).collect();
     };
     let compaction = &entries[compaction_idx];
     let first_kept = compaction
@@ -1003,6 +1048,25 @@ impl Session {
     /// Persists a sidecar `session_append_entry` payload as a `custom` entry.
     pub fn append_entry(&self, entry: Value) {
         self.inner.lock().unwrap().append_entry(entry);
+    }
+
+    /// WP-1216: persist an extension custom message (upstream
+    /// `sendMessage`/`sendUserMessage` with `customType`) as a
+    /// `custom_message` entry (the upstream shape: entry-level
+    /// `customType`/`content`/`display`) and join the transcript as a
+    /// `role: "custom"` message — it participates in the LLM context of
+    /// later runs (`convert_to_llm` turns it into a user message) and in
+    /// the `agent_end` `messages` of the runs that follow.
+    pub fn append_custom_message(
+        &self,
+        custom_type: &str,
+        content: Vec<Value>,
+        display: bool,
+    ) -> String {
+        self.inner
+            .lock()
+            .unwrap()
+            .append_custom_message(custom_type, content, display)
     }
 
     pub fn set_name(&self, name: Option<String>) {
@@ -1761,5 +1825,93 @@ mod wp704_tests {
         assert_eq!(t[1]["content"][0]["text"], "keep me");
         assert_eq!(t[2]["content"][0]["text"], "drop me");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod wp1216_tests {
+    use super::*;
+
+    /// WP-1216 bug fix 1: a `custom_message` entry (the extension custom
+    /// message, `append_custom_message`) must project into the RESUME
+    /// transcript as the in-memory `role: "custom"` message — the SAME
+    /// shape the writer joins into the live transcript (the entry's
+    /// `customType`/`content`/`display`), so a resumed run keeps it in
+    /// the LLM context (`convert_to_llm` turns it into a user message).
+    /// The `custom` STATE entry (plan-mode `appendEntry`) projects
+    /// nothing — the discrimination is exact (entry type + the
+    /// writer's `content` field), not "everything that's not a
+    /// message".
+    #[test]
+    fn custom_message_projects_into_the_resume_transcript() {
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-wp1216-sess-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("s.jsonl");
+        {
+            let s = Session::create(path.clone(), "/w").unwrap();
+            s.append_message(&json!({"role":"user","content":"hi","timestamp":"t1"}));
+            s.append_custom_message(
+                "plan-mode-context",
+                vec![json!({"type":"text","text":"[PLAN MODE ACTIVE]"})],
+                false,
+            );
+            // Plan-mode STATE (appendEntry) — must NOT be projected.
+            s.append_entry(json!({"customType":"plan-mode","data":{"enabled":true}}));
+            s.append_message(&json!({"role":"assistant","content":"ok","timestamp":"t2"}));
+            // The live transcript (the writer's join) — the resumed
+            // projection must match it.
+            let live = s.transcript();
+            assert_eq!(live.len(), 3, "{live:?}");
+            assert_eq!(live[1]["role"], "custom");
+            assert_eq!(live[1]["customType"], "plan-mode-context");
+        }
+        let r = Session::load(&path).unwrap();
+        let t = r.transcript();
+        assert_eq!(t.len(), 3, "the custom message survives the resume: {t:?}");
+        assert_eq!(t[0]["role"], "user");
+        assert_eq!(t[1]["role"], "custom");
+        assert_eq!(t[1]["customType"], "plan-mode-context");
+        assert_eq!(
+            t[1]["content"],
+            json!([{"type":"text","text":"[PLAN MODE ACTIVE]"}])
+        );
+        assert_eq!(t[1]["display"], false);
+        assert!(t[1].get("timestamp").is_some(), "{:?}", t[1]);
+        assert_eq!(t[2]["role"], "assistant");
+        // No roleless / state message slipped in (the plan-mode `custom`
+        // entry projected nothing).
+        assert!(
+            t.iter()
+                .all(|m| m.get("role").and_then(Value::as_str).is_some()),
+            "{t:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The projection discrimination is on the entry TYPE: only `message`
+    /// and `custom_message` (with the writer's `content` field) project;
+    /// the `append_message` fallback shape (`message` field, no
+    /// `content`), `custom` state entries and session metadata stay
+    /// unprojected — exactly as before the fix.
+    #[test]
+    fn entry_message_discrimination_is_exact() {
+        let entries: Vec<Value> = vec![
+            json!({"type":"message","id":"e1","parentId":"","timestamp":"t","message":{"role":"user","content":"u"}}),
+            json!({"type":"custom_message","id":"e2","parentId":"e1","timestamp":"t","customType":"x","content":[{"type":"text","text":"c"}],"display":true}),
+            json!({"type":"custom_message","id":"e3","parentId":"e2","timestamp":"t","customType":"pi-rust","role":"weird","message":{"role":"weird","content":"w"}}),
+            json!({"type":"custom","id":"e4","parentId":"e3","timestamp":"t","customType":"plan-mode","data":{"enabled":true}}),
+            json!({"type":"session_info","id":"e5","parentId":"e4","timestamp":"t","name":"n"}),
+        ];
+        let projected = project_messages(&entries);
+        assert_eq!(projected.len(), 2, "{projected:?}");
+        assert_eq!(projected[0]["role"], "user");
+        assert_eq!(projected[1]["role"], "custom");
+        assert_eq!(projected[1]["customType"], "x");
+        assert_eq!(projected[1]["display"], true);
+        assert_eq!(projected[1]["content"], json!([{"type":"text","text":"c"}]));
     }
 }

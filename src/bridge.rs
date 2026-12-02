@@ -2643,9 +2643,9 @@ static CMD: &[u8] = b"{\"name\":\"corecmd\",\"description\":\"core-ext command\"
 static SC: &[u8] = b"{\"key\":\"Ctrl+Shift+K\",\"description\":\"core-ext shortcut\"}\0";
 
 #[no_mangle]
-pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
+pub unsafe extern "C" fn pi_ext_core_init_v2(api: *const Api) -> i32 {
     if api.is_null() { return 1; }
-    if (*api).abi_version != 1 { return 1; }
+    if (*api).abi_version != 2 { return 1; }
     let u = CMD as *const [u8] as *mut c_void;
     ((*api).register_command)(u, CMD.as_ptr() as *const u8);
     ((*api).register_shortcut)(u, SC.as_ptr() as *const u8);
@@ -2704,7 +2704,7 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
         let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         std::fs::write(
             dir.join("manifest.json"),
-            json!({ "extensions": [{ "name": "tuistub", "apiVersion": 1, "sha256": sha }] })
+            json!({ "extensions": [{ "name": "tuistub", "apiVersion": 2, "sha256": sha }] })
                 .to_string(),
         )
         .unwrap();
@@ -2890,9 +2890,9 @@ static PROV: &[u8] = b"{\"name\":\"stubprov\",\"models\":[{\"provider\":\"stubpr
 static MARK: u8 = 0;
 
 #[no_mangle]
-pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
+pub unsafe extern "C" fn pi_ext_core_init_v2(api: *const Api) -> i32 {
     if api.is_null() { return 1; }
-    if (*api).abi_version != 1 { return 1; }
+    if (*api).abi_version != 2 { return 1; }
     ((*api).register_provider)(&MARK as *const u8 as *mut c_void, PROV.as_ptr() as *const u8);
     0
 }
@@ -2946,7 +2946,7 @@ pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
         let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         std::fs::write(
             dir.join("manifest.json"),
-            json!({ "extensions": [{ "name": "modelstub", "apiVersion": 1, "sha256": sha }] })
+            json!({ "extensions": [{ "name": "modelstub", "apiVersion": 2, "sha256": sha }] })
                 .to_string(),
         )
         .unwrap();

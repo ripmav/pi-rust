@@ -3,7 +3,7 @@
 //! through the WP-1206 core-target ABI: the host `dlopen`s the
 //! `with-deps` cdylib (which links its OWN external dependency,
 //! `humantime` — the dependency story), builds the [`PiCoreApi`] vtable,
-//! runs `pi_ext_core_init_v1`, asserts the registered tool matches
+//! runs `pi_ext_core_init_v2`, asserts the registered tool matches
 //! `with-deps/index.ts` field for field, and calls the tool:
 //! `extension_tool_call` with `{"duration": "1h"}` must return exactly
 //! `1h = 3600000 milliseconds` (the A/B baseline is
@@ -128,7 +128,9 @@ extern "C" fn h_exec(_ud: *mut c_void, _payload: *const u8) -> *const u8 {
 extern "C" fn h_set_active_tools(_ud: *mut c_void, _payload: *const u8) {}
 extern "C" fn h_pane_update(_ud: *mut c_void, _pane_id: *const u8, _desc: *const u8) {}
 extern "C" fn h_pane_close(_ud: *mut c_void, _pane_id: *const u8) {}
-
+extern "C" fn h_get_active_tools(_ud: *mut c_void) -> *const u8 {
+    std::ptr::null() // no live-set mechanism (the port keeps its mirror)
+}
 fn vtable(seed: &str) -> (PiCoreApi, Cstr8) {
     let seed_c = cstr(seed);
     (
@@ -155,6 +157,7 @@ fn vtable(seed: &str) -> (PiCoreApi, Cstr8) {
             set_active_tools: h_set_active_tools,
             pane_update: h_pane_update,
             pane_close: h_pane_close,
+            get_active_tools: h_get_active_tools,
         },
         seed_c,
     )
@@ -209,7 +212,7 @@ fn dlopen_host_drives_the_with_deps_extension() {
     let path = dylib_path();
     let lib = unsafe { Library::new(&path) }.unwrap_or_else(|e| panic!("dlopen {path:?}: {e}"));
     let entry: Symbol<InitFn> =
-        unsafe { lib.get(b"pi_ext_core_init_v1\0") }.expect("the ABI entry symbol");
+        unsafe { lib.get(b"pi_ext_core_init_v2\0") }.expect("the ABI entry symbol");
     let init = *entry;
 
     let seed = json!({ "mode": "json", "cwd": "/tmp/with-deps" }).to_string();

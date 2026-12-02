@@ -198,6 +198,44 @@ env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_RUST_SIDECAR (sidecar en
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
 ";
 
+/// The permissive extension-flag step of the main parse loop (upstream
+/// `unknownFlags` parity): `--name=value` and `--name value` collect
+/// (a bare `--name` is boolean `true`), last occurrence wins. `--`
+/// ENDS the flag scan (upstream parseArgs: everything after is
+/// positional — pi-rust has no positional input, its prompt comes from
+/// `--prompt`/`--scenario`/`--template`, so a remainder is an error).
+/// Returns `true` when the scan must stop (`--`).
+fn ext_flag_step(
+    args: &[String],
+    i: &mut usize,
+    ext_flags: &mut std::collections::BTreeMap<String, Value>,
+) -> Result<bool> {
+    let arg = &args[*i];
+    if arg == "--" {
+        if let Some(rest) = args.get(*i + 1) {
+            bail!(
+                "unexpected positional argument '{rest}' (pi-rust takes its prompt via --prompt, --scenario or --template)\n{USAGE}"
+            );
+        }
+        return Ok(true);
+    }
+    let rest = &arg[2..];
+    match rest.split_once('=') {
+        Some((name, v)) => {
+            ext_flags.insert(name.to_string(), json!(v));
+        }
+        None => {
+            if *i + 1 < args.len() && !args[*i + 1].starts_with('-') {
+                ext_flags.insert(rest.to_string(), json!(args[*i + 1].clone()));
+                *i += 1;
+            } else {
+                ext_flags.insert(rest.to_string(), json!(true));
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub async fn run() -> Result<i32> {
     // WP-905: cold-start anchor (arg parsing is negligible; sidecar spawn,
     // node startup and init dominate).
@@ -230,6 +268,15 @@ pub async fn run() -> Result<i32> {
     let mut out_mode: Option<crate::agent::OutputMode> = None;
     let mut template_name: Option<String> = None;
     let mut template_args: Vec<String> = Vec::new();
+    // WP-1216: the CLI extension flags (upstream `unknownFlags` —
+    // permissive: any `--name[=value]` the core doesn't know is
+    // collected for the core extensions' `getFlag`; last occurrence
+    // wins, the value is the next arg when it isn't a flag, a bare
+    // `--name` is boolean `true`; the scan stops at `--` (upstream
+    // parseArgs — everything after is positional; pi-rust has no
+    // positional input, so a remainder is an error)).
+    let mut ext_flags: std::collections::BTreeMap<String, Value> =
+        std::collections::BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
         let val = |args: &Vec<String>, i: &mut usize| -> Result<String> {
@@ -306,6 +353,17 @@ pub async fn run() -> Result<i32> {
                     cargs.push(args[i].clone());
                 }
                 commands.push((name, cargs));
+            }
+            "--" => {
+                // Upstream parseArgs: `--` ends the flag scan —
+                // everything after is positional.
+                if ext_flag_step(&args, &mut i, &mut ext_flags)? {
+                    break;
+                }
+            }
+            other if other.starts_with("--") && other.len() > 2 => {
+                // The extension-flag arm (see `ext_flags`).
+                ext_flag_step(&args, &mut i, &mut ext_flags)?;
             }
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
@@ -1025,6 +1083,7 @@ pub async fn run() -> Result<i32> {
         ui_tx,
         tools_sync_tx,
         compact_override,
+        active_tools: Mutex::new(None),
         out_mode: out_mode.unwrap_or(crate::agent::OutputMode::Ndjson),
         text_final: Arc::default(),
         json_tx: {
@@ -1080,7 +1139,8 @@ pub async fn run() -> Result<i32> {
     // registry (the dev mode — the repo's core-ext/ source dirs carry no
     // libraries).
     {
-        let (core_reg, _core_ext_dir, core_report) = crate::coreext::load_core_exts(&ctx, &cwd);
+        let (core_reg, _core_ext_dir, core_report) =
+            crate::coreext::load_core_exts(&ctx, &cwd, ext_flags);
         rt.set_core(core_reg);
         for line in &core_report {
             crate::corelog::line(&format!("[core] {line}"));
@@ -1189,14 +1249,27 @@ pub async fn run() -> Result<i32> {
             ),
         }
     }
+    // WP-1216 bug fix 2: the session starts with the BUILT-IN tool set —
+    // the core-level `session_start` reset, BEFORE the extensions run
+    // their `session_start` handlers (a core-ext's resume-restore runs
+    // on a clean slate; a previous session's `set_active_tools`
+    // override — e.g. a plan-mode filter or a faulted extension's set
+    // left in flight — never leaks into this session).
+    crate::agent::reset_active_tools(&ctx);
     // The startup events go to EVERY subscribed peer (sidecar AND Rust
     // peers) — regardless of whether the sidecar itself is ready: a
     // Rust-only run (sidecar dead) must still deliver `session_start` to a
     // ready Rust peer (WP-1208). A peer that is not ready yet gets the
     // late-handshake catch-up instead (below).
     if rt.any_subscribed("session_start") {
+        // WP-1216: the session's persisted entries ride along (the core
+        // target's `ctx.sessionManager.getEntries()` — the resume-restore
+        // scan reads the plan-mode state + the post-execute-marker
+        // completions from it; a late peer's catch-up in `on_ready`
+        // carries them the same way).
+        let entries = ctx.session.entries();
         rt.fan_out(
-            json!({"type":"session_start","event":{"type":"session_start","reason":"startup"}}),
+            json!({"type":"session_start","event":{"type":"session_start","reason":"startup","entries":entries}}),
         );
     }
     // E3S3 (D13): forward the core-owned servers as mcp_servers_change, so
@@ -1412,6 +1485,7 @@ pub async fn run() -> Result<i32> {
                     steps: vec![],
                     images: vec![],
                     compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                    custom_trigger: None,
                 }));
             },
             move |outcome| match outcome {
@@ -1500,6 +1574,7 @@ pub async fn run() -> Result<i32> {
             },
             {
                 let resume_session = session.clone();
+                let resume_ctx = ctx.clone();
                 move |path: &str| -> Result<(String, Vec<serde_json::Value>), String> {
                     // WP-609: resume the selected file in place (the core
                     // keeps the same Arc<Session>; the identity/file
@@ -1508,6 +1583,12 @@ pub async fn run() -> Result<i32> {
                     resume_session
                         .resume_from(std::path::Path::new(path))
                         .map_err(|e| e.to_string())?;
+                    // WP-1216 bug fix 2: an in-process session switch is
+                    // a session start — the previous session's
+                    // `set_active_tools` override (e.g. a plan-mode
+                    // filter, or a faulted extension's set left in
+                    // flight) does not leak into the resumed session.
+                    crate::agent::reset_active_tools(&resume_ctx);
                     let id = resume_session.id.lock().unwrap().clone();
                     let msgs = resume_session
                         .transcript()
@@ -1566,6 +1647,7 @@ pub async fn run() -> Result<i32> {
                     steps: r.steps.clone(),
                     images: r.images.clone(),
                     compact_summary: r.compact_summary.clone(),
+                    custom_trigger: None,
                 }))
                 .unwrap();
         }
@@ -1759,7 +1841,7 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                         // mid-turn steer (the run loop is sequential).
                         respond(true, Some(json!({"disposition":"queued"})), None);
                         let _ = ctx.msg_tx.send(crate::agent::Item::User(crate::agent::QueuedUser {
-                            text: message, source: "rpc", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                            text: message, source: "rpc", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(), custom_trigger: None,
                         }));
                     }
                     _ => respond(false, None, Some(
@@ -1779,6 +1861,7 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                         steps: Vec::new(),
                         images: Vec::new(),
                         compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                        custom_trigger: None,
                     }));
             }
         }
@@ -1882,5 +1965,66 @@ mod image_tests {
         std::fs::write(&txt, b"definitely not an image").unwrap();
         let err = read_image_attachment(&txt).unwrap_err().to_string();
         assert!(err.contains("not a supported image format"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod ext_flag_tests {
+    use super::ext_flag_step;
+    use std::collections::BTreeMap;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn collects_bare_valued_and_eq_flags_last_wins() {
+        let a = args(&["--plan", "--name", "value", "--level=3", "--name", "other"]);
+        let mut i = 0;
+        let mut f = BTreeMap::new();
+        while i < a.len() {
+            // (the main loop advances `i` per arm)
+            assert!(!ext_flag_step(&a, &mut i, &mut f).unwrap());
+            i += 1;
+        }
+        assert_eq!(
+            f,
+            std::collections::BTreeMap::from([
+                ("level".to_string(), serde_json::json!("3")),
+                ("name".to_string(), serde_json::json!("other")),
+                ("plan".to_string(), serde_json::json!(true)),
+            ])
+        );
+    }
+
+    #[test]
+    fn double_dash_ends_the_scan() {
+        // `--` at the end: the scan stops, nothing is collected after.
+        let a = args(&["--plan", "--"]);
+        let mut i = 0;
+        let mut f = BTreeMap::new();
+        assert!(!ext_flag_step(&a, &mut i, &mut f).unwrap()); // --plan
+        i += 1;
+        assert!(ext_flag_step(&a, &mut i, &mut f).unwrap()); // -- -> stop
+        assert_eq!(
+            f,
+            std::collections::BTreeMap::from([("plan".to_string(), serde_json::json!(true))])
+        );
+    }
+
+    #[test]
+    fn double_dash_with_remainder_is_an_error() {
+        // Everything after `--` is positional upstream; pi-rust has no
+        // positional input, so the first remainder is an error.
+        let a = args(&["--", "hello", "--plan"]);
+        let mut i = 0;
+        let mut f = BTreeMap::new();
+        let err = ext_flag_step(&a, &mut i, &mut f).unwrap_err().to_string();
+        assert!(
+            err.contains("unexpected positional argument 'hello'"),
+            "{err}"
+        );
+        // The positional is never collected as a flag.
+        assert!(f.is_empty());
     }
 }
