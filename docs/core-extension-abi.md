@@ -2,10 +2,13 @@
 
 The contract between a **core extension** (a Rust cdylib,
 [ADR 0006](adr/0006-core-extensions-load-in-process-as-so.md)) and the host
-that `dlopen`s it. Implemented by `pi_ext::core` (the cdylib side) and —
-target state, WP-1210 — by the core's loader (the host side). The
-reference implementation of the host side is the test host
-[`examples/pi-ext-core-example/tests/host.rs`](../examples/pi-ext-core-example/tests/host.rs).
+that `dlopen`s it. Implemented by `pi_ext::core` (the cdylib side) and the
+host-side loader `pi_ext::host` (the `CoreExtRegistry` the core drives —
+[the host side](#the-host-side-the-cores-loader), WP-1210); the core's own
+wiring against the real `Core` is `CoreExtHost` (`src/coreext.rs`). The
+test host
+[`examples/pi-ext-core-example/tests/host.rs`](../examples/pi-ext-core-example/tests/host.rs)
+stays the reference for the cdylib-side contract (the CI dlopen gate).
 
 The in-process transport replaces the bridge's stdio with function
 pointers; **nothing else changes** — payloads are the same JSON wire types
@@ -336,6 +339,184 @@ already-initialized library fails cleanly (a per-library flag — the host
 never re-inits a loaded cdylib). After `shutdown`, a re-init on the same
 library works (the flag is released; a fresh state with a fresh
 `user_data` pointer — the test host exercises shutdown → re-init).
+
+## The host side (the core's loader)
+
+The host side of the ABI is `pi-ext::host` — the `dlopen` host the core
+drives (one FFI boundary owner, WP-1210): the `CoreExtRegistry` (the
+loader + the in-core registry) and the `CoreHost` trait (the vtable
+targets the host implements). The core wires it in `src/coreext.rs`
+(`CoreExtHost` — the vtable targets against the real `Core`: the load-time
+MCP forward, TUI dialogs, user messages, session entries/name, model/
+thinking switching, nested tool execution, `pi.exec`, panes) and installs
+the loaded registry into the `BridgeRuntime` (`set_core`) **after config
++ trust resolution and BEFORE the first session event** (the `CoreExtHost`
+needs the `Arc<Core>`, so the runtime starts on a placeholder registry
+that no extension is ever loaded from).
+
+### The real-core loading sequence
+
+1. **Dir discovery** — `find_core_ext_dir(cwd)` (`src/coreext.rs`, the
+   `find_sidecar` pattern): the `PI_RUST_CORE_EXT_DIR` override (must be
+   an existing dir), then a `core-ext/` subdirectory found within six
+   levels **upward from `cwd`**, then the same walk from the
+   **executable's dir** (a packed binary finds its own `core-ext/`
+   regardless of cwd). `None` = no packed `core-ext/` dir — no core
+   extensions (the dev mode: the repo's `core-ext/` source dirs carry no
+   `libpi-ext-*` libraries, so even a dev-tree hit loads nothing).
+2. **Manifest gate** — every library in the dir is loaded only through
+   the dir's `manifest.json` ([shape below](#the-packed-install-layout)).
+   A missing or unparseable manifest refuses **every** library (without
+   a manifest nothing is verifiable); the manifest is deserialized
+   strictly (all keys required, unknown fields rejected — a generated
+   manifest that drifted from this shape makes the load fail loud, the
+   `documented_manifest_shape_parses_and_rejects_drift` test pins it).
+3. **Per library, in NAME order** (the packed file names
+   `libpi-ext-<name>.<ext>`): the entry must exist in the manifest,
+   `apiVersion` must equal `PI_EXT_CORE_API_VERSION` (1), and the file's
+   sha256 must match the manifest (case-insensitive). Each failure is a
+   **refusal** of that library (logged; the others continue) — never a
+   silent load. Then `dlopen` + the entry-point `init` above.
+4. **Faults** — an `init` failure is a skip (anything registered during
+   the failed init is discarded); a panicking library trips the
+   [fault boundary](#fault-boundary-adr-0006) and is skipped for the rest
+   of the session. The session continues in every case.
+
+`CoreExtRegistry` reads (what the core and the TUI-facing surfaces use):
+`extensions()`, the registered-state aggregations `commands()` /
+`shortcuts()` (name order, FAULTED-skip, first source wins a name
+collision), `flags()` / `ext_models()` (first source wins a collision),
+`active_tools()` (the activation-rule filter — cross-source name
+collisions are resolved by the bridge's `model_tools()`), the owner
+lookups
+`command_owner` / `shortcut_owner` / `tool_owner` / `model_owner`
+(non-faulted, architecture order), the dispatch entry points
+`decision` / `fire` / `fire_forget` / `invoke_command` /
+`invoke_shortcut` / `invoke_tool` / `stream_open` / `stream_next` /
+`stream_close`, the pane routing (`pane_owner`, `has_pane`), `shutdown`
+(every extension, name order), `host()`.
+
+The `CoreHost` trait is the host's half of the vtable (the extension→host
+calls land here through the trampolines): `register_mcp_server`,
+`ui_request` (dialog methods block on the TUI answer or the headless
+default), `ui_response`, `send_user_message`, `append_entry`,
+`set_session_name`, `set_model`, `set_thinking_level`, `execute_tool`,
+`exec`, `set_active_tools` (reserved in v1 — the core's `CoreExtHost`
+no-ops it), `pane_update`, `pane_close`, `get_flag` (default `None` —
+no CLI flag surface exists yet, so the core returns "no occurrence"),
+and `log` (the host's diagnostic seam — the fault mark, the collision
+and init-unwind lines route through it instead of raw stderr; default
+`eprintln!` for non-TUI hosts, the core's `CoreExtHost` overrides it to
+the core's log sink: stderr headless, log file in TUI mode — a raw
+stderr write mid-session would corrupt the TUI frame).
+The threading contract: a target runs on the **calling** thread (a tokio
+worker for tool/command/stream paths, the TUI thread for pane keys);
+targets that need the async core spawn a task on the captured runtime
+handle and block the calling thread on the answer.
+
+The core's `initial_ctx` seed (the context the extension gets at init —
+the core target has no handshake, so the seed is the only load-time
+context): `{ mode, hasUi, cwd, model, thinkingLevel }`.
+
+### The packed install layout
+
+Relative to the binary (like `sidecar/`), one directory, one packed
+library per core extension:
+
+```
+<install>/core-ext/libpi-ext-hello.so            # .so / .dylib / .dll
+<install>/core-ext/manifest.json
+```
+
+`manifest.json` (the strict shape the loader verifies — name,
+`apiVersion`, sha256 **per library**):
+
+```json
+{
+  "extensions": [
+    { "name": "hello", "apiVersion": 1, "sha256": "<sha256 hex of the packed library>" }
+  ]
+}
+```
+
+- The packed library name is `libpi-ext-<name>.{so,dylib,dll}` — the
+  `lib` prefix on **every** platform, including Windows (the cargo
+  cdylib `hello.dll` is renamed into the convention when the release
+  stages it).
+- The sha256 is of the **packed** file (computed after staging).
+- The release payload (`.github/workflows/release.yml`): builds each
+  core-extension crate per **non-musl** target, stages
+  `core-ext/libpi-ext-<name>.<ext>` + the generated `manifest.json` into
+  the artifact; the release smoke run asserts the
+  `core extension <name> loaded` startup line. musl artifacts ship
+  **without** `core-ext/` (the D18 constraint — a missing dir is the
+  normal no-core-extension state); `install.sh`'s whole-tree copy
+  unpacks it next to the binary.
+- `PI_RUST_CORE_EXT_DIR` overrides the dir (mirrors `PI_RUST_SIDECAR`).
+  A set-but-broken value (missing path or not a directory) logs ONE
+  diagnostic (`PI_RUST_CORE_EXT_DIR=… is not a directory — no core
+  extensions loaded`) and the normal discovery (cwd-upward, then the
+  executable's dir) still proceeds — it never silently yields an empty
+  registry.
+
+### Decision order & the TUI surface
+
+The loaded registry is the architecture order's **FIRST slot**:
+**core extensions (registry name order) → sidecar (peer #0) → user Rust
+peers (discovery scan order)** — across every surface the `BridgeRuntime`
+merges: the model tool set, decision events (the first `block` wins,
+results combine in order), fire-and-forget fan-out (core extensions
+first), the routed requests (`command` / `shortcut` /
+`extension_tool_call` / `provider_stream` — a core extension runs
+**in-process**, a peer over the bridge), provider models, and flags. A
+name collision: the **earlier** source wins, the later one is dropped +
+logged once (the tool-collision rule's direction).
+
+A faulted core extension contributes nothing anywhere: owner lookups
+(`command_owner`/`shortcut_owner`/`tool_owner`/`model_owner`) skip it, so
+its commands, shortcuts, tools and providers are neither listed nor
+dispatchable for the rest of the session (ADR 0006).
+
+The **TUI consumers** see core-ext registrations through the same path
+as a peer's: the slash menu's extension commands and the shortcut
+keybinding loop are fed from the runtime's architecture-order
+aggregations (`BridgeRuntime::commands()` / `shortcuts()` — core
+extensions first, then the peers), the model picker's extra models are
+the runtime's `ext_models()` aggregation merged AFTER the registry is
+installed (`set_core` — the core-ext's registered provider models
+appear in the picker), and dispatch of both goes through
+`BridgeRuntime::request` (core-first, in-process). Core panes render on
+the TUI's pane surface (`pane_open`/`pane_update`/`pane_close` — the core
+vtable has no `pane_open` slot; the first `pane_update` is the open
+signal the host synthesizes the `pane_open` from); core-ext dialogs use
+the TUI's
+dialog surface (headless: the upstream no-UI default).
+
+### The Rust-only sidecar-skip rule
+
+The sidecar (Node) is spawned **unless** the run is Rust-only
+(`src/cli.rs`): when **NO TS extension is discovered** (project / agent /
+`--extension-dir`) **but Rust-native work is present** — a discovered
+Rust user peer **or** a `core-ext/` dir holding at least one packed
+`libpi-ext-*.so|dylib|dll` library — the sidecar is not started at all
+(no Node process). Consequences: the sidecar's js/ts built-in
+extensions are unavailable on a Rust-only run (until their own
+core-native stories), and the `BridgeClient` for the sidecar slot is
+dead — the existing "sidecar unavailable" protocol path (no `ready`,
+decisions resolve to protocol defaults).
+
+What STILL forces a Node spawn:
+
+- **any discovered TS extension** (any of the three scopes), or
+- **a run without Rust-native work** — no TS extension AND no Rust user
+  peer AND no packed `core-ext/` libraries (a plain run, or the dev
+  tree, whose `core-ext/` source dirs carry no packed libraries). The
+  sidecar's js/ts built-ins keep working until their own core-native
+  stories.
+
+The pre-scan is **file-based** (`has_packed_libraries` — a directory
+listing, no load): a source tree that only *has* `core-ext/` crates
+never triggers the skip; only packed libraries do.
 
 ## Threading
 

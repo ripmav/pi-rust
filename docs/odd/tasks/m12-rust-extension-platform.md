@@ -851,3 +851,271 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   CI 7/7 green (run 46281964344) — the first run that
   actually compiled and tested the hello crate (and `pi-ext`, the
   example) on all three OSes.
+- **L22** (2026-11-29): WP-1210 delivered — core-extension loading in
+  the core (ADR 0006). The in-process core-extension machinery, with ONE
+  FFI boundary owner: the host-side loader (manifest-gated `dlopen`,
+  name-order load, vtable trampolines, the fault boundary) lives in
+  `pi-ext/src/host.rs` (`CoreExtRegistry` + the `CoreHost` trait —
+  `libloading`/`sha2` deps matching the root's versions); the root
+  crate depends on `pi-ext` (`path`) and keeps the core wiring in
+  `src/coreext.rs` (`find_core_ext_dir` mirroring `find_sidecar` with the
+  `PI_RUST_CORE_EXT_DIR` override; `CoreExtHost` — the vtable targets
+  against the real `Core`: MCP forward, TUI dialogs (blocking
+  `ui_request` + `ui_response`), user messages, session entries/name,
+  model/thinking via the extracted shared `set_model_apply` /
+  `set_thinking_level_apply`, nested tool execution, panes). Load order
+  = after config + trust resolution, before the first session event;
+  the registry is the architecture order's FIRST slot (core extensions →
+  sidecar → user peers) in `src/bridge.rs` (the `Owner`/`DecisionSource`
+  enums unify core + peer ownership for tools/commands/shortcuts/
+  providers; `request` routes `command`/`shortcut`/`extension_tool_call`/
+  `provider_stream` in-process; core provider streams pump over an
+  in-process channel; core panes route pane keys in-process). Fault
+  boundary (ADR 0006 both halves): the cdylib catches its own panics →
+  `FAULT_MARKER`, the host's `catch_unwind` backstop; a faulted
+  extension is skipped for the rest of the session, the others continue;
+  sha256 mismatch / missing-invalid manifest / unlisted library / wrong
+  `apiVersion` are refusals (never a silent load). Rust-only rule: no TS
+  extension discovered + Rust-native work present (Rust peers or packed
+  `core-ext/` — the pre-scan is file-based, the dev tree's source dirs
+  never trigger it) → NO Node process spawned (a run without ANY
+  extensions still spawns the sidecar — its built-ins). Release:
+  `release.yml` builds `hello` per non-musl target (`-p hello`), stages
+  `core-ext/libpi-ext-hello.<ext>` + the generated `manifest.json`
+  (name/apiVersion/sha256) into the artifact, and the smoke asserts the
+  `core extension hello loaded` line (musl: absent, the D18 constraint
+  — same as `providers/`); `install.sh`'s whole-tree copy unpacks it
+  (doc'd). Tests: `pi-ext` host unit suite (8 tests, rustc-compiled
+  raw-ABI stubs) + `tests/core_ext.rs` (4 in-core e2e with the REAL
+  hello cdylib: the e2e itself, the no-Node assertion via a marker-file
+  fake node, the faulted-library skip, the sha refusal). Matrices:
+  `docs/tests/core_ext.md`, `docs/tests/pi-ext-host.md`. Full workspace
+  suite green, `cargo fmt` clean, clippy `--workspace --all-targets` 0
+  errors / no new warnings (the output is exactly the pre-existing set).
+  Delivered as PR #197 (stack #192, on the WP-1209 branch): CI first
+  red on Windows (the cdylib name has no `lib` prefix there — fixed in
+  the test + the release staging) and one macOS flake in the pre-existing
+  `tui_custom_pane_roundtrip` PTY test (a mid-run sidecar degradation
+  under runner load — green on rerun, the test is untouched). CI 7/7
+  green (run 46300932318).
+- **L23** (2026-11-29): WP-1210 completeness gap fixes 1–2 (PR #197
+  completeness review, verdict INCOMPLETE). Both gaps fixed on the same
+  branch/PR.
+  1. **Gap 1 — core-ext commands/shortcuts never reached the TUI
+     consumers.** Dispatch was already core-first in `rt.request` (the
+     headless `command`/`shortcut` path worked in-process), but the
+     TUI-facing list was built ONLY from the sidecar's `ready` payload
+     (`ready.commands` → the slash menu's `ext_commands`; `ready.shortcuts`
+     → the keybinding loop's `ext_shortcuts`) — a core extension's
+     registered command/shortcut was invisible in the `/` menu and the
+     shortcut loop (typing it hit "unknown command" / fell through to a
+     built-in binding) even though dispatching it would have worked. Fix:
+     the registry gained `commands()`/`shortcuts()` reads (name order,
+     FAULTED-skip — a faulted extension's keys/commands must be what
+     `command_owner`/`shortcut_owner` would dispatch, ADR 0006 — first
+     source wins a collision, the `flags` pattern); the `BridgeRuntime`
+     gained `commands()`/`shortcuts()` aggregations (architecture order —
+     core extensions → sidecar → user peers, each in its wire order;
+     earlier source wins a name collision, one diagnostic, the
+     `flags`/`model_tools` pattern); and `cli.rs` now builds the TUI's
+     `ext_commands` + `ext_shortcuts` from those runtime reads instead of
+     the `ready` payload alone — so a core-ext command/shortcut reaches
+     the TUI through the SAME consumer path as a peer's, and dispatch of
+     both still goes through `rt.request` (core-first, in-process).
+     Test: `core_ext_command_and_shortcut_reach_the_tui_consumers`
+     (matrix `docs/tests/bridge.md` T-14) — a REAL core-ext stub cdylib
+     (rustc raw ABI, the pi-ext host-test pattern) registering `corecmd`
+     + `Ctrl+Shift+K`, manifest-verified + dlopened through
+     `CoreExtRegistry::load`, against a fake sidecar + fake user peer
+     (the user peer duplicates the sidecar's `peercmd`): asserts the
+     runtime reads = architecture order with the collision dropped, then
+     feeds a `TuiApp` EXACTLY as `cli.rs` does and drives the SAME
+     functions the TUI calls — the slash menu lists all three (core-ext
+     first), `/corecmd` dispatches as `BridgeCommand`, and the core-ext's
+     key (lowercased) dispatches as `BridgeShortcut` before any built-in
+     binding. The fake v6 peer fixture gained `--command`/`--shortcut`
+     (repeated) so a peer's own commands/shortcuts can be exercised.
+     Sub-test while pinning: the first version of the test was FLAKY
+     under the parallel suite — the process-global vtable slot
+     (`install_active`) was being clobbered mid-`load` by a CONCURRENT
+     `CoreExtRegistry::empty` (every other bridge test's `test_core()`
+     placeholder installs into the same slot; its `initing` is `None`, so
+     the in-flight extension's registration calls resolved against it and
+     were silently dropped — `ext_for=None`, `cmds=[]` on the loaded
+     registry). Root fix: `CoreExtRegistry::empty` NO LONGER installs
+     into the slot — an empty registry resolves nothing (`ext_for` finds
+     neither an extension nor an initing one), exactly like an unset
+     slot, so installing it was pure clobber risk (a production
+     placeholder swap must never race the startup `load` either). The
+     flake is gone (10× clean parallel bridge runs).
+     **Flags/events assessment (the reviewer's secondary check):** NOT
+     the same hole, no fix needed. (a) Events: the send gate and fan-out
+     are already core-first (`any_subscribed`/`fan_out`/`fire_forget` ask
+     `self.core()` before the peers; the decision paths run
+     `DecisionSource::Core` first) — a core-ext `on(event)` subscription
+     already drives the same F&F/decision surface as a peer's, and there
+     is no TUI consumer of the event catalog (events are not a typed
+     surface). (b) Flags: `rt.flags()` already aggregates core-ext +
+     peers in architecture order (core-first), but it has NO core
+     consumer yet (the sidecar registers flags on the wire today; the
+     cli/TUI flag surface lands with WP-1208+ per the existing comment)
+     — so there is no "CLI flag surface" for a core-ext flag to be
+     missing from; `get_flag` returns NULL (no occurrence) by default for
+     core-ext exactly as for a peer until that surface exists. Both are
+     recorded as-is in the ABI doc (the new host-side section documents
+     `get_flag`'s default and the flag-surface status).
+  2. **Gap 2 — docs not updated for real-core loading.**
+     `docs/core-extension-abi.md` was untouched by the WP (it still
+     described the host side as "target state, WP-1210" with the test
+     host as the reference implementation). Added: (a) the intro now
+     names the real host side — `pi-ext::host` (`CoreExtRegistry`, the
+     `dlopen` host the core drives) + the core's `CoreExtHost`
+     (`src/coreext.rs`), with the test host re-scoped as the cdylib-side
+     reference/CI dlopen gate; (b) a new **"The host side (the core's
+     loader)"** section — the real-core loading sequence (dir discovery
+     `PI_RUST_CORE_EXT_DIR` → cwd-upward → exe-dir, then the manifest
+     gate, then per-library name-order `dlopen`), the FAULT/sha/
+     apiVersion refusal semantics (never a silent load), the
+     `CoreExtRegistry` read surface + owner lookups (faulted-skip), the
+     `CoreHost` vtable-target contract + threading (calling-thread,
+     block-on-answer for nested tool/dialog), and the `initial_ctx` seed;
+     (c) a **"The packed install layout"** subsection —
+     `core-ext/libpi-ext-<name>.{so,dylib,dll}` + the documented
+     `manifest.json` shape (name/`apiVersion`/sha256 per library, the
+     `lib` prefix on every platform incl. the Windows rename, the
+     release-payload staging per non-musl target + smoke line + musl
+     absent (D18) + `install.sh`); (d) a **"Decision order & the TUI
+     surface"** subsection — the registry is the architecture order's
+     FIRST slot (core → sidecar → user peers) across tools/decisions/F&F/
+     routed requests/providers/flags, the earlier-source-wins collision
+     rule, the faulted-contributes-nothing rule, and the TUI consumers
+     (slash menu + shortcut loop fed from the runtime's
+     architecture-order aggregations, core panes on the pane surface);
+     (e) a **"The Rust-only sidecar-skip rule"** subsection documenting
+     the rule AS IMPLEMENTED in `src/cli.rs` — NO TS extension discovered
+     + Rust-native work present (a Rust user peer or packed `core-ext/`
+     libraries) → NO Node process; what STILL forces a spawn (any TS
+     extension, or a run with no Rust-native work so the sidecar's js/ts
+     built-ins keep working); the pre-scan is file-based (the dev tree's
+     source dirs never trigger it). `docs/architecture.md` aligned: the
+     "Extension runtime — target state (…not yet implemented)" header is
+     now a status-correct section (implemented so far vs. remaining
+     ports); the core-ext bullets now name `pi-ext::host`/`CoreExtHost`,
+     the refusal semantics, the FIRST-slot + TUI-surface rule, and the
+     sidecar-skip rule (with a link to the ABI section); the user-Rust
+     "runtime half is implemented … discovery+v7 land in WP-1208" line is
+     updated to implemented (WP-1207/1208); and the "Release & install"
+     section now states `core-ext/` ships in the payload (hello today)
+     with the smoke assertion. Drift-guard (WP-1206 discipline): the new
+     documented `manifest.json` shape is pinned by
+     `documented_manifest_shape_parses_and_rejects_drift` (matrix
+     `docs/tests/pi-ext-host.md` T-09) — the documented example parses
+     against the loader's strict `Manifest` deserialization, and an
+     unknown field / missing `sha256` / missing `extensions` array each
+     reject the WHOLE manifest (a drifted generator refuses loudly, never
+     a silent unverified load).
+  Tests: new T-14 (bridge) + T-09 (pi-ext host) pin the fixes. Full
+  workspace `cargo test` green (582 passed / 0 failed — the 580 baseline +
+  the 2 new tests), `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors / no new warnings (the output is
+  exactly the pre-existing set). Delivered on PR #197 (stack #192, on the
+  WP-1209 branch): CI 7/7 green (run 46315000880).
+- **L24** (2026-11-30): WP-1210 bug-review fixes 1–3 (PR #197 bug
+  review: 3 low, no high/med). All three fixed on the same branch/PR.
+  1. **Bug 1 — the TUI model picker never listed core-ext provider
+     models (the WP's own comment was wrong).** `cli.rs` computed
+     `extra_models` (the picker's `with_extra_models` feed — a static
+     `Vec` set once) BEFORE `load_core_exts`/`set_core`: at that moment
+     `rt.ext_models()` could only see the placeholder's EMPTY core slot,
+     so the core-ext merge was always empty and a core extension's
+     registered provider models never appeared in the picker. Fix:
+     `extra_models` is now built in two stages — the core-native
+     models.json + plugin models first, and the `rt.ext_models()` merge
+     (the runtime's architecture-order aggregation, the same seam as
+     commands/shortcuts) moved to immediately AFTER the `set_core`
+     startup step — the TUI is constructed after that, so the picker
+     sees them. The stale comment claiming the pre-load order was fine
+     is replaced by the corrected note. Test pins: (a) the pi-ext
+     `loads_manifest_verified_library_in_name_order` (matrix
+     `docs/tests/pi-ext-host.md` T-01) now asserts the REGISTRY-level
+     seam — after load, `reg.ext_models()` carries the stub's
+     `stubprov/m1` (the value the cli merges); (b) NEW
+     `core_ext_provider_model_reaches_the_model_picker` (matrix
+     `docs/tests/bridge.md` T-15) — a REAL core-ext stub cdylib
+     registering provider model `stubprov/m1` (with `api` — the merge
+     parses against the registry `Model` shape), manifest-verified +
+     dlopened; the runtime (placeholder core slot + dead sidecar) gets
+     `rt.set_core(reg)` and the cli's exact merge expression, read
+     AFTER `set_core`, must contain the model; a `TuiApp` fed with those
+     `extra_models` lists `stubprov/m1` in the opened model picker.
+  2. **Bug 2 — host-side fault diagnostics printed to raw stderr (TUI
+     frame corruption on a mid-session fault).** The `mark_faulted`
+     line, the init-unwind line and the three collision lines
+     (`flags`/`commands`/`shortcuts`) used `eprintln!`; in TUI mode the
+     process stderr targets the terminal the TUI renders into. Fix: a
+     new `CoreHost::log(&self, line)` seam on the trait (default
+     `eprintln!` — non-TUI hosts); `CoreExtRegistry` now holds the host
+     as an `Arc` (every loaded `CoreExt` keeps a clone, so
+     `mark_faulted` needs no registry back-pointer); ALL FIVE host-side
+     diagnostic lines route through `host.log`; the core's
+     `CoreExtHost` overrides `log` to `crate::corelog` (the core's log
+     line sink — stderr headless, the TUI log file in TUI mode, the
+     same path the sidecar/peer diagnostics take). Eprintln sweep of
+     the host/loader path: `pi-ext/src/host.rs` 5/5 routed (256,
+     904, 1053, 1080, 1104 — pre-fix line numbers), `src/coreext.rs`
+     had none (already all `corelog::line`). Test pins: NEW
+     `fault_line_goes_through_the_host_log_seam` +
+     `collision_lines_go_through_the_host_log_seam` (matrix T-10/T-11)
+     — a capturing `CoreHost` asserts the fault line (the panicking
+     `boomtool` → `FAULT_MARKER` → `mark_faulted`) and the
+     flag+command collision lines arrive via `log`, never raw stderr.
+  3. **Bug 3 — a broken `PI_RUST_CORE_EXT_DIR` override was silently
+     ignored.** `find_core_ext_dir` was `pb.is_dir().then_some(pb)` — a
+     nonexistent/typo'd dir yielded `None` (empty registry, ZERO
+     diagnostics, and the normal discovery was skipped entirely, since
+     the env-var branch returned early). Fix: when the var is SET but
+     the path is not a usable dir, emit ONE corelog line
+     (`PI_RUST_CORE_EXT_DIR=… is not a directory — no core extensions
+     loaded` — the `find_sidecar` diagnostic style: the fact + the var
+     name) and let the normal discovery (cwd-upward, executable dir)
+     proceed below. Test pins: (a) NEW in-crate
+     `coreext::tests::broken_core_ext_dir_override_logs_and_falls_back`
+     — bad env var + a captured corelog file (the sink swap serialized
+     on a new shared `corelog::SINK_LOCK`, which also replaced the
+     bridge test module's local lock): asserts the diagnostic AND that
+     discovery STILL PROCEEDS (it returns the repo dev tree's
+     `core-ext/` dir from the cwd-upward walk); (b) NEW e2e
+     `broken_core_ext_dir_override_logs_and_run_continues` (matrix
+     `docs/tests/core_ext.md` T-05) — the real binary with the var
+     pointed at a nonexistent dir + a clean cwd: exit 0 (the run
+     continues without core extensions) and the diagnostic on stderr.
+  Docs: `docs/core-extension-abi.md` — the `CoreHost` list gains the
+  `log` seam (fault/collision/init-unwind lines via the seam; the
+  core's corelog routing, the TUI-frame rationale); the
+  `PI_RUST_CORE_EXT_DIR` bullet gains the set-but-broken diagnostic +
+  fallback-to-discovery behavior; the TUI-surface paragraph gains the
+  model picker's `ext_models` after-`set_core` merge. Matrices:
+  T-01/T-10/T-11 (`docs/tests/pi-ext-host.md`), T-15
+  (`docs/tests/bridge.md`), T-05 (`docs/tests/core_ext.md`).
+  **CI flake fix (found on the first run, 46326463170):** the macOS job
+  went red in the PRE-EXISTING `hello_e2e_through_the_real_core` — each
+  of the four `packed_hello` e2e tests spawns its own `cargo build -p
+  hello` child into the SHARED target dir, and a sibling cargo
+  mid-rebuild left `target/debug` without the cdylib while the other
+  tests checked it (their build exits 0, the artifact momentarily
+  absent — the sibling builds settled it ~0.4 s later; the same suite
+  shape flaked before: the L22-era windows run 46299372298 hit the
+  family on all four tests). Fix (test hygiene, no behavior change):
+  the ensure-build in `packed_hello` is now serialized on a process
+  lock (at the check-after-build no sibling cargo can be mid-rebuild)
+  with ONE retry if the artifact is still missing after a successful
+  build.
+  Tests: full workspace `cargo test` green (587 passed / 0 failed — the
+  582 baseline + the 5 new tests), `cargo fmt` clean, clippy
+  `--workspace --all-targets` 0 errors / no new warnings (the output is
+  exactly the pre-existing set: the `pi-ext` core.rs/wire let-else +
+  size warnings and the trust-test unused-mut). Delivered on PR #197
+  (stack #192, on the WP-1209 branch): CI 7/7 green (run 46329181823)
+  — the first run (46326463170) was red on macOS only, the pre-existing
+  hello-e2e shared-target-dir race (fixed in the follow-up test commit,
+  see the flake note above).

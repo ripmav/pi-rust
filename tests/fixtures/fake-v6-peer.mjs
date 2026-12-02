@@ -7,6 +7,7 @@
  * Usage:
  *   node fake-v6-peer.mjs --name <id> [--tool <name>] [--tool-output <text>]
  *     [--events <csv>] [--block] [--touch] [--flag <name:type:default>]
+ *     [--command <name>] [--shortcut <key>]
  *     [--die-after-init <code>]
  *     [--no-handlers]
  *     [--transform-input <suffix>]
@@ -20,6 +21,8 @@
  * --block            answer `tool_call` with { result: { block: true } }
  * --touch            answer `tool_call` with input + `<name>-touched: true`
  * --flag             register a flag in `ready.flags` (repeated flag = more)
+ * --command          register a command in `ready.commands` (repeated flag = more)
+ * --shortcut         register a shortcut in `ready.shortcuts` (repeated flag = more)
  * --die-after-init   answer `init`, then exit <code> before `ready` (a
  *                    mid-handshake death — the pre-Running exit-code edge)
  * --no-handlers      simulate a peer with NO decision handlers: `ready.events`
@@ -84,6 +87,20 @@ for (let i = 0; i < args.length; i++) {
 		const def =
 			type === "boolean" ? raw === "true" : type === "number" ? Number(raw) : raw;
 		flags.push({ name: fn, type, default: def, extensionPath: name });
+	}
+}
+const commands = [];
+for (let i = 0; i < args.length; i++) {
+	if (args[i] === "--command") {
+		const c = args[++i];
+		if (c) commands.push({ name: c, description: `fake v6 peer command ${c}` });
+	}
+}
+const shortcuts = [];
+for (let i = 0; i < args.length; i++) {
+	if (args[i] === "--shortcut") {
+		const s = args[++i];
+		if (s) shortcuts.push({ key: s, description: `fake v6 peer shortcut ${s}` });
 	}
 }
 
@@ -161,8 +178,8 @@ for await (const raw of readline.createInterface({ input: process.stdin })) {
 						parameters: { type: "object", properties: {} },
 					})),
 					activeTools: [...tools],
-					commands: [],
-					shortcuts: [],
+					commands,
+					shortcuts,
 					flags,
 					providers: [],
 					events: noHandlers ? [] : events,

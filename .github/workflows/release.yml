@@ -33,6 +33,13 @@
 #                          emit a cdylib for musl targets, and a static
 #                          musl binary cannot dlopen at all (see D18,
 #                          docs/decisions-open.md)
+#     core-ext/          (the WP-1210 core extensions — Rust cdylibs the
+#                          core dlopens in-process, ADR 0006: manifest.json
+#                          + libpi-ext-<name>.{so,dylib,dll}; the core loads
+#                          them from <exe dir>/core-ext/ at startup,
+#                          src/coreext.rs) — ABSENT on the
+#                          aarch64-unknown-linux-musl target (same D18
+#                          constraint as providers/)
 #
 # WHY workflow_dispatch exists (v1.2.0 incident, 2026-11-25): release-please
 # used to create its tags via the GitHub API (git.createRef), and GitHub
@@ -176,6 +183,19 @@ jobs:
             cargo build --release --target "$t"
           done
 
+      # musl: no cdylib on musl, no dlopen in the static core (D18) —
+      # the musl artifact ships without core-ext/ (a missing dir = "no
+      # core extensions" — the dev-tree state).
+      - name: Build core extensions
+        run: |
+          for t in ${{ join(matrix.targets, ' ') }}; do
+            if [ "$t" = "aarch64-unknown-linux-musl" ]; then
+              echo "skip core extensions for $t (no cdylib on musl, no dlopen in the static core — D18)"
+              continue
+            fi
+            cargo build --release --target "$t" -p hello
+          done
+
       - name: Stage + package
         run: |
           tag="${TAG#v}"
@@ -216,6 +236,34 @@ jobs:
                 strip "$src" || echo "WARN: strip failed for ${lib}, packaging unstripped"
                 install -m 0644 "$src" "dist/${name}/providers/${lib}"
               done
+            fi
+            # WP-1210: the core extensions (cdylibs, core ABI v1) + the
+            # manifest the loader verifies (name, apiVersion, sha256 per
+            # library — src/coreext.rs, ADR 0006). The packed file name is
+            # libpi-ext-<name>.<ext> on EVERY platform (the loader's
+            # prefix, unix lib- included on Windows/darwin); hello's cargo
+            # artifact is renamed into that convention. musl: no core-ext
+            # (D18 — same constraint as providers/).
+            if [ "$t" != "aarch64-unknown-linux-musl" ]; then
+              mkdir -p "dist/${name}/core-ext"
+              case "$t" in
+                *windows*) ext="dll" ;;
+                *darwin*) ext="dylib" ;;
+                *) ext="so" ;;
+              esac
+              # cargo cdylib name: libhello.<ext> on unix, hello.<ext> on
+              # Windows (no lib prefix).
+              hellosrc="target/${t}/release/libhello.${ext}"
+              [ -f "$hellosrc" ] || hellosrc="target/${t}/release/hello.${ext}"
+              [ -f "$hellosrc" ] || { echo "FATAL: missing core-extension artifact (Build core extensions step)"; exit 1; }
+              strip "$hellosrc" || echo "WARN: strip failed for libhello.${ext}, packaging unstripped"
+              install -m 0644 "$hellosrc" "dist/${name}/core-ext/libpi-ext-hello.${ext}"
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha=$(sha256sum "dist/${name}/core-ext/libpi-ext-hello.${ext}" | cut -d' ' -f1)
+              else
+                sha=$(shasum -a 256 "dist/${name}/core-ext/libpi-ext-hello.${ext}" | cut -d' ' -f1)
+              fi
+              printf '{"extensions": [{"name": "hello", "apiVersion": 1, "sha256": "%s"}]}\n' "$sha" > "dist/${name}/core-ext/manifest.json"
             fi
             cp -r sidecar "dist/${name}/sidecar"
             mkdir -p "dist/${name}/upstream"
@@ -261,6 +309,15 @@ jobs:
                   echo "smoke FAIL: provider plugin ${p} not discovered in $dir"; head -10 "$err"; return 1
                 }
               done
+            fi
+            # WP-1210: the bundled core extension must dlopen + load
+            # (manifest verified) from <exe dir>/core-ext/ — the load line
+            # lands on stderr in headless mode (src/corelog.rs).
+            # musl: no bundled core-ext (D18) — WANT_PLUGINS=0 above.
+            if [ "${WANT_PLUGINS:-1}" = "1" ]; then
+              grep -q "core extension hello loaded: 1 tool(s)" "$err" || {
+                echo "smoke FAIL: core extension hello not loaded in $dir"; head -10 "$err"; return 1
+              }
             fi
           }
           for t in ${{ join(matrix.targets, ' ') }}; do

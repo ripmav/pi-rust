@@ -140,21 +140,36 @@ flowchart LR
   design, the sidecar is only the js/ts-extension layer) — the run
   continues Node-free (built-ins + core-native models.json providers).
 
-## Extension runtime — target state (E1S2–E1S5, not yet implemented)
+## Extension runtime (E1S2–E1S5)
+
+Implemented so far: the `pi-ext` framework crate (E1S2, WP-1201–1206),
+the N-peer runtime (WP-1207), core-owned discovery + protocol v7 + the
+trust gate (WP-1208), the first port (`hello`, WP-1209) and
+**core-extension loading in the core** (WP-1210, ADR 0006). Remaining:
+the other five bridge-matrix ports (WP-1212–1216) and the authoring
+scaffolding (WP-1217).
 
 ### Core extensions (in-process, ADR 0005 + ADR 0006)
 
-- The six bridge-matrix ports, one cdylib each: `libpi-ext-<name>` for
-  `hello`, `permission-gate`, `claude-rules`, `prompt-customizer`,
-  `with-deps`, `plan-mode`. Packed into the release alongside the binary.
+- The six bridge-matrix ports, one cdylib each:
+  `libpi-ext-<name>` for `hello`, `permission-gate`, `claude-rules`,
+  `prompt-customizer`, `with-deps`, `plan-mode`. `hello` is ported
+  (WP-1209) and loaded in the core (WP-1210); the rest follow
+  (WP-1212–1216). Packed into the release alongside the binary.
 - Install layout (relative to the binary, like the sidecar):
   `<install>/core-ext/libpi-ext-<name>.{so,dylib,dll}` +
   `<install>/core-ext/manifest.json` (name, `apiVersion`, sha256 per
-  library); override dir `PI_RUST_CORE_EXT_DIR` (mirrors `PI_RUST_SIDECAR`).
-- Load: after config + trust resolution, before the first session event;
-  `dlopen` in name order; sha256 verified against the manifest (mismatch →
-  refuse that extension, log); ABI version checked
-  (`PI_EXT_CORE_API_VERSION = 1`).
+  library — the strict shape the loader verifies); override dir
+  `PI_RUST_CORE_EXT_DIR` (mirrors `PI_RUST_SIDECAR`); discovery walks
+  upward from `cwd`, then from the executable's dir.
+- Load (WP-1210): after config + trust resolution, before the first
+  session event; the host-side loader is `pi-ext::host`
+  (`CoreExtRegistry`, driven by the core from `src/coreext.rs` via
+  `CoreExtHost`): the manifest sha256 + `apiVersion` gate every library
+  (a missing/invalid manifest refuses ALL; a mismatched sha256, an
+  unlisted library or a wrong `apiVersion` refuses that library — never
+  a silent load), `dlopen` in name order; a faulted library is skipped
+  + logged, the session continues.
 - **C ABI:** one entry point, `pi_ext_core_init_v1(const PiCoreApi*) -> int`.
   `PiCoreApi` is a fixed C struct of function pointers mirroring the bridge
   command surface: `register_tool`, `on(event)`, `register_command`,
@@ -166,7 +181,26 @@ flowchart LR
   stdio with function pointers, nothing else. Decision handlers return
   `result` (or null); fire-and-forget handlers return nothing.
   The full contract (structs, payload shapes, ownership, error and fault
-  conventions) is [core-extension-abi.md](core-extension-abi.md).
+  conventions, the host-side loader, the install layout, the decision
+  order, the sidecar-skip rule) is
+  [core-extension-abi.md](core-extension-abi.md).
+- **First slot in the architecture order:** the loaded registry is FIRST
+  (core extensions → sidecar → user Rust peers) across the merged
+  surfaces — the model tool set, decision events, F&F fan-out, the routed
+  `command`/`shortcut`/`extension_tool_call`/`provider_stream` requests
+  (a core extension runs in-process), provider models and flags. The TUI
+  consumes core-ext registrations through the same path as a peer's
+  (the slash menu + the shortcut loop are fed from the runtime's
+  architecture-order aggregations; core panes render on the TUI's pane
+  surface). A faulted extension contributes nothing anywhere (owner
+  lookups skip it).
+- **Rust-only sidecar-skip:** no TS extension discovered + Rust-native
+  work present (a Rust user peer or packed `core-ext/` libraries) → NO
+  Node process is spawned (a run without ANY extensions still spawns the
+  sidecar — its js/ts built-ins keep working until their own core-native
+  stories; the pre-scan is file-based, the dev tree's source dirs never
+  trigger it). Details:
+  [core-extension-abi.md](core-extension-abi.md#the-rust-only-sidecar-skip-rule).
 - **Fault boundary:** every core→extension call is wrapped in
   `catch_unwind` on **both** sides — the trampoline catches inside the
   cdylib (a panic unwinding across the DSO boundary is a *foreign
@@ -190,15 +224,15 @@ flowchart LR
   ```
 - **Runtime:** one process per extension, spawned at startup in parallel,
   bridge protocol over its stdio with the same `init`/`ready` handshake and
-  per-peer `Running`/`Degraded`/`Stopped` semantics (no respawn). The
-  runtime half is implemented (WP-1207: `BridgeRuntime` — per-peer state
-  machines, fan-out, decision combination, tool merge, per-peer
-  Degraded/Stopped); discovery + protocol v7 land in WP-1208.
-- **Protocol v7** (delta over v6, ships with the core): `init` gains
+  per-peer `Running`/`Degraded`/`Stopped` semantics (no respawn). Implemented
+  (WP-1207: `BridgeRuntime` — per-peer state machines, fan-out, decision
+  combination, tool merge, per-peer Degraded/Stopped; WP-1208: discovery +
+  protocol v7).
+- **Protocol v7** (delta over v6, shipped with the core): `init` gains
   `extensions: [{ path, kind: "ts" }]` — the core sends the explicit TS list
   and the sidecar loads exactly that (no own discovery). Everything else v6.
 
-### Event flow (target)
+### Event flow
 
 - **Fire-and-forget events:** fanned out to core extensions and to every
   subscribed peer (per `ready.events`), as today.
@@ -273,11 +307,15 @@ pi-rust/
 One packed payload per target: the stripped binary + `sidecar/` + `upstream/`
 (the pinned, built tree; the package layout is documented in the [release
 workflow](https://github.com/ripmav/pi-rust/blob/main/.github/workflows/release.yml));
-`install.sh` unpacks it. The `core-ext/` libraries join the payload when
-E1S2–E1S5 land (the target-state layout above,
+`install.sh` unpacks it. Since WP-1210 the payload also carries `core-ext/`
+for every **non-musl** target (the packed core extensions — `hello` today,
+the other five ports as they land — + the generated `manifest.json`;
 [ADR 0005](./adr/0005-bridge-matrix-ports-as-core-extensions.md) +
-[ADR 0006](./adr/0006-core-extensions-load-in-process-as-so.md)); CI must then
-`dlopen` each core library in a host process and run its suite before release.
+[ADR 0006](./adr/0006-core-extensions-load-in-process-as-so.md)); the
+release smoke run asserts the `core extension hello loaded` line (musl
+artifacts ship without `core-ext/`, D18), and CI `dlopen`s the core
+libraries in a host process (`pi-ext` host suite + the example's CI
+dlopen gate) before release.
 
 ## Cross-cutting
 

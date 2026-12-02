@@ -9,8 +9,10 @@
 //! caller registered them (the architecture order). WP-1208 discovery
 //! registers them in scan order (project → agent dir → --extension-dir
 //! entries, alphabetical within each dir). The in-core slot is where the
-//! in-process core extensions (WP-1210) will sit; it is empty today, so
-//! the effective order is sidecar → user peers.
+//! in-process core extensions (WP-1210, ADR 0006) sit — the loaded
+//! [`CoreExtRegistry`] (dlopened `core-ext/` libraries), FIRST: each core
+//! extension is its own architecture-order source (registry name order),
+//! before the sidecar and the user peers.
 //!
 //! - Fire-and-forget events fan out to the subscribed peers (per
 //!   `ready.events`); `session_shutdown` is sent to EVERY running peer by
@@ -33,11 +35,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pi_ext::host::{CoreExt, CoreExtRegistry};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::parse_providers;
 use crate::client::{BridgeClient, Decision, State};
+
+/// One decision source in architecture order: the in-process core
+/// extensions first (registry name order — WP-1210 fills the in-core
+/// slot), then the bridge peers (0 = sidecar, then user peers).
+enum DecisionSource<'a> {
+    Core(Arc<CoreExt>),
+    Peer(&'a Peer),
+}
+
+/// The owner of a registered tool / command / shortcut / provider model:
+/// an in-process core extension (WP-1210) or a bridge peer.
+pub enum Owner {
+    /// An in-process core extension (registry name order is its
+    /// architecture order).
+    Core(Arc<CoreExt>),
+    /// A bridge peer index (0 = sidecar).
+    Peer(usize),
+}
 
 /// A peer event tagged with its origin peer's index (the per-peer pump).
 #[derive(Debug)]
@@ -275,8 +296,17 @@ impl Peer {
 
 /// The N-peer set: `peers[0]` = the sidecar, the rest = the user peers in
 /// the order the caller registered them (the architecture order; WP-1208's
-/// discovery registers them in scan order).
+/// discovery registers them in scan order). The in-process core extensions
+/// (WP-1210) sit in the `core` registry — FIRST in the architecture order,
+/// before the sidecar.
 pub struct BridgeRuntime {
+    /// The in-process core extensions (WP-1210, ADR 0006) — the
+    /// architecture order's first slot. The cli installs the loaded
+    /// registry via [`Self::set_core`] (its `CoreExtHost` needs the
+    /// runtime's `Arc<Core>` — the construction-order reason for the
+    /// placeholder swap); the construction argument is a placeholder
+    /// empty registry.
+    core: Mutex<Arc<CoreExtRegistry>>,
     peers: Vec<Arc<Peer>>,
     /// Collision diagnostics logged once per (tool name, losing path).
     collisions: Mutex<HashSet<(String, String)>>,
@@ -284,6 +314,10 @@ pub struct BridgeRuntime {
     ui_routes: Mutex<HashMap<String, usize>>,
     /// Pane id → origin peer (the TUI's pane_key goes back to the opener).
     pane_routes: Mutex<HashMap<String, usize>>,
+    /// Core-ext provider stream routes: stream id → event sender
+    /// (attached in [`Self::attach_stream`], consumed by the
+    /// `provider_stream` request, dropped in [`Self::detach_stream`]).
+    core_streams: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
     /// The session has started (the cli marks it at the startup
     /// `session_start` fan-out point, sidecar available or not). A peer
     /// whose `ready` arrives AFTER this got the late-handshake catch-up in
@@ -296,12 +330,17 @@ pub struct BridgeRuntime {
 impl BridgeRuntime {
     /// Build the runtime + start the per-peer event pumps.
     ///
-    /// `sidecar` = peer #0 (its `events_rx` from `BridgeClient::connect` /
-    /// `::dead`); `user_peers` = (client, events_rx, path) in the
-    /// architecture order (WP-1208 discovery = scan order: project → agent
-    /// → CLI, alphabetical within each dir). Returns (runtime, tagged
-    /// event stream, the sidecar's `ready` receiver).
+    /// `core` = a placeholder in-process core-extension registry (the cli
+    /// installs the loaded one via [`Self::set_core`] before the first
+    /// session event — the construction-order constraint is on the
+    /// `CoreExtHost`, not the runtime). `sidecar` = peer #0 (its
+    /// `events_rx` from `BridgeClient::connect` / `::dead`);
+    /// `user_peers` = (client, events_rx, path) in the architecture order
+    /// (WP-1208 discovery = scan order: project → agent → CLI,
+    /// alphabetical within each dir). Returns (runtime, tagged event
+    /// stream, the sidecar's `ready` receiver).
     pub fn new(
+        core: Arc<CoreExtRegistry>,
         sidecar: Arc<BridgeClient>,
         sidecar_events: mpsc::UnboundedReceiver<Value>,
         sidecar_path: String,
@@ -330,10 +369,12 @@ impl BridgeRuntime {
         drop(tx);
         (
             Self {
+                core: Mutex::new(core),
                 peers,
                 collisions: Mutex::new(HashSet::new()),
                 ui_routes: Mutex::new(HashMap::new()),
                 pane_routes: Mutex::new(HashMap::new()),
+                core_streams: Mutex::new(HashMap::new()),
                 session_started: AtomicBool::new(false),
             },
             events,
@@ -360,6 +401,55 @@ impl BridgeRuntime {
         let mut v = self.peers[0].events.lock().unwrap().clone();
         v.sort();
         v
+    }
+
+    /// The in-process core-extension registry (WP-1210) — the TUI pane-
+    /// key routing, the cli's startup logging and the `CoreExtHost` vtable
+    /// targets reach it through this.
+    pub fn core(&self) -> Arc<CoreExtRegistry> {
+        self.core.lock().unwrap().clone()
+    }
+
+    /// Install the loaded core-extension registry (the cli's startup
+    /// step, BEFORE the first session event — no decision, fan-out or
+    /// tool read observes the placeholder). The process-global vtable
+    /// slot is (re)installed by the load itself.
+    pub fn set_core(&self, core: Arc<CoreExtRegistry>) {
+        *self.core.lock().unwrap() = core;
+    }
+
+    /// One decision source in architecture order (the in-core slot first,
+    /// then the peers — the WP-1210 slot fill).
+    fn sources<'a>(&'a self) -> Vec<DecisionSource<'a>> {
+        let mut out: Vec<DecisionSource> = self
+            .core()
+            .extensions()
+            .into_iter()
+            .map(DecisionSource::Core)
+            .collect();
+        out.extend(self.peers.iter().map(|p| DecisionSource::Peer(p)));
+        out
+    }
+
+    /// One decision answer from ONE source; `None` = skipped (the core: a
+    /// faulted extension or no answer — the peer: not running or an error
+    /// answer, logged) and the protocol default applies.
+    async fn source_decision(
+        &self,
+        s: &DecisionSource<'_>,
+        ty: &str,
+        line: Value,
+    ) -> Option<Value> {
+        match s {
+            // In-process: the subscribed gate + the fault boundary are
+            // inside `CoreExt::decision` (a faulted extension is skipped
+            // for the rest of the session — its ADR 0006 half).
+            DecisionSource::Core(ext) => ext.decision(ty, &line),
+            DecisionSource::Peer(p) => {
+                p.note_state_change();
+                self.peer_decision(p, ty, line).await
+            }
+        }
     }
 
     /// The per-peer `ready` receiver (the cli's handshake wait).
@@ -491,16 +581,19 @@ impl BridgeRuntime {
         p.apply_providers_changed(ev);
     }
 
-    /// Any peer subscribed the event (the agent loop's send gate — no state
-    /// check: a degraded peer's own state gate drops the write and logs it,
-    /// exactly as the 1:1 client did).
+    /// Any source subscribed the event — a core extension (WP-1210) or a
+    /// peer (the agent loop's send gate — no state check: a degraded peer's
+    /// own state gate drops the write and logs it, exactly as the 1:1
+    /// client did; a faulted core extension's own calls are skipped).
     pub fn any_subscribed(&self, name: &str) -> bool {
-        self.peers.iter().any(|p| p.subscribed(name))
+        self.core().any_subscribed(name) || self.peers.iter().any(|p| p.subscribed(name))
     }
 
-    /// Fire-and-forget fan-out to the subscribed peers.
+    /// Fire-and-forget fan-out to the subscribed sources (the core
+    /// extensions first — the architecture order).
     pub fn fan_out(&self, line: Value) {
         let ty = line.get("type").and_then(Value::as_str).unwrap_or("");
+        self.core().fire_forget(ty, &line);
         for p in &self.peers {
             p.note_state_change();
             if p.subscribed(ty) {
@@ -512,13 +605,30 @@ impl BridgeRuntime {
         }
     }
 
-    /// The model-visible extension tool set: the peers' ACTIVE tools merged
-    /// in architecture order (sidecar → user peers), a name collision drops
-    /// the LATER source's tool + logs a diagnostic (once per collision).
-    /// Degraded/Stopped peers contribute nothing (their tools are dropped).
+    /// The model-visible extension tool set: the sources' ACTIVE tools
+    /// merged in architecture order (core extensions → sidecar → user
+    /// peers), a name collision drops the LATER source's tool + logs a
+    /// diagnostic (once per collision). A faulted core extension
+    /// contributes nothing (its tools are dropped for the session); a
+    /// Degraded/Stopped peer contributes nothing (its tools are dropped).
     pub fn model_tools(&self) -> Vec<Value> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut out = Vec::new();
+        for t in self.core().active_tools() {
+            let Some(name) = t.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if !seen.insert(name.to_string()) {
+                let key = (name.to_string(), "core-ext".to_string());
+                if self.collisions.lock().unwrap().insert(key) {
+                    crate::corelog::line(&format!(
+                        "[core] tool collision: '{name}' from a core extension dropped (an earlier source owns it)"
+                    ));
+                }
+                continue;
+            }
+            out.push(t);
+        }
         for p in &self.peers {
             p.note_state_change();
             if !p.running() {
@@ -549,32 +659,42 @@ impl BridgeRuntime {
         out
     }
 
-    /// True when the tool is registered by ANY peer, healthy or not (the
-    /// "was in the model's tool set, now dropped" check — the degraded
-    /// error result instead of a model-script abort).
+    /// True when the tool is registered by ANY source — a core extension
+    /// (WP-1210) or a peer, healthy or not (the "was in the model's tool
+    /// set, now dropped" check — the degraded error result instead of a
+    /// model-script abort).
     pub fn known_tool(&self, name: &str) -> bool {
-        self.peers.iter().any(|p| p.has_tool(name))
+        self.core().known_tool(name) || self.peers.iter().any(|p| p.has_tool(name))
     }
 
-    /// The peer that OWNS the tool (a running one; the architecture order).
-    pub fn tool_owner(&self, name: &str) -> Option<usize> {
-        self.peers
-            .iter()
-            .position(|p| p.running() && p.has_tool(name))
+    /// The source that OWNS the tool (a non-faulted core extension or a
+    /// running peer; the architecture order).
+    pub fn tool_owner(&self, name: &str) -> Option<Owner> {
+        self.core().tool_owner(name).map(Owner::Core).or_else(|| {
+            self.peers
+                .iter()
+                .position(|p| p.running() && p.has_tool(name))
+                .map(Owner::Peer)
+        })
     }
 
-    /// The peer that registered the provider model `provider/id`.
-    pub fn model_owner(&self, model: &Value) -> Option<usize> {
+    /// The source that registered the provider model `provider/id` (a
+    /// non-faulted core extension first, then the peers).
+    pub fn model_owner(&self, model: &Value) -> Option<Owner> {
         let key = Self::model_key(model);
-        self.peers
-            .iter()
-            .position(|p| p.running() && p.providers.lock().unwrap().contains_key(&key))
+        self.core().model_owner(model).map(Owner::Core).or_else(|| {
+            self.peers
+                .iter()
+                .position(|p| p.running() && p.providers.lock().unwrap().contains_key(&key))
+                .map(Owner::Peer)
+        })
     }
 
     /// The aggregated extension-registered provider models (architecture
-    /// order; first source wins a `provider/id` collision).
+    /// order — the core extensions first, then the peers; first source
+    /// wins a `provider/id` collision).
     pub fn ext_models(&self) -> std::collections::BTreeMap<String, Value> {
-        let mut out = std::collections::BTreeMap::new();
+        let mut out = self.core().ext_models();
         for p in &self.peers {
             for (k, v) in p.providers.lock().unwrap().iter() {
                 out.entry(k.clone()).or_insert(v.clone());
@@ -596,6 +716,17 @@ impl BridgeRuntime {
     pub fn flags(&self) -> Vec<Value> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut out = Vec::new();
+        // The core extensions' flags first (architecture order — the
+        // registry already resolved their internal collisions, so every
+        // name is fresh here).
+        for f in self.core().flags() {
+            let Some(name) = f.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if seen.insert(name.to_string()) {
+                out.push(f);
+            }
+        }
         for p in &self.peers {
             let flags = p.flags.lock().unwrap();
             for f in flags.iter() {
@@ -618,29 +749,126 @@ impl BridgeRuntime {
         out
     }
 
+    /// The aggregated extension-registered commands (name, description) in
+    /// architecture order — the core extensions first (registry name
+    /// order), then the peers (sidecar → user peers, each in its wire
+    /// order). A name collision: the EARLIER source wins, the later one is
+    /// dropped + logged once (the tool-collision rule's direction), same
+    /// as `flags`. No liveness filter (the `ready` catalog is the
+    /// registered state, like `flags`/`ext_models`). THE TUI-FACING READ
+    /// (the completeness-gap fix): the cli builds the TUI's slash-menu
+    /// `ext_commands` from this, so a core extension's commands reach the
+    /// TUI's consumer through the same path as a peer's (the dispatch —
+    /// `request` — already routed core extensions first).
+    pub fn commands(&self) -> Vec<(String, Option<String>)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        // The core extensions' commands first (architecture order — the
+        // registry already resolved their internal collisions, so every
+        // name is fresh here).
+        for (name, description) in self.core().commands() {
+            if seen.insert(name.clone()) {
+                out.push((name, description));
+            }
+        }
+        for p in &self.peers {
+            let commands = p.commands.lock().unwrap();
+            for (name, description) in commands.iter() {
+                if !seen.insert(name.clone()) {
+                    let key = (format!("command:{name}"), p.path.clone());
+                    if self.collisions.lock().unwrap().insert(key) {
+                        crate::corelog::line(&format!(
+                            "[core] command collision: '{name}' from {} dropped (an earlier source owns it)",
+                            p.path
+                        ));
+                    }
+                    continue;
+                }
+                out.push((name.clone(), Some(description.clone())));
+            }
+        }
+        out
+    }
+
+    /// The aggregated extension-registered shortcuts (lowercased key,
+    /// description) in architecture order — the core extensions first,
+    /// then the peers — with the same earlier-source-wins collision rule
+    /// as `commands`. THE TUI-FACING READ: the cli builds the TUI's
+    /// `ext_shortcuts` (the keybinding loop's dispatch surface) from this,
+    /// so a core extension's shortcuts reach the TUI's consumer through the
+    /// same path as a peer's.
+    pub fn shortcuts(&self) -> Vec<(String, Option<String>)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for (key, description) in self.core().shortcuts() {
+            if seen.insert(key.clone()) {
+                out.push((key, description));
+            }
+        }
+        for p in &self.peers {
+            let shortcuts = p.shortcuts.lock().unwrap();
+            for (key, entry) in shortcuts.iter() {
+                let description = entry
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if !seen.insert(key.clone()) {
+                    let key2 = (format!("shortcut:{key}"), p.path.clone());
+                    if self.collisions.lock().unwrap().insert(key2) {
+                        crate::corelog::line(&format!(
+                            "[core] shortcut collision: '{key}' from {} dropped (an earlier source owns it)",
+                            p.path
+                        ));
+                    }
+                    continue;
+                }
+                out.push((key.clone(), description));
+            }
+        }
+        out
+    }
+
     fn model_key(model: &Value) -> String {
         let p = model.get("provider").and_then(Value::as_str).unwrap_or("");
         let id = model.get("id").and_then(Value::as_str).unwrap_or("");
         format!("{p}/{id}")
     }
 
-    fn command_owner(&self, name: &str) -> Option<usize> {
-        self.peers
-            .iter()
-            .position(|p| p.running() && p.commands.lock().unwrap().iter().any(|(n, _)| n == name))
+    fn command_owner(&self, name: &str) -> Option<Owner> {
+        self.core()
+            .command_owner(name)
+            .map(Owner::Core)
+            .or_else(|| {
+                self.peers
+                    .iter()
+                    .position(|p| {
+                        p.running() && p.commands.lock().unwrap().iter().any(|(n, _)| n == name)
+                    })
+                    .map(Owner::Peer)
+            })
     }
 
-    fn shortcut_owner(&self, key: &str) -> Option<usize> {
+    fn shortcut_owner(&self, key: &str) -> Option<Owner> {
         let key = key.to_lowercase();
-        self.peers
-            .iter()
-            .position(|p| p.running() && p.shortcuts.lock().unwrap().iter().any(|(k, _)| k == &key))
+        self.core()
+            .shortcut_owner(&key)
+            .map(Owner::Core)
+            .or_else(|| {
+                self.peers
+                    .iter()
+                    .position(|p| {
+                        p.running() && p.shortcuts.lock().unwrap().iter().any(|(k, _)| k == &key)
+                    })
+                    .map(Owner::Peer)
+            })
     }
 
-    /// Req/resp command routed to the OWNING peer (the protocol's
-    /// `command` / `shortcut` / `extension_tool_call` / `provider_stream`);
-    /// no owner → the sidecar's typed error (identical wording) or
-    /// Unavailable for the provider stream.
+    /// Req/resp command routed to the OWNING source (the protocol's
+    /// `command` / `shortcut` / `extension_tool_call` / `provider_stream`):
+    /// a core extension runs IN-PROCESS (WP-1210 — its callbacks, the
+    /// vtable's host→extension side), a peer over the bridge; no owner →
+    /// the sidecar's typed error (identical wording) or Unavailable for
+    /// the provider stream.
     pub async fn request(&self, ty: &str, payload: Value) -> Decision {
         let owner = match ty {
             "command" => {
@@ -656,46 +884,126 @@ impl BridgeRuntime {
                     .unwrap_or(""),
             ),
             "provider_stream" => self.model_owner(payload.get("model").unwrap_or(&Value::Null)),
-            _ => Some(0),
+            _ => None,
         };
-        match owner {
-            Some(i) => {
-                let d = self.peers[i].client.request(ty, payload).await;
-                // A timed-out / failed request degrades the owning peer
-                // mid-call — observe the transition (one DEGRADED line).
-                self.peers[i].note_state_change();
-                d
+        match (ty, owner.as_ref()) {
+            ("command", Some(Owner::Core(ext))) => {
+                let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = payload.get("args").and_then(Value::as_str).unwrap_or("");
+                match ext.invoke_command(name, args) {
+                    Ok(data) => Decision::Response(envelope("command", &payload, &data, true)),
+                    Err(e) => Decision::Response(error_response("command", &payload, &e)),
+                }
             }
-            None => match ty {
-                "command" => Decision::Response(error_response(
-                    ty,
-                    &payload,
-                    &format!(
-                        "Unknown command: {}",
-                        payload.get("name").and_then(Value::as_str).unwrap_or("")
-                    ),
-                )),
-                "shortcut" => Decision::Response(error_response(
-                    ty,
-                    &payload,
-                    &format!(
-                        "No extension shortcut for key: {}",
-                        payload.get("key").and_then(Value::as_str).unwrap_or("")
-                    ),
-                )),
-                "extension_tool_call" => Decision::Response(error_response(
-                    ty,
-                    &payload,
-                    &format!(
-                        "Unknown extension tool: {}",
-                        payload
-                            .get("toolName")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                    ),
-                )),
-                _ => Decision::Unavailable,
-            },
+            ("shortcut", Some(Owner::Core(ext))) => {
+                let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                match ext.invoke_shortcut(key) {
+                    Ok(()) => {
+                        Decision::Response(envelope("shortcut", &payload, &Value::Null, true))
+                    }
+                    Err(e) => Decision::Response(error_response("shortcut", &payload, &e)),
+                }
+            }
+            ("extension_tool_call", Some(Owner::Core(ext))) => {
+                let name = payload
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let input = payload.get("input").cloned().unwrap_or_else(|| json!({}));
+                let result = ext.invoke_tool(name, &input);
+                match result.get("error").and_then(Value::as_str) {
+                    Some(e) => {
+                        Decision::Response(error_response("extension_tool_call", &payload, e))
+                    }
+                    None => {
+                        Decision::Response(envelope("extension_tool_call", &payload, &result, true))
+                    }
+                }
+            }
+            ("provider_stream", Some(Owner::Core(ext))) => {
+                let stream_id = payload
+                    .get("streamId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let model = payload.get("model").cloned().unwrap_or(Value::Null);
+                let messages = payload.get("messages").cloned().unwrap_or(Value::Null);
+                let options = payload.get("options").cloned().unwrap_or(Value::Null);
+                match ext.stream_open(&stream_id, &model, &messages, &options) {
+                    Ok(real_id) => {
+                        let tx = self.core_streams.lock().unwrap().remove(&stream_id);
+                        if let Some(tx) = tx {
+                            self.pump_core_stream(Arc::clone(ext), real_id.clone(), tx);
+                        }
+                        Decision::Response(envelope(
+                            "provider_stream",
+                            &payload,
+                            &json!({ "streamId": real_id }),
+                            true,
+                        ))
+                    }
+                    Err(e) => {
+                        self.core_streams.lock().unwrap().remove(&stream_id);
+                        Decision::Response(error_response("provider_stream", &payload, &e))
+                    }
+                }
+            }
+            _ => {
+                // Peer routing (unchanged): the owning peer for the four
+                // routed types, else the sidecar (peer #0) — a non-catalog
+                // `request` type goes to the sidecar as before.
+                let peer = match (ty, owner.as_ref()) {
+                    ("command", Some(Owner::Peer(i)))
+                    | ("shortcut", Some(Owner::Peer(i)))
+                    | ("extension_tool_call", Some(Owner::Peer(i)))
+                    | ("provider_stream", Some(Owner::Peer(i))) => Some(*i),
+                    ("command", None)
+                    | ("shortcut", None)
+                    | ("extension_tool_call", None)
+                    | ("provider_stream", None) => None,
+                    _ => Some(0),
+                };
+                match peer {
+                    Some(i) => {
+                        let d = self.peers[i].client.request(ty, payload).await;
+                        // A timed-out / failed request degrades the owning
+                        // peer mid-call — observe the transition (one
+                        // DEGRADED line).
+                        self.peers[i].note_state_change();
+                        d
+                    }
+                    None => match ty {
+                        "command" => Decision::Response(error_response(
+                            ty,
+                            &payload,
+                            &format!(
+                                "Unknown command: {}",
+                                payload.get("name").and_then(Value::as_str).unwrap_or("")
+                            ),
+                        )),
+                        "shortcut" => Decision::Response(error_response(
+                            ty,
+                            &payload,
+                            &format!(
+                                "No extension shortcut for key: {}",
+                                payload.get("key").and_then(Value::as_str).unwrap_or("")
+                            ),
+                        )),
+                        "extension_tool_call" => Decision::Response(error_response(
+                            ty,
+                            &payload,
+                            &format!(
+                                "Unknown extension tool: {}",
+                                payload
+                                    .get("toolName")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                            ),
+                        )),
+                        _ => Decision::Unavailable,
+                    },
+                }
+            }
         }
     }
 
@@ -718,16 +1026,6 @@ impl BridgeRuntime {
         self.ui_routes.lock().unwrap().insert(id.to_string(), peer);
     }
 
-    /// Route a dialog answer to its origin peer.
-    pub fn send_ui_response(&self, id: &str, response: Value) {
-        match self.ui_routes.lock().unwrap().remove(id) {
-            Some(peer) => self.send_to(peer, response),
-            None => crate::corelog::line(&format!(
-                "[core] ui response for unknown or closed dialog {id} dropped"
-            )),
-        }
-    }
-
     /// Register a pane's origin peer.
     pub fn note_pane(&self, id: &str, peer: usize) {
         self.pane_routes
@@ -741,39 +1039,103 @@ impl BridgeRuntime {
         self.pane_routes.lock().unwrap().remove(id);
     }
 
-    /// Route a `pane_key` to the pane's origin peer.
+    /// Route a `pane_key` to the pane's opener: a core extension (the
+    /// in-process pane — WP-1210) first, then the origin peer.
     pub fn send_pane_key(&self, key: Value) {
         let id = key.get("id").and_then(Value::as_str).unwrap_or("");
+        if let Some(ext) = self.core().pane_owner(id) {
+            let inner = key.get("key").cloned().unwrap_or(Value::Null);
+            ext.on_pane_key(id, &inner);
+            return;
+        }
         match self.pane_routes.lock().unwrap().get(id) {
             Some(&peer) => self.send_to(peer, key),
             None => crate::corelog::line(&format!("[core] pane_key for unknown pane {id} dropped")),
         }
     }
 
-    /// Route a `provider_stream` attachment to the model's owning peer.
-    /// Attach before sending the request (an early event cannot be dropped).
+    /// Route a dialog answer to its origin: a core-ext dialog (the host's
+    /// blocking `ui_request` — WP-1210) first, then the origin peer.
+    pub fn send_ui_response(&self, id: &str, response: Value) {
+        if self.core().host().ui_response(id, &response) {
+            return;
+        }
+        match self.ui_routes.lock().unwrap().remove(id) {
+            Some(peer) => self.send_to(peer, response),
+            None => crate::corelog::line(&format!(
+                "[core] ui response for unknown or closed dialog {id} dropped"
+            )),
+        }
+    }
+
+    /// Route a `provider_stream` attachment to the model's owning source.
+    /// Attach before sending the request (an early event cannot be
+    /// dropped). A core-ext model gets an in-process channel (the pump is
+    /// started by the request once the stream is opened); a peer model
+    /// gets the peer client's stream route.
     pub fn attach_stream(
         &self,
         stream_id: &str,
         model: &Value,
     ) -> Option<mpsc::UnboundedReceiver<Value>> {
-        let i = self.model_owner(model)?;
-        Some(self.peers[i].client.attach_stream(stream_id))
+        match self.model_owner(model)? {
+            Owner::Peer(i) => Some(self.peers[i].client.attach_stream(stream_id)),
+            Owner::Core(_) => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                self.core_streams
+                    .lock()
+                    .unwrap()
+                    .insert(stream_id.to_string(), tx);
+                Some(rx)
+            }
+        }
     }
 
-    /// Drop the stream route (idempotent on every peer).
+    /// Drop the stream route (idempotent on every peer; the core-ext
+    /// pump ends on its terminal event).
     pub fn detach_stream(&self, stream_id: &str) {
+        self.core_streams.lock().unwrap().remove(stream_id);
         for p in &self.peers {
             p.client.detach_stream(stream_id);
         }
     }
 
-    /// Blocking decision combined across the peers in architecture order
-    /// (the in-core slot is first and empty until WP-1210): the first
-    /// `block` wins, the other results are combined in order. A
-    /// Degraded/Stopped peer is skipped (protocol default). The response is
-    /// the combined `data` in the wire's response shape; `Unavailable` when
-    /// no peer answered (all skipped).
+    /// The core-ext provider stream pump: the blocking `stream_next` poll
+    /// on a blocking thread (the extension's poll blocks per event — a
+    /// provider-plugin-ABI `stream_next`), forwarding events to the
+    /// attached channel in the wire shape `{"event": …}`. The extension
+    /// always ends the stream with a terminal `done`/`error` event (or
+    /// faults — the poll then returns `None`), so the pump always exits
+    /// and closes the stream.
+    fn pump_core_stream(
+        &self,
+        ext: Arc<CoreExt>,
+        real_id: String,
+        tx: mpsc::UnboundedSender<Value>,
+    ) {
+        tokio::task::spawn_blocking(move || {
+            while let Some(ev) = ext.stream_next(&real_id) {
+                if tx.send(json!({ "event": ev })).is_err() {
+                    break;
+                }
+                if matches!(
+                    ev.get("type").and_then(Value::as_str),
+                    Some("done") | Some("error")
+                ) {
+                    break;
+                }
+            }
+            ext.stream_close(&real_id);
+        });
+    }
+
+    /// Blocking decision combined across the sources in architecture order
+    /// (the in-core slot FIRST — the core extensions, then the peers —
+    /// the WP-1210 slot fill): the first `block` wins, the other results
+    /// are combined in order. A faulted core extension is skipped (its
+    /// ADR 0006 half); a Degraded/Stopped peer is skipped (protocol
+    /// default). The response is the combined `data` in the wire's response
+    /// shape; `Unavailable` when no source answered (all skipped).
     pub async fn decision(&self, ty: &str, payload: Value) -> Decision {
         match ty {
             "tool_call" => self.decision_tool_call(payload).await,
@@ -785,9 +1147,15 @@ impl BridgeRuntime {
             "user_bash" | "session_before_compact" => {
                 self.decision_first_non_null(ty, payload).await
             }
-            // Not a catalog decision event: single round-trip to the first
-            // running peer (sidecar when alive).
+            // Not a catalog decision event: the in-core slot first (a core
+            // extension subscribed the event answers it), then a single
+            // round-trip to the first running peer (sidecar when alive).
             other => {
+                for ext in self.core().extensions() {
+                    if let Some(d) = ext.decision(other, &payload) {
+                        return Decision::Response(envelope(other, &payload, &d, true));
+                    }
+                }
                 let Some(i) = self.peers.iter().position(|p| p.running()) else {
                     return Decision::Unavailable;
                 };
@@ -826,25 +1194,25 @@ impl BridgeRuntime {
         outcome
     }
 
-    /// `tool_call`: thread the FINAL input through the peers in order; the
-    /// first `block` wins (short-circuit — the later peers are not asked),
-    /// the non-blocking results' input mutations chain (each peer sees the
-    /// previous peer's final input).
+    /// `tool_call`: thread the FINAL input through the sources in order
+    /// (core extensions first); the first `block` wins (short-circuit —
+    /// the later sources are not asked), the non-blocking results' input
+    /// mutations chain (each source sees the previous source's final
+    /// input).
     async fn decision_tool_call(&self, payload: Value) -> Decision {
         let mut input = payload
             .pointer("/event/input")
             .cloned()
             .unwrap_or(Value::Null);
         let mut answers: Vec<Value> = Vec::new();
-        for p in &self.peers {
-            p.note_state_change();
+        for s in self.sources() {
             let mut line = payload.clone();
             if let Some(e) = line.get_mut("event") {
                 e["input"] = input.clone();
             }
-            if let Some(data) = self.peer_decision(p, "tool_call", line).await {
+            if let Some(data) = self.source_decision(&s, "tool_call", line).await {
                 if data.pointer("/result/block").and_then(Value::as_bool) == Some(true) {
-                    // First block wins: the later peers are not asked.
+                    // First block wins: the later sources are not asked.
                     return Decision::Response(envelope("tool_call", &payload, &data, true));
                 }
                 if let Some(next) = data.get("input").filter(|v| v.is_object()) {
@@ -891,22 +1259,21 @@ impl BridgeRuntime {
         })
     }
 
-    /// `context_with_system`: thread the conversation (each peer sees the
-    /// previous peer's returned array); the final array is the combined
-    /// result, null when no peer returned one.
+    /// `context_with_system`: thread the conversation (each source sees the
+    /// previous source's returned array); the final array is the combined
+    /// result, null when no source returned one.
     async fn decision_context(&self, payload: Value) -> Decision {
         let mut convo = payload
             .pointer("/event/messages")
             .cloned()
             .unwrap_or(Value::Null);
         let mut answers: Vec<Value> = Vec::new();
-        for p in &self.peers {
-            p.note_state_change();
+        for s in self.sources() {
             let mut line = payload.clone();
             if let Some(e) = line.get_mut("event") {
                 e["messages"] = convo.clone();
             }
-            if let Some(data) = self.peer_decision(p, "context_with_system", line).await {
+            if let Some(data) = self.source_decision(&s, "context_with_system", line).await {
                 if data.is_array() {
                     convo = data.clone();
                 }
@@ -942,16 +1309,15 @@ impl BridgeRuntime {
             .unwrap_or(Value::Null);
         let mut transformed = false;
         let mut answers: Vec<Value> = Vec::new();
-        for p in &self.peers {
-            p.note_state_change();
+        for s in self.sources() {
             let mut line = payload.clone();
             if let Some(e) = line.get_mut("event") {
                 e["text"] = text.clone();
             }
-            if let Some(data) = self.peer_decision(p, "input", line).await {
+            if let Some(data) = self.source_decision(&s, "input", line).await {
                 match data.get("action").and_then(Value::as_str) {
                     Some("handled") => {
-                        // First handled wins: the later peers are not asked.
+                        // First handled wins: the later sources are not asked.
                         answers.push(data);
                         break;
                     }
@@ -996,13 +1362,12 @@ impl BridgeRuntime {
             .map(str::to_string);
         let mut messages: Vec<Value> = Vec::new();
         let mut answers: Vec<Value> = Vec::new();
-        for p in &self.peers {
-            p.note_state_change();
+        for s in self.sources() {
             let mut line = payload.clone();
             if let Some(sp) = &prompt {
                 line["systemPrompt"] = json!(sp);
             }
-            if let Some(data) = self.peer_decision(p, "before_agent_start", line).await {
+            if let Some(data) = self.source_decision(&s, "before_agent_start", line).await {
                 if let Some(ms) = data.get("messages").and_then(Value::as_array) {
                     messages.extend(ms.iter().cloned());
                 }
@@ -1048,13 +1413,13 @@ impl BridgeRuntime {
         })
     }
 
-    /// Run the same line against every running peer in order, collecting
-    /// the successful `data` answers (skipped peers contribute nothing).
+    /// Run the same line against every source in architecture order
+    /// (core extensions first), collecting the successful `data` answers
+    /// (skipped sources contribute nothing).
     async fn collect_answers(&self, ty: &str, payload: Value) -> Vec<Value> {
         let mut answers = Vec::new();
-        for p in &self.peers {
-            p.note_state_change();
-            if let Some(data) = self.peer_decision(p, ty, payload.clone()).await {
+        for s in self.sources() {
+            if let Some(data) = self.source_decision(&s, ty, payload.clone()).await {
                 answers.push(data);
             }
         }
@@ -1136,6 +1501,11 @@ impl BridgeRuntime {
     /// sidecar only); a user peer still running after its wait is killed
     /// (no respawn).
     pub async fn shutdown(&self, fail: &Mutex<Option<String>>) {
+        // The in-core extensions first (architecture order): their
+        // `session_shutdown` handlers run before the sidecar's, then their
+        // `shutdown` callbacks (the ADR 0006 clean-teardown half —
+        // in-process, no process to wait for).
+        self.core().shutdown();
         for (i, p) in self.peers.iter().enumerate() {
             // The run is ending: a mid-run death that no earlier call site
             // observed still gets its one DEGRADED line here (the diagnostic
@@ -1237,12 +1607,23 @@ mod tests {
     use super::*;
     use std::process::Stdio;
 
-    /// Serializes the in-crate tests that route `corelog` to a file (the
-    /// sink is process-global; only one test may own it at a time). Other
-    /// tests' lines may still land in the file — the per-peer needles are
-    /// unique names, so they are filtered out by the counts. (A `tokio`
-    /// mutex: the guard is held across the test's await points.)
-    static CORELOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// An empty in-process registry (the tests exercise the PEER paths;
+    /// the core-ext paths have their own integration tests —
+    /// `tests/core_ext.rs`).
+    fn test_core() -> Arc<CoreExtRegistry> {
+        struct NullHost;
+        impl pi_ext::host::CoreHost for NullHost {
+            fn register_mcp_server(
+                &self,
+                _ext: &str,
+                _name: &str,
+                _cfg: &Value,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        CoreExtRegistry::empty(Box::new(NullHost))
+    }
 
     /// Count the per-peer DEGRADED diagnostic lines for one peer's path in
     /// a captured `corelog` file (bug #4: the diagnostic must be total —
@@ -1367,6 +1748,7 @@ mod tests {
             spawn_fake_peer(manifest, &tmp, "beta", Some("beta_tool"), &["--touch"]).await;
 
         let (rt, events, sidecar_ready_rx) = BridgeRuntime::new(
+            test_core(),
             Arc::new(c0),
             ev0,
             "sidecar".into(),
@@ -1531,6 +1913,7 @@ mod tests {
         let (c2, ev2, p2) =
             spawn_fake_peer(manifest, &tmp, "beta", Some("shared"), &["--touch"]).await;
         let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            test_core(),
             Arc::new(dead),
             ev,
             "sidecar".into(),
@@ -1617,7 +2000,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("spawning dying sidecar: {e}"));
         let (c0, ev0) = BridgeClient::connect(child, tx, rx);
         let (rt, events, _sidecar_ready) =
-            BridgeRuntime::new(Arc::new(c0), ev0, "sidecar".into(), Vec::new());
+            BridgeRuntime::new(test_core(), Arc::new(c0), ev0, "sidecar".into(), Vec::new());
         let rt = Arc::new(rt);
         drive(rt.clone(), events);
 
@@ -1699,6 +2082,7 @@ mod tests {
         )
         .await;
         let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            test_core(),
             Arc::new(dead),
             ev,
             "sidecar".into(),
@@ -1770,6 +2154,7 @@ mod tests {
         let (c3, ev3, p3) =
             spawn_fake_peer(manifest, &tmp, "innoop", None, &["--events", "input"]).await;
         let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            test_core(),
             Arc::new(dead),
             ev,
             "sidecar".into(),
@@ -1842,6 +2227,7 @@ mod tests {
         )
         .await;
         let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            test_core(),
             Arc::new(dead),
             ev,
             "sidecar".into(),
@@ -1918,7 +2304,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("spawning sidecar: {e}"));
         let (c0, ev0) = BridgeClient::connect(child, tx, rx);
         let (rt, events, sidecar_ready_rx) =
-            BridgeRuntime::new(Arc::new(c0), ev0, "sidecar".into(), Vec::new());
+            BridgeRuntime::new(test_core(), Arc::new(c0), ev0, "sidecar".into(), Vec::new());
         let rt = Arc::new(rt);
         drive(rt.clone(), events);
         let resp = rt
@@ -2010,8 +2396,13 @@ mod tests {
             ],
         )
         .await;
-        let (rt, events, _sidecar_ready) =
-            BridgeRuntime::new(Arc::new(dead), ev, "sidecar".into(), vec![(c1, ev1, p1)]);
+        let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            test_core(),
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            vec![(c1, ev1, p1)],
+        );
         let rt = Arc::new(rt);
         drive(rt.clone(), events);
 
@@ -2088,7 +2479,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let _guard = CORELOG_LOCK.lock().await;
+        let _guard = crate::corelog::SINK_LOCK.lock().await;
         let log_path = tmp.join("corelog.txt");
         crate::corelog::set_log_file(&log_path);
 
@@ -2096,6 +2487,7 @@ mod tests {
         let (c1, ev1, p1) = spawn_fake_peer(manifest, &tmp, "degr-alpha", None, &[]).await;
         let (c2, ev2, p2) = spawn_fake_peer(manifest, &tmp, "degr-beta", None, &[]).await;
         let (rt, events, _sidecar_ready) = BridgeRuntime::new(
+            test_core(),
             Arc::new(dead),
             ev,
             "sidecar".into(),
@@ -2144,6 +2536,419 @@ mod tests {
 
         crate::corelog::reset();
         drop(_guard);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Serializes the tests that `dlopen` a core-ext stub cdylib: the
+    /// process-global vtable slot (`install_active`) is clobbered by a
+    /// CONCURRENT `CoreExtRegistry::load` mid-init (the in-flight
+    /// extension's registrations would resolve against the other
+    /// registry and be dropped — the L23 flake). The guard is a `std`
+    /// mutex held over the synchronous compile+load only (never across
+    /// an await).
+    static COREEXT_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The core-ext stub cdylib source (raw ABI, std only — the pi-ext
+    /// host-test pattern): registers ONE command (`corecmd`) and ONE
+    /// shortcut (`Ctrl+Shift+K`) — no tools, no callbacks (the test pins
+    /// the TUI-facing visibility, not the round-trips).
+    const TUI_STUB: &str = r#"
+use std::ffi::c_void;
+
+#[repr(C)]
+struct Api {
+    abi_version: u32,
+    initial_ctx: *const u8,
+    register_tool: extern "C" fn(*mut c_void, *const u8),
+    on: extern "C" fn(*mut c_void, *const u8),
+    register_command: extern "C" fn(*mut c_void, *const u8),
+    register_shortcut: extern "C" fn(*mut c_void, *const u8),
+    register_flag: extern "C" fn(*mut c_void, *const u8),
+    register_provider: extern "C" fn(*mut c_void, *const u8),
+    register_mcp_server: extern "C" fn(*mut c_void, *const u8, *const u8) -> *const u8,
+    install_callbacks: extern "C" fn(*mut c_void, *const c_void),
+    get_flag: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    ui_request: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    send_user_message: extern "C" fn(*mut c_void, *const u8),
+    append_entry: extern "C" fn(*mut c_void, *const u8, *const u8),
+    set_session_name: extern "C" fn(*mut c_void, *const u8),
+    set_model: extern "C" fn(*mut c_void, *const u8) -> i32,
+    set_thinking_level: extern "C" fn(*mut c_void, *const u8),
+    execute_tool: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    exec: extern "C" fn(*mut c_void, *const u8) -> *const u8,
+    set_active_tools: extern "C" fn(*mut c_void, *const u8),
+    pane_update: extern "C" fn(*mut c_void, *const u8, *const u8),
+    pane_close: extern "C" fn(*mut c_void, *const u8),
+}
+
+static CMD: &[u8] = b"{\"name\":\"corecmd\",\"description\":\"core-ext command\"}\0";
+static SC: &[u8] = b"{\"key\":\"Ctrl+Shift+K\",\"description\":\"core-ext shortcut\"}\0";
+
+#[no_mangle]
+pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
+    if api.is_null() { return 1; }
+    if (*api).abi_version != 1 { return 1; }
+    let u = CMD as *const [u8] as *mut c_void;
+    ((*api).register_command)(u, CMD.as_ptr() as *const u8);
+    ((*api).register_shortcut)(u, SC.as_ptr() as *const u8);
+    0
+}
+"#;
+
+    /// WP-1210 completeness gap 1: a core extension's command + shortcut are
+    /// visible to the TUI's consumers — the SAME functions the TUI calls
+    /// (the slash menu built from `ext_commands`, the dispatch name check,
+    /// the shortcut key loop) — fed by the runtime's architecture-order
+    /// aggregations (`commands()`/`shortcuts()`): core extension FIRST,
+    /// then the sidecar, then the user peers; a name collision: the earlier
+    /// source wins (the user peer's duplicate `peercmd` is dropped).
+    #[tokio::test]
+    async fn core_ext_command_and_shortcut_reach_the_tui_consumers() {
+        use crate::tui::commands::Command as TuiCommand;
+        use crate::tui::{TuiAction, TuiApp};
+        use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
+        use sha2::{Digest, Sha256};
+
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1210-tui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. A REAL core-ext stub cdylib (rustc raw ABI, the pi-ext
+        //    host-test pattern) in the packed layout, manifest-verified and
+        //    dlopened through `CoreExtRegistry::load` (serialized on
+        //    `COREEXT_LOAD_LOCK` — the process-global vtable slot).
+        let _load_guard = COREEXT_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp.join("core-ext");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_ext = if cfg!(windows) {
+            "dll"
+        } else if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let lib = dir.join(format!("libpi-ext-tuistub.{lib_ext}"));
+        std::fs::write(dir.join("tuistub.rs"), TUI_STUB).unwrap();
+        let st = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--crate-type", "cdylib", "-O", "-o"])
+            .arg(&lib)
+            .arg(dir.join("tuistub.rs"))
+            .output()
+            .expect("running rustc");
+        assert!(
+            st.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let mut h = Sha256::new();
+        h.update(std::fs::read(&lib).unwrap());
+        let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({ "extensions": [{ "name": "tuistub", "apiVersion": 1, "sha256": sha }] })
+                .to_string(),
+        )
+        .unwrap();
+        struct NullHost;
+        impl pi_ext::host::CoreHost for NullHost {
+            fn register_mcp_server(&self, _e: &str, _n: &str, _c: &Value) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let (core_reg, report) = CoreExtRegistry::load(
+            &dir,
+            Box::new(NullHost),
+            &json!({ "mode": "headless", "cwd": "/tmp" }),
+        );
+        assert_eq!(core_reg.extensions().len(), 1, "{report:?}");
+        drop(_load_guard);
+
+        // 2. The runtime: the stub registry as the core slot + a fake
+        //    sidecar (its own command + shortcut, the key in mixed case —
+        //    the lowercasing is the peer's) + a fake user peer (its own +
+        //    a duplicate of the sidecar's `peercmd` — the collision).
+        let (c0, ev0, _p0) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "sidecar",
+            None,
+            &["--command", "peercmd", "--shortcut", "Ctrl+Shift+P"],
+        )
+        .await;
+        let (c1, ev1, p1) = spawn_fake_peer(
+            manifest,
+            &tmp,
+            "user",
+            None,
+            &[
+                "--command",
+                "usercmd",
+                "--command",
+                "peercmd",
+                "--shortcut",
+                "ctrl+shift+m",
+            ],
+        )
+        .await;
+        let (rt, events, sidecar_ready) = BridgeRuntime::new(
+            core_reg,
+            c0,
+            ev0,
+            "sidecar".into(),
+            vec![(c1.clone(), ev1, p1)],
+        );
+        let rt = Arc::new(rt);
+        drive(rt.clone(), events);
+        let resp = rt
+            .sidecar_client()
+            .request_init("init", init_payload())
+            .await;
+        assert!(
+            matches!(resp, Decision::Response(r) if r.get("success") == Some(&json!(true))),
+            "sidecar init failed"
+        );
+        tokio::join!(
+            async {
+                tokio::time::timeout(Duration::from_secs(15), sidecar_ready)
+                    .await
+                    .expect("sidecar ready timed out")
+                    .expect("sidecar ready channel closed");
+            },
+            async { init_peer(&rt, 1).await },
+        );
+
+        // 3. THE PIN — the runtime reads the cli feeds the TUI:
+        // architecture order (core ext → sidecar → user peer), the user
+        // peer's duplicate `peercmd` dropped (the earlier source wins).
+        let cmds = rt.commands();
+        assert_eq!(
+            cmds.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["corecmd", "peercmd", "usercmd"],
+            "architecture order, collision dropped"
+        );
+        let scs = rt.shortcuts();
+        assert_eq!(
+            scs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["ctrl+shift+k", "ctrl+shift+p", "ctrl+shift+m"],
+            "architecture order, keys lowercased"
+        );
+
+        // 4. The TUI consumer, fed EXACTLY as the cli feeds it (`with_*` +
+        //    the same mapping) — the same functions the TUI calls:
+        let mut app = TuiApp::new("m", "cwd", "s")
+            .with_shortcuts(
+                scs.into_iter()
+                    .map(|(k, d)| (k, d.unwrap_or_default()))
+                    .collect(),
+            )
+            .with_commands(
+                cmds.into_iter()
+                    .map(|(n, d)| TuiCommand {
+                        name: n,
+                        description: d.unwrap_or_default(),
+                        argument_hint: None,
+                        source: crate::tui::commands::Source::Extension,
+                    })
+                    .collect(),
+                vec![],
+            );
+        // The slash menu lists all three, the core extension's FIRST:
+        app.handle_key(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+        )));
+        let names: Vec<&str> = app
+            .slash
+            .as_ref()
+            .expect("menu open on /")
+            .0
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let pos = |n: &str| {
+            names
+                .iter()
+                .position(|x| *x == n)
+                .unwrap_or_else(|| panic!("menu {names:?} missing {n}"))
+        };
+        assert!(
+            pos("corecmd") < pos("peercmd") && pos("peercmd") < pos("usercmd"),
+            "core-ext first, then sidecar, then user peer: {names:?}"
+        );
+        // Dispatch: `/corecmd` — the TUI's name check accepts it and the
+        // action goes over the bridge path (the core routes it in-process).
+        // The input already holds the menu-opening `/`, so type the rest.
+        for c in "corecmd".chars() {
+            app.handle_key(TermEvent::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        }
+        let enter = || TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = app.handle_key(enter()); // first Enter completes the open menu
+        let action = app.handle_key(enter()); // the second submits
+        assert_eq!(
+            action,
+            Some(TuiAction::BridgeCommand {
+                name: "corecmd".into(),
+                args: "".into()
+            })
+        );
+        // The shortcut loop: the core extension's key (lowercased) dispatches
+        // before any built-in binding and consumes the key.
+        let action = app.handle_key(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('k'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )));
+        assert_eq!(
+            action,
+            Some(TuiAction::BridgeShortcut {
+                key: "ctrl+shift+k".into()
+            })
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The WP-1210 bug fix 1 stub: registers ONE provider model
+    /// (`stubprov/m1` — with `api`, so the picker merge's `Model`
+    /// parse keeps it) and nothing else.
+    const MODEL_STUB: &str = r#"
+use std::ffi::c_void;
+
+#[repr(C)]
+struct Api {
+    abi_version: u32,
+    initial_ctx: *const u8,
+    register_tool: extern "C" fn(*mut c_void, *const u8),
+    on: extern "C" fn(*mut c_void, *const u8),
+    register_command: extern "C" fn(*mut c_void, *const u8),
+    register_shortcut: extern "C" fn(*mut c_void, *const u8),
+    register_flag: extern "C" fn(*mut c_void, *const u8),
+    register_provider: extern "C" fn(*mut c_void, *const u8),
+}
+
+static PROV: &[u8] = b"{\"name\":\"stubprov\",\"models\":[{\"provider\":\"stubprov\",\"id\":\"m1\",\"api\":\"openai\"}]}\0";
+static MARK: u8 = 0;
+
+#[no_mangle]
+pub unsafe extern "C" fn pi_ext_core_init_v1(api: *const Api) -> i32 {
+    if api.is_null() { return 1; }
+    if (*api).abi_version != 1 { return 1; }
+    ((*api).register_provider)(&MARK as *const u8 as *mut c_void, PROV.as_ptr() as *const u8);
+    0
+}
+"#;
+
+    /// WP-1210 bug fix 1: a core extension's REGISTERED PROVIDER MODEL
+    /// reaches the TUI model picker — the SAME seam the TUI uses: the
+    /// cli merges the runtime's `ext_models()` aggregation (the
+    /// architecture-order read over the INSTALLED core registry) into
+    /// the picker's `extra_models` AFTER `load_core_exts`/`set_core`, and
+    /// the TUI is constructed after that. Before the fix the merge ran
+    /// BEFORE `set_core` (the placeholder's empty core slot) — a core-ext
+    /// model never appeared in the picker.
+    #[tokio::test]
+    async fn core_ext_provider_model_reaches_the_model_picker() {
+        use crate::tui::TuiApp;
+        use sha2::{Digest, Sha256};
+
+        let tmp = std::env::temp_dir().join(format!("pi-rust-wp1210-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. A REAL core-ext stub cdylib registering one provider model
+        //    (rustc raw ABI, the pi-ext host-test pattern), manifest-
+        //    verified + dlopened through `CoreExtRegistry::load`.
+        let _load_guard = COREEXT_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp.join("core-ext");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_ext = if cfg!(windows) {
+            "dll"
+        } else if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let lib = dir.join(format!("libpi-ext-modelstub.{lib_ext}"));
+        std::fs::write(dir.join("modelstub.rs"), MODEL_STUB).unwrap();
+        let st = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--crate-type", "cdylib", "-O", "-o"])
+            .arg(&lib)
+            .arg(dir.join("modelstub.rs"))
+            .output()
+            .expect("running rustc");
+        assert!(
+            st.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let mut h = Sha256::new();
+        h.update(std::fs::read(&lib).unwrap());
+        let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({ "extensions": [{ "name": "modelstub", "apiVersion": 1, "sha256": sha }] })
+                .to_string(),
+        )
+        .unwrap();
+        struct NullHost;
+        impl pi_ext::host::CoreHost for NullHost {
+            fn register_mcp_server(&self, _e: &str, _n: &str, _c: &Value) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let (core_reg, report) = CoreExtRegistry::load(
+            &dir,
+            Box::new(NullHost),
+            &json!({ "mode": "headless", "cwd": "/tmp" }),
+        );
+        assert_eq!(core_reg.extensions().len(), 1, "{report:?}");
+        drop(_load_guard);
+
+        // 2. The runtime as the cli has it at load time: the placeholder
+        //    core slot + a dead sidecar (no peer work here).
+        let (dead, ev) = BridgeClient::dead();
+        let (rt, _events, _sidecar_ready) = BridgeRuntime::new(
+            test_core(),
+            Arc::new(dead),
+            ev,
+            "sidecar".into(),
+            Vec::new(),
+        );
+        let rt = Arc::new(rt);
+        // The cli's startup step (AFTER the load): install the registry.
+        rt.set_core(core_reg);
+
+        // 3. THE PIN — the picker merge the cli now runs AFTER `set_core`
+        //    (the same expression the cli uses):
+        let mut extra_models: Vec<crate::registry::Model> = Vec::new();
+        extra_models.extend(
+            rt.ext_models()
+                .values()
+                .filter_map(|m| serde_json::from_value::<crate::registry::Model>(m.clone()).ok()),
+        );
+        assert!(
+            extra_models
+                .iter()
+                .any(|m| m.provider == "stubprov" && m.id == "m1"),
+            "the core-ext model must be in the merged extra models: {extra_models:?}"
+        );
+        // …and the picker surface the TUI renders: the model shows up in
+        // the picker items (`provider/model` labels).
+        let mut app = TuiApp::new("m", "cwd", "s").with_extra_models(extra_models);
+        app.open_model_picker();
+        let items = app
+            .picker
+            .as_ref()
+            .expect("the picker must be open")
+            .items
+            .clone();
+        assert!(
+            items.iter().any(|i| i.value == "stubprov/m1"),
+            "the picker must list the core-ext model: {:?}",
+            items.iter().map(|i| i.value.as_str()).collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,6 +1,6 @@
 # WP-1210 — Core-extension loading in the core
 
-**Milestone:** M12 · **Story:** E1S3 · **Size:** M · **Status:** open · **Depends on:** WP-1206, WP-1209
+**Milestone:** M12 · **Story:** E1S3 · **Size:** M · **Status:** done — PR #197 (stack #192, stacked on the WP-1209 branch), CI 7/7 green (run 46300932318) · **Depends on:** WP-1206, WP-1209
 
 ## Goal
 Wire in-process core extensions into the real core
