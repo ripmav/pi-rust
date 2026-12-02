@@ -146,10 +146,17 @@ flowchart LR
 - **Payloads cross as JSON** — the same wire types the bridge uses (one
   source of truth in `pi-ext`, ADR 0003): the in-process transport replaces
   stdio with function pointers, nothing else. Decision handlers return
-  `result_json` (or null); fire-and-forget handlers return nothing.
+  `result` (or null); fire-and-forget handlers return nothing.
+  The full contract (structs, payload shapes, ownership, error and fault
+  conventions) is [core-extension-abi.md](core-extension-abi.md).
 - **Fault boundary:** every core→extension call is wrapped in
-  `catch_unwind`; a faulted extension is marked, skipped for the rest of the
-  session and logged (memory faults are not catchable — accepted per ADR 0006;
+  `catch_unwind` on **both** sides — the trampoline catches inside the
+  cdylib (a panic unwinding across the DSO boundary is a *foreign
+  exception* the host's Rust runtime cannot catch — it would abort), and
+  the host wraps the call as the ADR safety-net backstop. A faulted
+  extension is marked (extension flag + host marker via the
+  `extension faulted` error prefix), skipped for the rest of the session
+  and logged (memory faults are not catchable — accepted per ADR 0006;
   CI dlopen test + full suite gate these libraries instead).
 
 ### User Rust extensions (subprocess, ADR 0001)

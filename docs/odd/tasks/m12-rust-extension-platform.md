@@ -213,3 +213,189 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   (`resolve_shortcuts_dedupes_lowercased_keys`,
   `dialog_timeout_releases_its_entry`); `init_kb` now pins the
   MCP-forward-before-init-response wire order.
+- **L11** (2026-11-28): WP-1206 delivered — PR #193
+  (`feat/wp-1206-pi-ext-core-target`, stack #192 on #191): the
+  cdylib target for core extensions (ADR 0006) — `pi_ext::core` with
+  the `pi_ext_core_init_v1` entry, `PI_EXT_CORE_API_VERSION = 1`
+  (mismatch → clean init failure, never a crash), the fixed C
+  `PiCoreApi` vtable mirroring the bridge command surface +
+  `PiCoreExtCallbacks` (installed by the extension), JSON payloads
+  across the boundary (the WP-1202 wire types), extension state
+  behind the opaque `user_data` pointer (one process-wide state per
+  cdylib — `user_data` is the state pointer itself, echoed by the host
+  and identity-checked on every callback; a second init fails until
+  `shutdown` releases the state), a private multi-thread tokio runtime
+  for blocking handler work. The shared dispatch core
+  (`pi_ext::dispatch` — events/commands/shortcuts/tools, provider
+  lookup) is now bound to **both** transports (stdio v6 and vtable —
+  one set of dispatch semantics, no drift); small additive changes:
+  `ProviderStreamFn` is `Arc<dyn …>`, `ExtensionTransport` gains a
+  `cli_flag` hook (the core transport answers flags from the vtable
+  `get_flag`, the process transport from argv), `PaneDescriptor`
+  serializes (the `pane_update` payload). **Fault boundary (ADR
+  0006), both sides:** the trampolines are plain `C`-ABI and catch
+  `catch_unwind` *inside the cdylib* — a panic unwinding across the
+  DSO boundary is a *foreign exception* the host's Rust runtime
+  cannot catch (it would abort), so the extension side is the
+  reliable half: a caught panic marks the extension faulted (state
+  flag + `extension_error` log), the call returns the
+  `extension faulted` error (`pi_ext::core::FAULT_MARKER`), and a
+  faulted extension refuses every further call; the host mirrors it
+  with its own `catch_unwind` backstop + the marker (skipped for the
+  rest of the session); panicking provider stream producers surface
+  as a typed terminal `Error` event (provider-plugin pattern).
+  Example cdylib `pi-ext-core-example` (tools, commands, decision
+  event, dialogs, flag, shortcut, provider, MCP forward, panicking
+  command) + the `dlopen` test host (the ADR 0006 CI gate): ready
+  catalog, init-time vtable calls, tool/command round-trips,
+  decision + F&F events, provider streams, the fault boundary, host
+  skip, shutdown + re-init, version mismatch. Contract doc
+  `docs/core-extension-abi.md` (structs, payload shapes, ownership,
+  error/fault conventions, lifecycle) + `docs/architecture.md`
+  fault-boundary section corrected + test matrix
+  (`docs/tests/pi-ext-core-host.md`). E1S2 at 6/6 — the `pi-ext`
+  crate now supports **both** extension targets; E1S2 done, next:
+  WP-1207 (Phase 2 — the N-peer runtime in the core).
+- **L12** (2026-11-28): PR #193 completeness-review gap fixes
+  (WP-1206, same branch — the completeness review: code delivered and
+  green, but `docs/core-extension-abi.md` misdescribed the shipped C
+  ABI in layout-critical ways; docs + test matrix only, no code
+  semantics touched): (1) inverted init return convention — the doc
+  said "returns 1 on success, 0 on failure" (and "mismatch → return
+  0"); the shipped `pi_ext_core_init_v1` returns **0 on success**,
+  non-zero on failure (NULL api / version mismatch / already
+  initialized / panicking init — all logged, none fatal; pinned by the
+  init-lifecycle test). (2)+(3) the documented `PiCoreApi` /
+  `PiCoreExtCallbacks` ≠ the shipped `#[repr(C)]` structs — the doc
+  showed a `void* user_data` member neither struct has (shipped:
+  `user_data` is extension-owned — the extension passes its state
+  pointer to `install_callbacks`, the host echoes it back as the first
+  argument of every callback and never allocates/frees/mutates it;
+  `PiCoreApi` carries `initial_ctx` instead — the host's JSON context
+  seed) — both listings regenerated verbatim from
+  `pi-ext/src/core.rs` (field names, types, order: 22 vtable fields
+  incl. `register_provider` / `register_mcp_server` / `set_session_name`
+  / `set_model` / `set_thinking_level` / `exec`, no `pane_open` — panes
+  open lazily on the first `pane_update`; all 9 callbacks take
+  `user_data` first). (4) `execute_tool` — the doc said
+  `{id?, tool, input}` → NULL (result via `on_event` `tool_result`);
+  shipped: `{ toolCallId, toolName, input }` → `AgentToolResult` JSON
+  or `{"error":…}` (the result flows through the return value; the
+  `tool_result` decision event is a separate subscription). (5)
+  lifecycle — `shutdown` only tears down state (idempotent; drops the
+  runtime; the `user_data` pointer dies); the `session_shutdown`
+  handlers run only when the host sends a `session_shutdown` event via
+  `on_event` (subscribed, fire-and-forget) — documented as its own
+  step *before* `shutdown`. (6) the `on_event` decision example showed
+  the handler-result shape (`{"block":true,…}`); the shipped
+  `tool_call` decision payload is `{"result":…,"input":…}` (`input`
+  echoed unchanged). The same wrong strings elsewhere: test matrix
+  T-01/T-02/T-10 (inverted init return), T-06 (stale `result_json`
+  term), T-09 ("fresh `user_data`" → re-init on the same library after
+  shutdown) + the L11 sentence ("a process-global `user_data →
+  CoreState` map — no singletons, re-init on a fresh `user_data` is
+  independent" → one process-wide state per cdylib, identity-checked
+  pointer; "single-thread tokio runtime" → multi-thread). Drift guard
+  added: `pi-ext/tests/abi_doc.rs` parses the two `#[repr(C)]` field
+  lists (names, order) out of `core.rs` and out of the doc's C
+  listings and asserts they match (lightweight variant of the WP-1204
+  parity-test pattern); the doc blocks are marked "generated from
+  core.rs — keep in sync"; the dlopen host test remains the live
+  layout check (both structs built by value, real `.so`). Round-2
+  re-review: one remaining stale term — `docs/architecture.md`
+  (C-ABI section) said decision handlers return `result_json`; the
+  shipped decision payload field is `result` → fixed (the only other
+  occurrence of `result_json` is this entry's historical T-06
+  quotation).
+- **L13** (2026-11-28): PR #193 bug-review fixes 1–8
+  (WP-1206, same branch — the bug review found 8 bugs; 3 substantive
+  pane/lifecycle, 2 robustness, 3 doc/contract; no vtable redesign —
+  the v1 layout is frozen):
+  (1) **med** the core-target `custom()` pane had no timeout — a hung
+  component wedged the host thread forever (the host thread blocked in
+  the trampoline cannot time the pane out; the stdio target enforces
+  the capability timeout). Fixed: `CoreUi::custom` now `select!`s on
+  done_rx / the factory task / the capability timeout (resolve to the
+  upstream default + `close_pane_once` on timeout, same as the stdio
+  target's fixed behavior). The core target has no init handshake, so
+  the timeout is a v1 default (`DEFAULT_PANE_TIMEOUT_MS` = 30 s),
+  overridable in the `initial_ctx` seed's `paneTimeoutMs` (the stdio
+  negotiated-`timeoutMs` counterpart). The wrong "the host enforces
+  it" comment is corrected. Pinned by the dlopen host T-12 (a `hang`
+  pane at seed `paneTimeoutMs=400` → `null` + close).
+  (2) **med** transport divergence: `next_key` before `update` opened
+  the pane on the process target but reported "pane gone" on the core
+  target (the WP-1205 `pane_open`-on-first-host-call design landed in
+  stdio, not the vtable path). Fixed: the shared dispatch core
+  (`pi-ext/src/dispatch.rs`) is now the **single source of the
+  pane-open semantics** — a `dispatch::PaneState` (waiters / done /
+  opened / closed / result / `blocked`) with the lazy `open()` (the
+  first host call — `update` *or* `next_key` — opens the pane),
+  `close_once()` (idempotent, only-if-opened) and `result()`; both
+  transports use it. Core's fresh open is signaled with the first
+  `pane_update` (an empty descriptor carrying the negotiated
+  `blocked` — the core vtable has no `pane_open` slot; the host opens
+  lazily on the first update), so `next_key`-first now opens the pane
+  on both transports. Pinned by the dlopen host T-11 (the example
+  pane's first host call is `next_key` before any `update`; the host
+  sees the open, pumps the key from another thread, `done` →
+  `pane_close`). The 27-scenario stdio harness stays green (the
+  regression net for the shared dispatch).
+  (3) **low** a panicking `init` leaked the whole extension state
+  incl. its tokio runtime (4 worker threads) — the `Box` was
+  `into_raw`'d before `ext.init` ran and never freed on the unwind.
+  Fixed: an `InitTakedown` RAII guard tears down the partially-created
+  state (drops the runtime — `Runtime::drop` blocks until the workers
+  exit) on any unwind before install; the success path `complete()`s
+  it. Pinned by `init_lifecycle_is_clean` (the thread count is
+  compared min-over-window against the baseline, Linux; verified to
+  FAIL when the teardown is disabled).
+  (4) **low** the doc's "append-only ABI" claim contradicted the
+  strict version check. Fixed: `docs/core-extension-abi.md` states the
+  actual policy — strict check, **no append-only compatibility
+  promise**; any struct change (even a field added at the end)
+  requires a version bump (`PI_EXT_CORE_API_VERSION` + the entry
+  suffix together); a v1 extension refuses a mismatched host, and a
+  host supporting several versions probes the entry symbols by version
+  suffix.
+  (5) **low** the cdylib installed a process-global panic hook and
+  `LAST_PANIC` could carry a non-extension panic message (the cdylib
+  shares the host's process). Fixed: no process-global hook on the
+  core target — the trampoline's `catch_unwind` carries the payload
+  (`panic_message(&payload)`), so a non-extension panic is never
+  misattributed. A panicking *pane factory task* surfaces with a
+  generic message (a tokio `JoinError` carries no payload — the task
+  boundary swallows it); documented as the one exception. The stdio
+  target keeps its hook (the extension *is* its own process — safe).
+  (6) **low** the doc claimed the example cdylib includes a "custom
+  pane" — it didn't, so the core pane path was uncovered by CI.
+  Fixed: the example gains a `pane` command (first host call
+  `next_key` before any `update`, then `update`, then `done` with the
+  pumped key; a `hang` mode) and the dlopen host drives it (T-11 +
+  T-12 — which also pins #2 and #1). The doc claim is now true.
+  (7) **low** `set_active_tools` was a dead vtable slot (no call site
+  anywhere in `pi-ext`; the framework has no `setActiveTools` mirror).
+  Chose the smaller correct option: the slot is **kept** (ABI
+  stability — the v1 layout is frozen) and explicitly marked **reserved
+  in v1** in the ABI doc (the host derives the active set from the
+  registered tools' `defaultActive`; the v1 host may implement it as a
+  no-op). Not removed.
+  (8) **low** the `ProviderStreamFn` `Box`→`Arc` breaking change (the
+  core target shares the fn with a spawned stream task) had no
+  recorded migration note. Fixed: recorded in
+  `docs/stability-contract.md`'s pi-ext 0.x section (the
+  0.x minor-breaks policy is the record) — closure callers are
+  unaffected (the boxing is internal); explicit `ProviderConfig` /
+  `ProviderStreamFn` constructors wrap in `Arc::new(…)` instead of
+  `Box::new(…)`, and the fn is now `Clone`.
+  Docs: `docs/core-extension-abi.md` (strict version policy, the
+  `Custom panes (v6)` section — lazy open on the first host call,
+  end/close, the extension-enforced capability timeout — the
+  panic-attribution note, the `initial_ctx` `paneTimeoutMs` seed field,
+  the `set_active_tools` reserved note, the example/host list now true),
+  `docs/stability-contract.md` (the `ProviderStreamFn` note), the test
+  matrix T-02/T-08 + T-11/T-12. Example cdylib + dlopen host updated
+  (the pane command, the seed `paneTimeoutMs`, the host's pane pump
+  from a separate thread — the ABI threading contract). `cargo fmt`
+  clean, clippy no new warnings, full workspace `cargo test` green
+  (24 lib + 27 stdio-harness + dlopen host).

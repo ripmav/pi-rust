@@ -65,24 +65,20 @@
 //! (stdin EOF, handshake failure, `session_shutdown`) drains the
 //! writer's queue first — no queued line is lost.
 
+use crate::dispatch;
 use crate::pi::{
     ExecResult, Extension, ExtensionContext, ExtensionTransport, ExtensionUI, NotifyKind, Pane,
-    PaneDescriptor, PaneHost, Pi, SendUserMessageOptions, Shortcut, ToolContext, UiDialogOptions,
+    PaneDescriptor, PaneHost, Pi, SendUserMessageOptions, Shortcut, UiDialogOptions,
 };
 use crate::wire::{
-    AgentEndEvent, AgentMessage, AgentStartEvent, AgentToolResult, AssistantMessage,
-    AssistantMessageEvent, BeforeAgentStartEvent, ContentBlock, ContextEvent,
-    ContextWithSystemEvent, ExtensionError, ExtensionFlag, InputEvent, McpServerConfig,
-    McpServersChangeEvent, MessageContent, MessageEndEvent, MessageStartEvent, MessageUpdateEvent,
-    ModelRef, ModelSelectEvent, PaneBlocked, PaneKeyInput, Provider, ProviderStreamOptions, Ready,
-    ReadyCommand, ReadyExtension, ReadyShortcut, ReadyTool, SessionBeforeCompactEvent,
-    SessionCompactEvent, SessionCompactFailedEvent, SessionInfoChanged, SessionShutdownEvent,
-    SessionStartEvent, SidecarEvent, ThinkingLevelSelectEvent, ToolCallEvent, ToolResultEvent,
-    TurnEndEvent, TurnStartEvent, UiRequest, UserBashEvent,
+    AgentMessage, AgentToolResult, AssistantMessageEvent, ContentBlock, ExtensionError,
+    ExtensionFlag, McpServerConfig, MessageContent, ModelRef, PaneBlocked, PaneKeyInput, Provider,
+    ProviderStreamOptions, Ready, ReadyCommand, ReadyExtension, ReadyShortcut, ReadyTool,
+    SessionInfoChanged, SidecarEvent, UiRequest,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -137,23 +133,6 @@ enum OutLine {
     Shutdown(i32),
 }
 
-/// An open custom pane: key waiters (FIFO, one per pending
-/// `Pane::next_key`) + the `done` waiter + the lazy `pane_open` /
-/// `pane_close` state.
-struct PaneState {
-    waiters: Mutex<VecDeque<oneshot::Sender<PaneKeyInput>>>,
-    done: Mutex<Option<oneshot::Sender<Value>>>,
-    /// The lazy `pane_open` has gone out (the component's first host
-    /// call fired it; a factory that fails before that opens nothing).
-    opened: AtomicBool,
-    /// The `pane_close` has gone out (idempotent close).
-    closed: AtomicBool,
-    /// The `custom`-negotiated `blocked` (carried by the lazy `pane_open`).
-    blocked: Option<PaneBlocked>,
-    /// The `done(result)` value (stored before the done waiter resolves).
-    result: Mutex<Option<Value>>,
-}
-
 /// Shared runtime state: the single stdout writer's channel, the
 /// extension→core request / dialog / pane waiters, the negotiated
 /// capabilities, the subscribed events and the live ctx view.
@@ -163,8 +142,8 @@ struct Bridge {
     pending: Mutex<std::collections::HashMap<String, oneshot::Sender<Value>>>,
     /// Open dialogs awaiting `extension_ui_response`: id → waiter.
     dialogs: Mutex<std::collections::HashMap<String, oneshot::Sender<Value>>>,
-    /// Open custom panes: id → state.
-    panes: Mutex<std::collections::HashMap<String, PaneState>>,
+    /// Open custom panes: id → state (the shared dispatch-core state).
+    panes: Mutex<std::collections::HashMap<String, dispatch::PaneState>>,
     /// The `init`-advertised `ui` methods (set at the handshake).
     ui_methods: Mutex<Vec<String>>,
     /// The `init`-negotiated `timeoutMs` (set at the handshake).
@@ -439,30 +418,26 @@ impl Bridge {
         }
     }
 
-    /// The lazy `pane_open` (sidecar order: `pane_open` goes out only
-    /// for a live component — the sidecar emits it after a successful
-    /// factory, before the first update; the Rust equivalent moment is
-    /// the component's first host call). Returns `false` when the pane
-    /// is already gone (ended / timed out): the caller no-ops.
+    /// The lazy `pane_open` (the shared lazy-open semantics, sidecar
+    /// order: `pane_open` goes out only for a live component — the
+    /// sidecar emits it after a successful factory, before the first
+    /// update; the Rust equivalent moment is the component's first
+    /// host call). Returns `false` when the pane is already gone
+    /// (ended / timed out): the caller no-ops.
     fn open_pane(&self, id: &str) -> bool {
-        let blocked = {
+        let (fresh, blocked) = {
             let panes = self.panes.lock().unwrap();
             let Some(st) = panes.get(id) else {
                 return false;
             };
-            if st
-                .opened
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                return true; // already open
-            }
-            st.blocked.clone()
+            (st.open(), st.blocked.clone())
         };
-        self.emit_typed(&SidecarEvent::PaneOpen {
-            id: id.to_string(),
-            blocked,
-        });
+        if fresh {
+            self.emit_typed(&SidecarEvent::PaneOpen {
+                id: id.to_string(),
+                blocked,
+            });
+        }
         true
     }
 
@@ -470,19 +445,13 @@ impl Bridge {
     /// timeout / panic / ended paths): only for a pane that opened
     /// (the sidecar closes only panes it opened) and only once.
     fn emit_pane_close_once(&self, id: &str) {
-        let panes = self.panes.lock().unwrap();
-        let Some(st) = panes.get(id) else {
-            return;
+        let fire = {
+            let panes = self.panes.lock().unwrap();
+            panes.get(id).map(|st| st.close_once()).unwrap_or(false)
         };
-        if !st.opened.load(Ordering::SeqCst)
-            || st
-                .closed
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-        {
-            return;
+        if fire {
+            self.emit_typed(&SidecarEvent::PaneClose { id: id.to_string() });
         }
-        self.emit_typed(&SidecarEvent::PaneClose { id: id.to_string() });
     }
 
     /// The `done(result)` value if the component called `done` (it is
@@ -493,7 +462,7 @@ impl Bridge {
             .lock()
             .unwrap()
             .get(id)
-            .and_then(|st| st.result.lock().unwrap().clone())
+            .and_then(|st| st.result())
     }
 
     /// A panic in the extension code (the dispatch task calls this):
@@ -527,7 +496,10 @@ impl Bridge {
             Policy::Stream { stream_id, model } => {
                 self.emit_stream_event(
                     stream_id,
-                    &provider_error_event(model, &format!("provider stream panicked: {msg}")),
+                    &dispatch::provider_error_event(
+                        model,
+                        &format!("provider stream panicked: {msg}"),
+                    ),
                 );
             }
         }
@@ -1250,354 +1222,20 @@ fn is_known_type(t: &str) -> bool {
 
 /// Run one core→extension command. Returns the response line to emit
 /// (`None` = fire-and-forget, or `provider_stream`, whose ack + events
-/// are emitted inside).
+/// are emitted inside). The handler semantics live in the shared
+/// dispatch core ([`dispatch`]) — the core cdylib target (WP-1206)
+/// reuses them over the vtable.
 async fn run_command<E: Extension>(b: &Arc<Bridge>, ext: &E, pi: &Pi, v: Value) -> Option<Value> {
-    let rtype = v.get("type").and_then(Value::as_str).unwrap_or("unknown");
+    let rtype = v
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
     let id = v.get("id").and_then(Value::as_str).map(str::to_string);
     let ctx = b.ctx_snapshot();
 
-    match rtype {
-        // ---- fire-and-forget events ----
-        "session_start" => {
-            if let Ok(ev) = event_of::<SessionStartEvent>(&v) {
-                if b.subscribed("session_start") {
-                    ext.on_session_start(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "agent_start" => {
-            if let Ok(ev) = event_of::<AgentStartEvent>(&v) {
-                if b.subscribed("agent_start") {
-                    ext.on_agent_start(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "agent_end" => {
-            if let Ok(ev) = event_of::<AgentEndEvent>(&v) {
-                if b.subscribed("agent_end") {
-                    ext.on_agent_end(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "turn_start" => {
-            if let Ok(ev) = event_of::<TurnStartEvent>(&v) {
-                if b.subscribed("turn_start") {
-                    ext.on_turn_start(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "turn_end" => {
-            if let Ok(ev) = event_of::<TurnEndEvent>(&v) {
-                if b.subscribed("turn_end") {
-                    ext.on_turn_end(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "message_start" => {
-            if let Ok(ev) = event_of::<MessageStartEvent>(&v) {
-                if b.subscribed("message_start") {
-                    ext.on_message_start(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "message_update" => {
-            if let Ok(ev) = event_of::<MessageUpdateEvent>(&v) {
-                if b.subscribed("message_update") {
-                    ext.on_message_update(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "message_end" => {
-            if let Ok(ev) = event_of::<MessageEndEvent>(&v) {
-                if b.subscribed("message_end") {
-                    ext.on_message_end(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "session_compact" => {
-            if let Ok(ev) = event_of::<SessionCompactEvent>(&v) {
-                if b.subscribed("session_compact") {
-                    ext.on_session_compact(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "session_compact_failed" => {
-            if let Ok(ev) = event_of::<SessionCompactFailedEvent>(&v) {
-                if b.subscribed("session_compact_failed") {
-                    ext.on_session_compact_failed(&ev, &ctx);
-                }
-            }
-            None
-        }
-        "set_model" => {
-            if let Ok(ev) = event_of::<ModelSelectEvent>(&v) {
-                if b.subscribed("set_model") {
-                    ext.on_model_select(&ev, &ctx);
-                }
-                // The sidecar's view tracks the selection regardless of
-                // subscriptions.
-                b.ctx.lock().unwrap().model = Some(ev.model.clone());
-            }
-            None
-        }
-        "set_thinking_level" => {
-            if let Ok(ev) = event_of::<ThinkingLevelSelectEvent>(&v) {
-                if b.subscribed("set_thinking_level") {
-                    ext.on_thinking_level_select(&ev, &ctx);
-                }
-                b.ctx.lock().unwrap().thinking_level = Some(ev.level.clone());
-            }
-            None
-        }
-        "mcp_servers_change" => {
-            if let Some(ev) = v
-                .get("event")
-                .cloned()
-                .and_then(|e| serde_json::from_value::<McpServersChangeEvent>(e).ok())
-            {
-                if b.subscribed("mcp_servers_change") {
-                    ext.on_mcp_servers_change(&ev, &ctx);
-                }
-            }
-            None
-        }
-        // `session_shutdown`: flag first (queued commands are dropped),
-        // emit only when subscribed, then exit 0 (sidecar order).
-        "session_shutdown" => {
-            b.shutting_down.store(true, Ordering::SeqCst);
-            if let Ok(ev) = event_of::<SessionShutdownEvent>(&v) {
-                if b.subscribed("session_shutdown") {
-                    ext.on_session_shutdown(&ev, &ctx);
-                }
-            }
-            b.exit_flush(0).await
-        }
-
-        // ---- decision commands (fast path: no handlers → data null) ----
-        "before_agent_start" => {
-            let data = if b.subscribed("before_agent_start") {
-                match event_of::<BeforeAgentStartEvent>(&v) {
-                    Ok(ev) => match ext.on_before_agent_start(&ev, &ctx) {
-                        Some(r) => serde_json::to_value(r).unwrap(),
-                        // No additions, no prompt change: the empty object
-                        // (sidecar shape).
-                        None => Value::Object(Default::default()),
-                    },
-                    Err(e) => {
-                        b.emit_error("before_agent_start", &malformed_payload(&e));
-                        Value::Object(Default::default())
-                    }
-                }
-            } else {
-                Value::Null
-            };
-            Some(response_line(
-                id.as_deref(),
-                "before_agent_start",
-                true,
-                Some(data),
-                None,
-            ))
-        }
-        "tool_call" => {
-            // The response carries the final input (the Rust handler
-            // cannot mutate it, so it is always echoed back unchanged).
-            let data = if b.subscribed("tool_call") {
-                match event_of::<ToolCallEvent>(&v) {
-                    Ok(ev) => {
-                        let r = ext.on_tool_call(&ev, &ctx);
-                        json!({ "result": r, "input": ev.input })
-                    }
-                    Err(e) => {
-                        b.emit_error("tool_call", &malformed_payload(&e));
-                        json!({ "result": null, "input": v["event"]["input"] })
-                    }
-                }
-            } else {
-                Value::Null
-            };
-            Some(response_line(
-                id.as_deref(),
-                "tool_call",
-                true,
-                Some(data),
-                None,
-            ))
-        }
-        "tool_result" => {
-            let data = if b.subscribed("tool_result") {
-                match event_of::<ToolResultEvent>(&v) {
-                    Ok(ev) => serde_json::to_value(ext.on_tool_result(&ev, &ctx)).unwrap(),
-                    Err(e) => {
-                        b.emit_error("tool_result", &malformed_payload(&e));
-                        Value::Null
-                    }
-                }
-            } else {
-                Value::Null
-            };
-            Some(response_line(
-                id.as_deref(),
-                "tool_result",
-                true,
-                Some(data),
-                None,
-            ))
-        }
-        // v0 no-op: all handler phases run once on context_with_system
-        // (sidecar contract — `context` is answered without running
-        // anything).
-        "context" => Some(response_line(
-            id.as_deref(),
-            "context",
-            true,
-            Some(Value::Null),
-            None,
-        )),
-        "context_with_system" => {
-            if !b.subscribed("context") && !b.subscribed("context_with_system") {
-                return Some(response_line(
-                    id.as_deref(),
-                    "context_with_system",
-                    true,
-                    Some(Value::Null),
-                    None,
-                ));
-            }
-            let data = match event_of::<ContextWithSystemEvent>(&v) {
-                Ok(ev) => {
-                    let mut current = ev.messages.clone();
-                    // Phase 1: `context` handlers see the conversation
-                    // without system messages; the leading system message
-                    // is restored (upstream `restoreSystemMessages`).
-                    if b.subscribed("context") {
-                        let visible: Vec<AgentMessage> = current
-                            .iter()
-                            .filter(|m| !matches!(m, AgentMessage::System(_)))
-                            .cloned()
-                            .collect();
-                        if let Some(returned) = ext.on_context(
-                            &ContextEvent {
-                                kind: "context".into(),
-                                messages: visible.clone(),
-                            },
-                            &ctx,
-                        ) {
-                            if returned != visible {
-                                let head = current
-                                    .first()
-                                    .cloned()
-                                    .filter(|m| matches!(m, AgentMessage::System(_)));
-                                current = match head {
-                                    Some(h) => std::iter::once(h).chain(returned).collect(),
-                                    None => returned,
-                                };
-                            }
-                        }
-                    }
-                    // Phase 2: the full transcript; the output is used as-is.
-                    if b.subscribed("context_with_system") {
-                        if let Some(new_msgs) = ext.on_context_with_system(
-                            &ContextWithSystemEvent {
-                                kind: "context_with_system".into(),
-                                messages: current.clone(),
-                            },
-                            &ctx,
-                        ) {
-                            current = new_msgs;
-                        }
-                    }
-                    serde_json::to_value(current).unwrap()
-                }
-                Err(e) => {
-                    b.emit_error("context_with_system", &malformed_payload(&e));
-                    v["event"]["messages"].clone()
-                }
-            };
-            Some(response_line(
-                id.as_deref(),
-                "context_with_system",
-                true,
-                Some(data),
-                None,
-            ))
-        }
-        "input" => {
-            let data = if b.subscribed("input") {
-                match event_of::<InputEvent>(&v) {
-                    Ok(ev) => match ext.on_input(&ev, &ctx) {
-                        Some(r) => serde_json::to_value(r).unwrap(),
-                        None => json!({ "action": "continue" }),
-                    },
-                    Err(e) => {
-                        b.emit_error("input", &malformed_payload(&e));
-                        json!({ "action": "continue" })
-                    }
-                }
-            } else {
-                Value::Null
-            };
-            Some(response_line(
-                id.as_deref(),
-                "input",
-                true,
-                Some(data),
-                None,
-            ))
-        }
-        "user_bash" => {
-            let data = if b.subscribed("user_bash") {
-                match event_of::<UserBashEvent>(&v) {
-                    Ok(ev) => serde_json::to_value(ext.on_user_bash(&ev, &ctx)).unwrap(),
-                    Err(e) => {
-                        b.emit_error("user_bash", &malformed_payload(&e));
-                        Value::Null
-                    }
-                }
-            } else {
-                Value::Null
-            };
-            Some(response_line(
-                id.as_deref(),
-                "user_bash",
-                true,
-                Some(data),
-                None,
-            ))
-        }
-        "session_before_compact" => {
-            let data = if b.subscribed("session_before_compact") {
-                match event_of::<SessionBeforeCompactEvent>(&v) {
-                    Ok(ev) => {
-                        serde_json::to_value(ext.on_session_before_compact(&ev, &ctx)).unwrap()
-                    }
-                    Err(e) => {
-                        b.emit_error("session_before_compact", &malformed_payload(&e));
-                        Value::Null
-                    }
-                }
-            } else {
-                Value::Null
-            };
-            Some(response_line(
-                id.as_deref(),
-                "session_before_compact",
-                true,
-                Some(data),
-                None,
-            ))
-        }
-
-        // ---- req/resp commands ----
+    // ---- registered command handlers (shared dispatch core) ----
+    let registered = match rtype.as_str() {
         "command" => {
             let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
             let args = v
@@ -1605,44 +1243,25 @@ async fn run_command<E: Extension>(b: &Arc<Bridge>, ext: &E, pi: &Pi, v: Value) 
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            match pi.commands().iter().find(|c| c.name == name) {
-                None => Some(response_line(
-                    id.as_deref(),
-                    "command",
-                    false,
-                    None,
-                    Some(format!("Unknown command: {name}")),
-                )),
-                Some(c) => {
-                    let r = (c.handler)(args, &ctx).await;
-                    Some(response_line(id.as_deref(), "command", true, r, None))
-                }
-            }
+            Some(
+                match dispatch::run_registered_command(pi, &ctx, name, &args).await {
+                    Ok(data) => response_line(id.as_deref(), "command", true, data, None),
+                    Err(e) => response_line(id.as_deref(), "command", false, None, Some(e)),
+                },
+            )
         }
         "shortcut" => {
             let raw = v.get("key").and_then(Value::as_str).unwrap_or_default();
-            let key = raw.to_lowercase();
             // Upstream keys the shortcut map by the lowercased key; the
             // stored key keeps its registered case.
-            match pi.shortcuts().iter().find(|s| s.key.to_lowercase() == key) {
-                None => Some(response_line(
-                    id.as_deref(),
-                    "shortcut",
-                    false,
-                    None,
-                    Some(format!("No extension shortcut for key: {raw}")),
-                )),
-                Some(s) => {
-                    (s.handler)(&ctx).await;
-                    Some(response_line(
-                        id.as_deref(),
-                        "shortcut",
-                        true,
-                        Some(Value::Null),
-                        None,
-                    ))
-                }
-            }
+            Some(
+                match dispatch::run_registered_shortcut(pi, &ctx, raw).await {
+                    Ok(()) => {
+                        response_line(id.as_deref(), "shortcut", true, Some(Value::Null), None)
+                    }
+                    Err(e) => response_line(id.as_deref(), "shortcut", false, None, Some(e)),
+                },
+            )
         }
         "extension_tool_call" => {
             let name = v
@@ -1650,48 +1269,69 @@ async fn run_command<E: Extension>(b: &Arc<Bridge>, ext: &E, pi: &Pi, v: Value) 
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let input = v.get("input").cloned().unwrap_or_else(|| json!({}));
-            match pi.tools().iter().find(|t| t.name == name) {
-                None => Some(response_line(
-                    id.as_deref(),
-                    "extension_tool_call",
-                    false,
-                    None,
-                    Some(format!("Unknown extension tool: {name}")),
-                )),
-                Some(t) => {
-                    let tc = ToolContext::new(&ctx, &*pi.transport);
-                    let r = (t.execute)(input, &tc).await;
-                    // A tool failure is an isError result (upstream
-                    // `AgentTool.execute` converts throws the same way).
-                    let data = match r {
-                        Ok(result) => result,
-                        Err(msg) => AgentToolResult::error(msg),
-                    };
-                    Some(response_line(
+            Some(
+                match dispatch::run_registered_tool(pi, &ctx, name, input).await {
+                    Ok(data) => response_line(
                         id.as_deref(),
                         "extension_tool_call",
                         true,
                         Some(serde_json::to_value(data).unwrap()),
                         None,
-                    ))
-                }
+                    ),
+                    Err(e) => {
+                        response_line(id.as_deref(), "extension_tool_call", false, None, Some(e))
+                    }
+                },
+            )
+        }
+        "provider_stream" => return provider_stream(b, pi, v).await,
+        _ => None,
+    };
+    if let Some(line) = registered {
+        return Some(line);
+    }
+
+    // ---- events (shared dispatch core) ----
+    // `session_shutdown`: flag first (queued commands are dropped),
+    // exit 0 after the handler (sidecar order).
+    if rtype == "session_shutdown" {
+        b.shutting_down.store(true, Ordering::SeqCst);
+    }
+    let (outcome, updates) = dispatch::dispatch_event(
+        rtype.as_str(),
+        &v,
+        ext,
+        &ctx,
+        &|n| b.subscribed(n),
+        &|e, m| b.emit_error(e, m),
+    );
+    // The live context view tracks the selection regardless of
+    // subscriptions (the handler saw the pre-update snapshot).
+    if updates.model.is_some() || updates.thinking_level.is_some() {
+        let mut live = b.ctx.lock().unwrap();
+        if let Some(model) = updates.model {
+            live.model = Some(model);
+        }
+        if let Some(level) = updates.thinking_level {
+            live.thinking_level = Some(level);
+        }
+    }
+    match outcome {
+        dispatch::EventOutcome::FireAndForget => {
+            if rtype == "session_shutdown" {
+                b.exit_flush(0).await
+            } else {
+                None
             }
         }
-        "provider_stream" => provider_stream(b, pi, v).await,
-
-        // Unknown command types are filtered by dispatch_line.
-        _ => None,
+        dispatch::EventOutcome::Decision(data) => Some(response_line(
+            id.as_deref(),
+            rtype.as_str(),
+            true,
+            Some(data),
+            None,
+        )),
     }
-}
-
-/// The `event` field of a command line, typed.
-fn event_of<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, serde_json::Error> {
-    let ev = v.get("event").cloned().unwrap_or(Value::Null);
-    serde_json::from_value(ev)
-}
-
-fn malformed_payload(e: &serde_json::Error) -> String {
-    format!("malformed event payload: {e}")
 }
 
 /// `provider_stream`: validate, ack, then forward every upstream event
@@ -1713,24 +1353,17 @@ async fn provider_stream(b: &Arc<Bridge>, pi: &Pi, v: Value) -> Option<Value> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| next_id("stream"));
-    let model = match v
+    let Some(model) = v
         .get("model")
         .cloned()
         .and_then(|m| serde_json::from_value::<ModelRef>(m).ok())
-    {
-        Some(m) if !m.provider.is_empty() && !m.id.is_empty() => m,
-        _ => return ack_err("provider_stream needs a model with provider and id".into()),
+    else {
+        return ack_err("provider_stream needs a model with provider and id".to_string());
     };
-    let provider = match pi.providers().iter().find(|p| p.name == model.provider) {
-        Some(p) => p,
-        None => return ack_err(format!("unknown extension provider: {}", model.provider)),
+    let provider = match dispatch::find_provider_model(pi, &model) {
+        Ok(p) => p,
+        Err(e) => return ack_err(e),
     };
-    if !provider.config.models.iter().any(|m| m.id == model.id) {
-        return ack_err(format!(
-            "extension provider {} has no model {}",
-            provider.name, model.id
-        ));
-    }
     let messages = v
         .get("messages")
         .cloned()
@@ -1761,42 +1394,12 @@ async fn provider_stream(b: &Arc<Bridge>, pi: &Pi, v: Value) -> Option<Value> {
     };
     (provider.config.stream)(model.clone(), messages, &options, &mut emit).await;
     if !terminal.load(Ordering::SeqCst) {
-        emit(provider_error_event(
+        emit(dispatch::provider_error_event(
             &model,
             "provider stream ended without a terminal event",
         ));
     }
     None
-}
-
-/// The terminal `error` event for a failed provider stream (upstream
-/// `providerErrorEvent` shape: `stopReason "error"` + `errorMessage`).
-fn provider_error_event(model: &ModelRef, error: &str) -> AssistantMessageEvent {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    AssistantMessageEvent::Error {
-        reason: "error".into(),
-        error: AgentMessage::Assistant(AssistantMessage {
-            content: Vec::new(),
-            api: model.api.clone(),
-            provider: Some(model.provider.clone()),
-            model: Some(model.id.clone()),
-            usage: Some(crate::wire::Usage {
-                input: Some(0),
-                output: Some(0),
-                cache_read: Some(0),
-                cache_write: Some(0),
-                total_tokens: Some(0),
-                ..Default::default()
-            }),
-            stop_reason: Some("error".into()),
-            error_message: Some(error.to_string()),
-            timestamp: Some(Value::from(now)),
-            ..Default::default()
-        }),
-    }
 }
 
 // =====================================================================
@@ -2130,17 +1733,10 @@ impl ExtensionUI for BridgeUi {
             }
             let id = next_id("p");
             let (done_tx, mut done_rx) = oneshot::channel::<Value>();
-            b.panes.lock().unwrap().insert(
-                id.clone(),
-                PaneState {
-                    waiters: Mutex::new(VecDeque::new()),
-                    done: Mutex::new(Some(done_tx)),
-                    opened: AtomicBool::new(false),
-                    closed: AtomicBool::new(false),
-                    blocked,
-                    result: Mutex::new(None),
-                },
-            );
+            b.panes
+                .lock()
+                .unwrap()
+                .insert(id.clone(), dispatch::PaneState::new(blocked, done_tx));
             let timeout = *b.timeout_ms.lock().unwrap();
             let pane = Pane::new(Arc::new(BridgePaneHost(b.clone())), id.clone());
             // The factory's future IS the component's lifetime (sidecar:
