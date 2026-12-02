@@ -163,7 +163,9 @@ docs (WP-1217: `pi-rust ext new`, [ext-authoring.md](ext-authoring.md)).
   `<install>/core-ext/manifest.json` (name, `apiVersion`, sha256 per
   library — the strict shape the loader verifies); override dir
   `PI_RUST_CORE_EXT_DIR` (mirrors `PI_RUST_SIDECAR`); discovery walks
-  upward from `cwd`, then from the executable's dir.
+  upward from the executable's dir (a packed binary finds its own
+  `core-ext/` before a cwd source-dir shadow — the v1.4.0 release
+  smoke), then from `cwd`.
 - Load (WP-1210): after config + trust resolution, before the first
   session event; the host-side loader is `pi-ext::host`
   (`CoreExtRegistry`, driven by the core from `src/coreext.rs` via

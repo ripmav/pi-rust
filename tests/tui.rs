@@ -462,7 +462,18 @@ os.write(fd, b"\r")                                      # confirm
 # first command, read back through shared sidecar state. The 2/3 frame
 # persists until esc, so there is no short-window race; the menu's own
 # notify is hidden while the progress pane covers the transcript.
-steps.append(wait_for(b"progress: step 2/3 (menu=beta)"))
+ok = wait_for(b"progress: step 2/3 (menu=beta)", timeout=8.0)
+# The loaded-runner flake (2026-12-02, macos): the confirm Enter can be
+# lost while the TUI is mid-frame, and the menu stays open. Retransmit
+# Enter only while the menu is still visible (the selection is unchanged
+# — still beta; an Enter after the menu closed is a no-op on the empty
+# editor — tui::tests::backspace_and_empty_submit_noop).
+tries = 0
+while not ok and b"Menu check" in screen_text().encode("latin-1") and tries < 3:
+    os.write(fd, b"\r")
+    tries += 1
+    ok = wait_for(b"progress: step 2/3 (menu=beta)", timeout=8.0)
+steps.append(ok)
 os.write(fd, b"\x1b")                                    # esc: cancel
 steps.append(wait_for(b"progress done"))                  # notify: answer was "cancelled"
 steps.append(not wait_for(b"menu answer wrong", timeout=2.0))

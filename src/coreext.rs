@@ -31,11 +31,15 @@ use crate::agent::{execute_tool_call, set_model_apply, set_thinking_level_apply,
 use crate::model::DEFAULT_COMPACT_SUMMARY;
 
 /// Resolve the core-ext dir (the `find_sidecar` pattern): the
-/// `PI_RUST_CORE_EXT_DIR` override (must exist), then upward from `cwd`,
-/// then from the executable's dir (a packed binary finds its own
-/// `core-ext/` regardless of cwd). `None` = no packed core-ext dir — no
-/// core extensions (the dev mode: the repo's `core-ext/` source dirs carry
-/// no `libpi-ext-*` libraries, so even a dev-tree hit loads nothing).
+/// `PI_RUST_CORE_EXT_DIR` override (must exist), then upward from the
+/// executable's dir, then from `cwd`. The exe dir is FIRST: a packed
+/// release binary must find its own bundled `core-ext/` regardless of
+/// cwd — a cwd-upward hit on the repo's `core-ext/` SOURCE dir (run from
+/// a checkout, the release smoke's layout) would shadow the packed dir
+/// and silently load nothing (v1.4.0 release smoke, 2026-12-02).
+/// `None` = no core-ext dir at all — no core extensions. A dev-tree hit
+/// (the repo's `core-ext/` source dirs carry no `libpi-ext-*` libraries)
+/// loads nothing (the dev mode; e2e stages via the override).
 pub fn find_core_ext_dir(cwd: &Path) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PI_RUST_CORE_EXT_DIR") {
         let pb = PathBuf::from(&p);
@@ -50,12 +54,13 @@ pub fn find_core_ext_dir(cwd: &Path) -> Option<PathBuf> {
             "PI_RUST_CORE_EXT_DIR={p} is not a directory — no core extensions loaded"
         ));
     }
-    let mut roots = vec![cwd.to_path_buf()];
+    let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
             roots.push(d.to_path_buf());
         }
     }
+    roots.push(cwd.to_path_buf());
     for root in roots {
         let mut dir = root;
         for _ in 0..6 {

@@ -304,6 +304,54 @@ fn hello_e2e_through_the_real_core() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// The release-smoke layout (the v1.4.0 failure, 2026-12-02): the binary
+/// is packed NEXT TO a `core-ext/` dir (manifest + libraries) and run from
+/// a cwd whose tree carries a `core-ext/` SOURCE dir (no manifest, no
+/// packed libraries — the repo checkout). Discovery must find the PACKED
+/// dir (the executable's dir is walked before the cwd's), not the source
+/// shadow — otherwise the bundled extensions load silently not at all.
+/// No `PI_RUST_CORE_EXT_DIR` override: the discovery itself is the pin.
+#[test]
+fn packed_dir_wins_over_the_cwd_source_shadow() {
+    let tmp = tmp_dir("release-layout");
+    // The release layout: <dist>/pi-rust + <dist>/core-ext/ (packed).
+    let dist = tmp.join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    let packed = packed_hello(&tmp, None, 2); // tmp/core-ext (build + pack)
+    std::fs::create_dir_all(dist.join("core-ext")).unwrap();
+    for entry in std::fs::read_dir(&packed).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dist.join("core-ext").join(entry.file_name())).unwrap();
+    }
+    std::fs::copy(env!("CARGO_BIN_EXE_pi-rust"), dist.join("pi-rust")).unwrap();
+    make_executable(&dist.join("pi-rust"));
+    // The cwd tree with the dev-tree shadow (a source core-ext dir).
+    let proj = tmp.join("proj");
+    std::fs::create_dir_all(proj.join("core-ext")).unwrap();
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    // The release smoke's invocation, no override env.
+    let out = Command::new(dist.join("pi-rust"))
+        .arg("--provider")
+        .arg("fake")
+        .arg("--prompt")
+        .arg("hi")
+        .arg("--agent-dir")
+        .arg(&agent)
+        .current_dir(&proj)
+        .env_remove("PI_RUST_CORE_EXT_DIR")
+        .output()
+        .expect("running the packed pi-rust");
+    let code = out.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stderr.contains("core extension hello loaded: 1 tool(s)"),
+        "the packed dir next to the exe must win over the cwd source shadow: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// E2: the Rust-only run spawns NO Node process — a fake `node` that
 /// leaves a marker file is never invoked (no TS extension is
 /// discovered; the only extension work is the in-core hello).
