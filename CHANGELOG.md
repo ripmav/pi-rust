@@ -5,6 +5,25 @@ since the first staging release is listed. Dates are tag dates.
 Entries from the first release-please release onward are generated from
 conventional commits (see `README.md` → Releases).
 
+## [1.4.0](https://github.com/ripmav/pi-rust/compare/v1.3.2...v1.4.0) (2026-12-02)
+
+
+### Features
+
+* WP-1204 — pi-ext API surface rest + catalog↔API parity test ([#190](https://github.com/ripmav/pi-rust/issues/190)) ([df08d25](https://github.com/ripmav/pi-rust/commit/df08d25010d8a924287c5b40e84ee89bc482b42f))
+* WP-1205 — pi-ext user target (bridge-v6 process runtime) ([#191](https://github.com/ripmav/pi-rust/issues/191)) ([36cde3c](https://github.com/ripmav/pi-rust/commit/36cde3c27fe45b503be0c615e5d3798a4fd27945))
+* WP-1206 — pi-ext core target (C ABI vtable + dlopen host) ([#193](https://github.com/ripmav/pi-rust/issues/193)) ([8b5f087](https://github.com/ripmav/pi-rust/commit/8b5f0879fa80de537146400d3b28c4c4d10ca1b7))
+* WP-1207 — N-peer runtime (sidecar + N Rust extension peers) ([#194](https://github.com/ripmav/pi-rust/issues/194)) ([dfc3e18](https://github.com/ripmav/pi-rust/commit/dfc3e183d8701b38bbda4cde19ea583d437c3471))
+* WP-1208 — core-owned discovery, bridge v7, trust gate ([#195](https://github.com/ripmav/pi-rust/issues/195)) ([2c4e5b9](https://github.com/ripmav/pi-rust/commit/2c4e5b93355d7c7e2a18ec3f22ac5ccab9a607f0))
+* WP-1209 — port hello (first core extension) ([#196](https://github.com/ripmav/pi-rust/issues/196)) ([d2d6806](https://github.com/ripmav/pi-rust/commit/d2d6806b648741537073d0a59e44e83b8a5714a8))
+* WP-1210 — core-extension loading in the core (dlopen, registry, dispatch, release payload) ([#197](https://github.com/ripmav/pi-rust/issues/197)) ([9840b96](https://github.com/ripmav/pi-rust/commit/9840b9609ed105c94a7cc98b6c97fed10a16da7d))
+* WP-1212 — port permission-gate (blocking decision + UI dialog reference) ([#199](https://github.com/ripmav/pi-rust/issues/199)) ([8717e2b](https://github.com/ripmav/pi-rust/commit/8717e2b9da15e3b63b04607138e803d7a9627877))
+* WP-1213 — port claude-rules (file-I/O + prompt-injection reference) ([#200](https://github.com/ripmav/pi-rust/issues/200)) ([e512b65](https://github.com/ripmav/pi-rust/commit/e512b65caa5a779563dfdff1f3aa29aeccb12c73))
+* WP-1214 — port prompt-customizer (systemPromptOptions.sections reference) ([#201](https://github.com/ripmav/pi-rust/issues/201)) ([18be911](https://github.com/ripmav/pi-rust/commit/18be91102234e6a8e5d7171fa805b4cfd72acfb5))
+* WP-1215 — port with-deps (core-ext with its own external dependency) ([#202](https://github.com/ripmav/pi-rust/issues/202)) ([2058e90](https://github.com/ripmav/pi-rust/commit/2058e905c2cc815da2dc3aef0292f34bd1917d4c))
+* WP-1216 — port plan-mode (deep-API reference) + porting guide (closes E1S4) ([#204](https://github.com/ripmav/pi-rust/issues/204)) ([0772c9d](https://github.com/ripmav/pi-rust/commit/0772c9d31812c8c6aafed94491f43338f1d8dc66))
+* WP-1217 — ext new scaffolding + authoring docs (closes E1S5 + E1) ([#205](https://github.com/ripmav/pi-rust/issues/205)) ([61838c6](https://github.com/ripmav/pi-rust/commit/61838c6a263babdc03511f199dee2d0d2dbc00c7))
+
 ## [1.3.2](https://github.com/ripmav/pi-rust/compare/v1.3.1...v1.3.2) (2026-11-27)
 
 
