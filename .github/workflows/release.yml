@@ -209,6 +209,14 @@ jobs:
         run: |
           tag="${TAG#v}"
           mkdir -p dist
+          # The core-ext ABI version for the packed manifest — read from the
+          # constant (pi-ext/src/core.rs) so the manifest can never drift
+          # from the host's version gate again (v1.4.0 incident 2026-12-02:
+          # the literal 1 was refused by the v2 host — "manifest apiVersion
+          # 1 != 2").
+          API_VERSION=$(grep -m1 -oE 'PI_EXT_CORE_API_VERSION: u32 = [0-9]+' pi-ext/src/core.rs | grep -oE '[0-9]+$')
+          [ -n "$API_VERSION" ] || { echo "FATAL: PI_EXT_CORE_API_VERSION not found in pi-ext/src/core.rs"; exit 1; }
+          echo "core-ext manifest apiVersion: ${API_VERSION}"
           for t in ${{ join(matrix.targets, ' ') }}; do
             # WP-1008: the Windows artifact carries the .exe name (the four
             # POSIX targets keep the bare name in the published layout).
@@ -246,7 +254,8 @@ jobs:
                 install -m 0644 "$src" "dist/${name}/providers/${lib}"
               done
             fi
-            # WP-1210: the core extensions (cdylibs, core ABI v1) + the
+            # WP-1210: the core extensions (cdylibs, core ABI — the version
+            # is read from the source constant above) + the
             # manifest the loader verifies (name, apiVersion, sha256 per
             # library — src/coreext.rs, ADR 0006). The packed file name is
             # libpi-ext-<name>.<ext> on EVERY platform (the loader's
@@ -276,7 +285,7 @@ jobs:
                 else
                   sha=$(shasum -a 256 "dist/${name}/core-ext/libpi-ext-${p}.${ext}" | cut -d' ' -f1)
                 fi
-                entry="{\"name\": \"${p}\", \"apiVersion\": 1, \"sha256\": \"${sha}\"}"
+                entry="{\"name\": \"${p}\", \"apiVersion\": ${API_VERSION}, \"sha256\": \"${sha}\"}"
                 [ -z "$entries" ] && entries="$entry" || entries="${entries}, ${entry}"
               done
               # The manifest the loader verifies (per-library sha256 — of
