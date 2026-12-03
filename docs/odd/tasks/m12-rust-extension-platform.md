@@ -1980,3 +1980,17 @@ Each: same e2e scenario as the unmodified original (same fixtures), in-core.
   `upstream/packages/coding-agent/dist/index.js`, gitignored + built by
   the CI's upstream step — an environment artifact, not a regression;
   green on CI).
+
+- **L40** (2026-12-02): release-smoke bug fix #2 (v1.4.0, all 3 build jobs
+  red AGAIN after the discovery fix landed) — the packed manifest
+  hardcoded `"apiVersion": 1`, but the core's ABI gate is v2 (`PI_EXT_CORE_API_VERSION = 2`,
+  pi-ext/src/core.rs) — every library was refused (`manifest apiVersion 1
+  != 2 — refused`; the discovery fix from L39 made the packed dir
+  reachable first, which exposed this next stale literal). The literal
+  drifted when the ABI was bumped v1→v2 during M12 (the e2e's
+  `packed_ext(…, api: 2)` stayed honest, the release shell didn't). Fix:
+  the workflow reads the version from the source constant at packaging
+  time (FATAL if the grep misses) — the manifest can no longer drift from
+  the host gate. The tag had to be re-cut twice in total (v1.4.0 → the
+  #208 discovery fix, → this workflow fix; no release object existed, so
+  the immutable-assets regime was untouched).
