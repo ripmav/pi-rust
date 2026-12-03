@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "claude-rules"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libloading",
  "pi-ext",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "core-ext-gate"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "pi-ext",
  "serde_json",
@@ -734,7 +734,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hello"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libloading",
  "pi-ext",
@@ -1430,7 +1430,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "permission-gate"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libloading",
  "pi-ext",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "pi-ext"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libloading",
  "serde",
@@ -1555,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "pi-ext-core-example"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libloading",
  "pi-ext",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rust"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1596,7 +1596,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plan-mode"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libloading",
  "pi-ext",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "prompt-customizer"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libloading",
  "pi-ext",
@@ -3166,7 +3166,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "with-deps"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "humantime",
  "libloading",

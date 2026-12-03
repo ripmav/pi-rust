@@ -1,6 +1,6 @@
 [package]
 name = "prompt-customizer"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "The `prompt-customizer` core extension (WP-1214, ADR 0005): the upstream `prompt-customizer.ts` ported to a cdylib — the `systemPromptOptions.sections` reference port"
 publish = false

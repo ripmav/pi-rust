@@ -1,6 +1,6 @@
 [package]
 name = "pi-ext-core-example"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "Example core-extension cdylib for the pi-ext core target (WP-1206, ADR 0006) + the dlopen test host"
 publish = false

@@ -1,6 +1,6 @@
 [package]
 name = "core-ext-gate"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "WP-1211 test fixture: a core-extension cdylib that blocks tool calls flagged `gate: \"block\"` (the decision-order half of the mixed-session e2e)"
 publish = false
