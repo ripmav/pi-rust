@@ -5,6 +5,13 @@ since the first staging release is listed. Dates are tag dates.
 Entries from the first release-please release onward are generated from
 conventional commits (see `README.md` → Releases).
 
+## [1.4.2](https://github.com/ripmav/pi-rust/compare/v1.4.1...v1.4.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* release pipeline acts as the ripmav-bot app (approval-free) ([#211](https://github.com/ripmav/pi-rust/issues/211)) ([3ca64d0](https://github.com/ripmav/pi-rust/commit/3ca64d065bcc0498ef04ff45ebf625b46ca63208))
+
 ## [1.4.1](https://github.com/ripmav/pi-rust/compare/v1.4.0...v1.4.1) (2026-12-03)
 
 
