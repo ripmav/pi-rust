@@ -14,22 +14,27 @@ name: release-please
 # (release.yml), never by release-please. Hence:
 #   - the action runs with skip-github-release: true → on release-PR merge
 #     it creates NEITHER tag NOR release (release PRs still open/update);
-#   - the cut-tag job below cuts the `vX.Y.Z` tag and pushes it with the
-#     ripmav-bot app's installation token, NOT the workflow's GITHUB_TOKEN:
-#     a GITHUB_TOKEN push does NOT fire the `push: tags` event (GitHub
-#     suppresses self-triggering — the v1.3.0 incident), an app-token
-#     push does, so release.yml starts on its own; the explicit dispatch
-#     stays as a fallback (cut-tag polls for the push-triggered run first).
+#   - the cut-tag job below cuts the `vX.Y.Z` tag, pushes it, and
+#     dispatches release.yml explicitly. A push made from INSIDE a
+#     workflow does NOT fire the `push: tags` event regardless of which
+#     token signs it (GitHub suppresses self-triggering — the v1.3.0
+#     incident, re-confirmed empirically with an app-token push, v1.4.2
+#     on 2026-12-03). The dispatch runs as the pi-rust-releaser app
+#     (installation token) so the started release run needs no manual
+#     approval; the 90 s poll before the dispatch is cheap insurance in
+#     case GitHub ever changes the suppression (a push-triggered run,
+#     if it appears, wins and skips the dispatch).
 #
 # Identity (why the app token at all, 2026-12-03): in a PUBLIC repo,
 # workflow runs triggered by events created by `github-actions[bot]`
 # (the GITHUB_TOKEN identity) are queued for MANUAL admin approval —
 # GitHub's self-trigger protection, not configurable org- or repo-wide.
-# Events created by the ripmav-bot app (installation token) are not:
-# every PR this bot opened ran CI unattended. So the release pipeline
+# Events created by a dedicated GitHub App (installation token — here
+# pi-rust-releaser, one app per pipeline) are not: every PR this app
+# opened ran CI unattended. So the release pipeline
 # acts as the app (token minted per run from secrets BOT_APP_ID /
 # BOT_APP_PEM / BOT_INSTALLATION_ID via scripts/mint-bot-token.mjs):
-# release-PR CI runs without approval, and the cut-tag push fires
+# release-PR CI runs without approval, and the cut-tag dispatch starts
 # release.yml without approval — a fully approval-free release cycle.
 #
 # Run gate: the action only runs when main has commits beyond the latest
@@ -144,11 +149,13 @@ jobs:
           echo "token=${token}" >> "$GITHUB_OUTPUT"
       - name: Cut tag for the manifest version
         env:
-          # All mutating/event-creating steps here run as the ripmav-bot
-          # app, not the workflow's GITHUB_TOKEN (github-actions[bot]):
-          # an app-token tag push FIRES push:tags (GITHUB_TOKEN pushes
-          # are suppressed as self-triggers — v1.3.0), and app-created
-          # events do not queue for manual approval in this public repo.
+          # All mutating/event-creating steps here run as the
+          # pi-rust-releaser app, not the workflow's GITHUB_TOKEN
+          # (github-actions[bot]): app-created events do not queue for
+          # manual approval in this public repo (the dispatched release
+          # run starts unattended). Note: the tag push below does NOT
+          # fire push:tags — in-workflow pushes are suppressed regardless
+          # of token (v1.4.2 empirical) — the dispatch is the trigger.
           GH_TOKEN: ${{ steps.mint.outputs.token }}
         run: |
           # The root (canonical) component lives under the key "." in the
@@ -165,17 +172,20 @@ jobs:
           else
             git tag "${tag}" HEAD
             # Push with the app token (never GITHUB_TOKEN — see the step
-            # env comment): this fires the `push: tags` trigger in
-            # release.yml. Masked token in the URL (::add-mask:: above).
+            # env comment); masked token in the URL (::add-mask:: above).
+            # This push does NOT trigger release.yml (in-workflow push
+            # suppression) — the dispatch below is the trigger.
             push_url="https://x-access-token:${GH_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
             git push "$push_url" "${tag}"
             echo "cut + pushed ${tag} at $(git rev-parse HEAD)"
-            # The push event above should start release.yml on its own.
-            # Fallback (kept from the v1.3.0 incident): if no run has
-            # appeared within 90 s, dispatch explicitly. A rare double-
-            # run is acceptable: publish is a one-shot create, and a
-            # second run against an existing asset-bearing release is a
-            # loud no-op error, not data loss.
+            # In-workflow pushes do not fire push:tags (v1.4.2 empirical,
+            # any token), so the dispatch is the normal trigger path —
+            # not a fallback. The 90 s poll is cheap insurance in case
+            # GitHub changes the suppression: a push-triggered run wins
+            # and skips the dispatch. A rare double-run is acceptable:
+            # publish is a one-shot create, and a second run against an
+            # existing asset-bearing release is a loud no-op error, not
+            # data loss.
             tag_commit="$(git rev-list -n1 "${tag}")"
             dispatched=false
             for _ in 1 2 3 4 5 6 7 8 9; do
