@@ -1,6 +1,6 @@
 [package]
 name = "claude-rules"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "The `claude-rules` core extension (WP-1213, ADR 0005): the upstream `claude-rules.ts` ported to a cdylib — the file-I/O + prompt-injection reference port"
 publish = false

@@ -1,6 +1,6 @@
 [package]
 name = "with-deps"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "The `with-deps` core extension (WP-1215, ADR 0005): the upstream `with-deps/` example ported to a cdylib — the dependency-story reference (the first core-ext crate with its own external dependency)"
 publish = false
