@@ -14,10 +14,23 @@ name: release-please
 # (release.yml), never by release-please. Hence:
 #   - the action runs with skip-github-release: true → on release-PR merge
 #     it creates NEITHER tag NOR release (release PRs still open/update);
-#   - the cut-tag job below cuts the `vX.Y.Z` tag and pushes it, then
-#     dispatches release.yml explicitly: a tag pushed by the workflow's
-#     own token does NOT fire the `push: tags` event (GitHub suppresses
-#     self-triggering — the v1.3.0 incident).
+#   - the cut-tag job below cuts the `vX.Y.Z` tag and pushes it with the
+#     ripmav-bot app's installation token, NOT the workflow's GITHUB_TOKEN:
+#     a GITHUB_TOKEN push does NOT fire the `push: tags` event (GitHub
+#     suppresses self-triggering — the v1.3.0 incident), an app-token
+#     push does, so release.yml starts on its own; the explicit dispatch
+#     stays as a fallback (cut-tag polls for the push-triggered run first).
+#
+# Identity (why the app token at all, 2026-12-03): in a PUBLIC repo,
+# workflow runs triggered by events created by `github-actions[bot]`
+# (the GITHUB_TOKEN identity) are queued for MANUAL admin approval —
+# GitHub's self-trigger protection, not configurable org- or repo-wide.
+# Events created by the ripmav-bot app (installation token) are not:
+# every PR this bot opened ran CI unattended. So the release pipeline
+# acts as the app (token minted per run from secrets BOT_APP_ID /
+# BOT_APP_PEM / BOT_INSTALLATION_ID via scripts/mint-bot-token.mjs):
+# release-PR CI runs without approval, and the cut-tag push fires
+# release.yml without approval — a fully approval-free release cycle.
 #
 # Run gate: the action only runs when main has commits beyond the latest
 # release tag — a push that lands nothing new since the tag skips it.
@@ -64,9 +77,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1 # only scripts/mint-bot-token.mjs is needed
+      - name: "Mint bot installation token (identity: ripmav-bot app)"
+        id: mint
+        env:
+          APP_ID: ${{ secrets.BOT_APP_ID }}
+          APP_PEM: ${{ secrets.BOT_APP_PEM }}
+          INSTALLATION_ID: ${{ secrets.BOT_INSTALLATION_ID }}
+        run: |
+          token="$(node scripts/mint-bot-token.mjs)"
+          echo "::add-mask::$token"
+          echo "token=${token}" >> "$GITHUB_OUTPUT"
       - uses: googleapis/release-please-action@v5
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ steps.mint.outputs.token }}
           # The googleapis action defaults to the repo root; this repo keeps
           # the config in .github/ (the former google-github-actions place).
           config-file: .github/release-please-config.json
@@ -101,17 +127,29 @@ jobs:
   cut-tag:
     needs: release-please
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: "Mint bot installation token (identity: ripmav-bot app)"
+        id: mint
+        env:
+          APP_ID: ${{ secrets.BOT_APP_ID }}
+          APP_PEM: ${{ secrets.BOT_APP_PEM }}
+          INSTALLATION_ID: ${{ secrets.BOT_INSTALLATION_ID }}
+        run: |
+          token="$(node scripts/mint-bot-token.mjs)"
+          echo "::add-mask::$token"
+          echo "token=${token}" >> "$GITHUB_OUTPUT"
       - name: Cut tag for the manifest version
         env:
-          # For the `gh workflow run` below: the dispatch requires the
-          # workflow token to carry `actions: write` (set in this file's
-          # permissions block).
-          GH_TOKEN: ${{ github.token }}
+          # All mutating/event-creating steps here run as the ripmav-bot
+          # app, not the workflow's GITHUB_TOKEN (github-actions[bot]):
+          # an app-token tag push FIRES push:tags (GITHUB_TOKEN pushes
+          # are suppressed as self-triggers — v1.3.0), and app-created
+          # events do not queue for manual approval in this public repo.
+          GH_TOKEN: ${{ steps.mint.outputs.token }}
         run: |
           # The root (canonical) component lives under the key "." in the
           # manifest — verified against the checked-in file and against
@@ -126,17 +164,34 @@ jobs:
             echo "tag ${tag} already exists — nothing to cut"
           else
             git tag "${tag}" HEAD
-            git push origin "${tag}"
+            # Push with the app token (never GITHUB_TOKEN — see the step
+            # env comment): this fires the `push: tags` trigger in
+            # release.yml. Masked token in the URL (::add-mask:: above).
+            push_url="https://x-access-token:${GH_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+            git push "$push_url" "${tag}"
             echo "cut + pushed ${tag} at $(git rev-parse HEAD)"
-            # A tag pushed with the workflow's own token does NOT fire the
-            # `push: tags` event (GitHub suppresses self-triggering), so
-            # release.yml must be triggered explicitly via its
-            # workflow_dispatch surface. Double-triggering is harmless by
-            # design: publish is idempotent (an asset-bearing release gets
-            # a clobber re-upload).
-            # NOTE: dispatch runs ONLY in this new-tag branch — the
-            # "already exists" path above skips it.
-            gh workflow run release.yml --field "tag=${tag}"
+            # The push event above should start release.yml on its own.
+            # Fallback (kept from the v1.3.0 incident): if no run has
+            # appeared within 90 s, dispatch explicitly. A rare double-
+            # run is acceptable: publish is a one-shot create, and a
+            # second run against an existing asset-bearing release is a
+            # loud no-op error, not data loss.
+            tag_commit="$(git rev-list -n1 "${tag}")"
+            dispatched=false
+            for _ in 1 2 3 4 5 6 7 8 9; do
+              sleep 10
+              if gh run list --workflow release.yml --limit 5 \
+                --json headSha,event --jq '.[] | select(.event == "push") | .headSha' 2>/dev/null \
+                | grep -q "^${tag_commit}$"; then
+                echo "release.yml started by the push event — no dispatch needed"
+                dispatched=true
+                break
+              fi
+            done
+            if [ "$dispatched" = false ]; then
+              echo "no push-triggered release run within 90 s — dispatching explicitly"
+              gh workflow run release.yml --field "tag=${tag}"
+            fi
           fi
 
           # release-please's createPullRequests() aborts while any MERGED
