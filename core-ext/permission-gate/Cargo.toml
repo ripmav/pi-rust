@@ -1,6 +1,6 @@
 [package]
 name = "permission-gate"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "The `permission-gate` core extension (WP-1212, ADR 0005): the upstream `permission-gate.ts` ported to a cdylib — the blocking-decision + UI-dialog reference port"
 publish = false
