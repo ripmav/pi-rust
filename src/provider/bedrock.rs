@@ -24,6 +24,9 @@ pub struct BedrockDriver {
     session_token: Option<String>,
     model: String,
     client: reqwest::Client,
+    /// E5S2: thinking metadata (catalog) + the active thinking level.
+    pub meta: super::ThinkingMeta,
+    pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl BedrockDriver {
@@ -42,6 +45,8 @@ impl BedrockDriver {
             session_token,
             model,
             client: reqwest::Client::new(),
+            meta: super::ThinkingMeta::default(),
+            thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -188,6 +193,18 @@ impl BedrockDriver {
         (system_field, messages)
     }
 
+    /// E5S2: attach the catalog thinking metadata + the current level.
+    pub fn with_thinking(mut self, meta: super::ThinkingMeta, level: Option<String>) -> Self {
+        self.meta = meta;
+        self.thinking = std::sync::Arc::new(std::sync::RwLock::new(level));
+        self
+    }
+
+    /// E5S2: set the active thinking level (shared slot; `None` = off).
+    pub fn set_thinking_level(&self, level: Option<&str>) {
+        *self.thinking.write().unwrap() = level.map(str::to_string);
+    }
+
     fn text_of(v: Option<&Value>) -> String {
         match v {
             Some(Value::String(s)) => s.clone(),
@@ -237,6 +254,17 @@ impl BedrockDriver {
         }
         if let Some(tools) = Self::tools_from(convo) {
             body["tools"] = tools;
+        }
+        // E5S2: Converse thinking/reasoning fields (Claude adaptive/budget,
+        // gpt-oss, gpt-*; typed no-op otherwise — upstream
+        // `additionalModelRequestFields` standard branches).
+        let level = self.thinking.read().unwrap().clone();
+        if let Some(fields) =
+            super::bedrock_thinking_fields(&self.meta, &self.model, level.as_deref())
+        {
+            for (k, v) in fields {
+                body[k] = v;
+            }
         }
         let payload = body.to_string();
         let path = format!("/model/{}/converse-stream", self.model);
@@ -596,6 +624,110 @@ mod tests {
             out.extend_from_slice(payload.as_bytes());
         }
         out
+    }
+
+    /// E5S2 e2e (wire): the Converse request carries the thinking fields per
+    /// model family (Claude budget, Claude adaptive, gpt-*, gpt-oss) and
+    /// nothing for level off / unknown families.
+    #[tokio::test]
+    async fn e5s2_thinking_fields_per_model_family() {
+        let events = event_stream(&[
+            ("messageStart", r#"{"messageStart":{"role":"assistant"}}"#),
+            (
+                "contentBlockDelta",
+                r#"{"contentBlockDelta":{"delta":{"text":"ok"}}}"#,
+            ),
+            (
+                "messageStop",
+                r#"{"messageStop":{"stopReason":"end_turn"}}"#,
+            ),
+            (
+                "metadata",
+                r#"{"metadata":{"usage":{"inputTokens":1,"outputTokens":1}}}"#,
+            ),
+        ]);
+        let resp = raw_response(&events);
+        let m = super::super::ThinkingMeta {
+            reasoning: true,
+            level_map: None,
+            max_tokens: None,
+        };
+        let cases: &[(&str, Option<&str>, Option<serde_json::Value>)] = &[
+            // budget-based Claude: level → budget_tokens + the interleaved beta
+            (
+                "anthropic.claude-sonnet-4-20250514-v2:0",
+                Some("medium"),
+                Some(json!({
+                    "thinking": {"type":"enabled","budget_tokens":8192,"display":"summarized"},
+                    "anthropic_beta": "interleaved-thinking-2025-05-14"
+                })),
+            ),
+            // adaptive Claude: output_config.effort instead of a budget
+            (
+                "anthropic.claude-opus-4-8-v1:0",
+                Some("high"),
+                Some(json!({
+                    "thinking": {"type":"adaptive","display":"summarized"},
+                    "output_config": {"effort":"high"}
+                })),
+            ),
+            // gpt-5.x: nested reasoning.effort (minimal → low)
+            (
+                "openai.gpt-5",
+                Some("minimal"),
+                Some(json!({"reasoning":{"effort":"low"}})),
+            ),
+            // gpt-oss: flat reasoning_effort (max → high)
+            (
+                "openai.gpt-oss-120b",
+                Some("max"),
+                Some(json!({"reasoning_effort":"high"})),
+            ),
+            // unknown family: no thinking fields at all
+            ("meta.llama-4", Some("high"), None),
+            // level off: nothing, even for a reasoning Claude
+            ("anthropic.claude-sonnet-4-20250514-v2:0", None, None),
+        ];
+        for (model, level, want) in cases {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let base = mock::start_mock_bytes(resp.clone(), tx).await;
+            let d = BedrockDriver::with_base(
+                base,
+                "us-east-1".into(),
+                "AK".into(),
+                "SK".into(),
+                None,
+                model.to_string(),
+            )
+            .with_thinking(m.clone(), level.map(str::to_string));
+            d.complete(
+                &mock::test_convo(),
+                Box::new(|_: crate::model::StreamDelta| {}),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{model}: {e}"));
+            let rec = rx.recv().await.unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+            if let Some(w) = want {
+                for (k, v) in w.as_object().unwrap() {
+                    assert_eq!(&body[k], v, "{model}/{level:?}: {k} (body {body})");
+                }
+            } else {
+                for k in [
+                    "thinking",
+                    "output_config",
+                    "reasoning",
+                    "reasoning_effort",
+                    "anthropic_beta",
+                ] {
+                    assert!(
+                        body.get(k).is_none(),
+                        "{model}/{level:?}: unexpected {k} (body {body})"
+                    );
+                }
+            }
+        }
     }
 
     /// Build a full HTTP response with the binary event-stream body. The

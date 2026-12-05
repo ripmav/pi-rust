@@ -737,6 +737,15 @@ pub async fn run() -> Result<i32> {
         }
     }
     let fake_mode = builtin && provider.is_none();
+    // E5S2: the initial thinking level (config `defaultThinkingLevel`) must
+    // reach the driver (built without one) — same source the Core model
+    // tuple below is initialized with.
+    if let (Some(d), Some(l)) = (
+        provider.as_ref(),
+        agent_config.default_thinking_level.as_deref(),
+    ) {
+        d.set_thinking_level(Some(l));
+    }
     let initial_model = if fake_mode {
         json!({"id":"fake","provider":"fake"})
     } else {

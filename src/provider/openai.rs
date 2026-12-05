@@ -19,6 +19,10 @@ pub struct OpenAiDriver {
     /// `api-key` header instead of bearer (upstream azure-openai-config.ts).
     azure: Option<(String, String)>,
     client: reqwest::Client,
+    /// E5S2: thinking metadata (catalog) + the active thinking level
+    /// (shared slot — the driver is an `Arc`, swapped per model).
+    pub meta: super::ThinkingMeta,
+    pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl OpenAiDriver {
@@ -29,7 +33,22 @@ impl OpenAiDriver {
             model,
             azure: None,
             client: reqwest::Client::new(),
+            meta: super::ThinkingMeta::default(),
+            thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// E5S2: attach the catalog thinking metadata + the current level
+    /// (called from `build_provider`; tests use it directly).
+    pub fn with_thinking(mut self, meta: super::ThinkingMeta, level: Option<String>) -> Self {
+        self.meta = meta;
+        self.thinking = std::sync::Arc::new(std::sync::RwLock::new(level));
+        self
+    }
+
+    /// E5S2: set the active thinking level (shared slot; `None` = off).
+    pub fn set_thinking_level(&self, level: Option<&str>) {
+        *self.thinking.write().unwrap() = level.map(str::to_string);
     }
 
     /// `deployment` replaces the model in the URL path (the body keeps the
@@ -47,6 +66,8 @@ impl OpenAiDriver {
             model,
             azure: Some((deployment, api_version)),
             client: reqwest::Client::new(),
+            meta: super::ThinkingMeta::default(),
+            thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -178,6 +199,14 @@ impl OpenAiDriver {
     ) -> Result<AssistantTurn> {
         let tools = Self::tools_from(convo);
         let mut body = json!({"model":self.model,"stream":true,"stream_options":{"include_usage":true},"messages":Self::map_messages(convo)});
+        // E5S2: thinking-level wire parameter (reasoning_effort; typed
+        // no-op for non-reasoning models / level off).
+        let level = self.thinking.read().unwrap().clone();
+        if let Some(fields) = super::openai_thinking_fields(&self.meta, level.as_deref()) {
+            for (k, v) in fields {
+                body[k] = v;
+            }
+        }
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }

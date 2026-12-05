@@ -19,6 +19,9 @@ pub struct AnthropicDriver {
     api_key: String,
     model: String,
     client: reqwest::Client,
+    /// E5S2: thinking metadata (catalog) + the active thinking level.
+    pub meta: super::ThinkingMeta,
+    pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl AnthropicDriver {
@@ -28,7 +31,21 @@ impl AnthropicDriver {
             api_key,
             model,
             client: reqwest::Client::new(),
+            meta: super::ThinkingMeta::default(),
+            thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// E5S2: attach the catalog thinking metadata + the current level.
+    pub fn with_thinking(mut self, meta: super::ThinkingMeta, level: Option<String>) -> Self {
+        self.meta = meta;
+        self.thinking = std::sync::Arc::new(std::sync::RwLock::new(level));
+        self
+    }
+
+    /// E5S2: set the active thinking level (shared slot; `None` = off).
+    pub fn set_thinking_level(&self, level: Option<&str>) {
+        *self.thinking.write().unwrap() = level.map(str::to_string);
     }
 
     fn text_of(v: Option<&Value>) -> String {
@@ -153,6 +170,29 @@ impl AnthropicDriver {
             "stream": true,
             "messages": Self::map_messages(convo),
         });
+        // E5S2: extended thinking — upstream `adjustMaxTokensForThinking` +
+        // the budget-based `thinking` block (adaptive `forceAdaptiveThinking`
+        // is a per-model compat flag = E5S13 territory).
+        let level = self.thinking.read().unwrap().clone();
+        if let Some(l) = level.as_deref() {
+            if self.meta.reasoning {
+                let budget = super::thinking_budget(l);
+                let model_max = self
+                    .meta
+                    .max_tokens
+                    .unwrap_or(u64::from(DEFAULT_MAX_TOKENS));
+                let max_t = u64::from(DEFAULT_MAX_TOKENS)
+                    .saturating_add(budget)
+                    .min(model_max);
+                let budget = if max_t <= budget {
+                    std::cmp::min(budget, max_t.saturating_sub(super::MIN_ANSWER_TOKENS))
+                } else {
+                    budget
+                };
+                body["max_tokens"] = json!(max_t);
+                body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            }
+        }
         if let Some(sys) = Self::system_from(convo) {
             body["system"] = json!(sys);
         }

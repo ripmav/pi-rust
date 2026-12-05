@@ -19,6 +19,9 @@ pub struct GoogleDriver {
     api_key: String,
     model: String,
     client: reqwest::Client,
+    /// E5S2: thinking metadata (catalog) + the active thinking level.
+    pub meta: super::ThinkingMeta,
+    pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl GoogleDriver {
@@ -28,7 +31,21 @@ impl GoogleDriver {
             api_key,
             model,
             client: reqwest::Client::new(),
+            meta: super::ThinkingMeta::default(),
+            thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// E5S2: attach the catalog thinking metadata + the current level.
+    pub fn with_thinking(mut self, meta: super::ThinkingMeta, level: Option<String>) -> Self {
+        self.meta = meta;
+        self.thinking = std::sync::Arc::new(std::sync::RwLock::new(level));
+        self
+    }
+
+    /// E5S2: set the active thinking level (shared slot; `None` = off).
+    pub fn set_thinking_level(&self, level: Option<&str>) {
+        *self.thinking.write().unwrap() = level.map(str::to_string);
     }
 
     /// pi-format conversation -> Gemini `contents` (system goes to
@@ -160,6 +177,31 @@ impl GoogleDriver {
     ) -> Result<AssistantTurn> {
         let (system_instruction, contents) = Self::map_contents(convo);
         let mut body = json!({"contents":contents});
+        // E5S2: thinking wire — Gemini 3(-x) Pro/Flash + Gemini 4+ + Gemma 4
+        // take the discrete `thinkingLevel`; older Gemini takes
+        // `thinkingBudget` (upstream `usesGoogleThinkingLevel` /
+        // `getGoogleBudget` standard path; an unmappable level is a typed
+        // no-op — upstream throws, we omit rather than 4xx).
+        let level = self.thinking.read().unwrap().clone();
+        if let Some(l) = level.as_deref() {
+            if self.meta.reasoning {
+                if super::uses_google_thinking_level(&self.model) {
+                    let mapped = self
+                        .meta
+                        .level(l)
+                        .unwrap_or_else(|| l.to_string())
+                        .to_ascii_lowercase();
+                    if matches!(mapped.as_str(), "minimal" | "low" | "medium" | "high") {
+                        body["generationConfig"] =
+                            json!({"thinkingConfig": {"thinkingLevel": mapped.to_uppercase()}});
+                    }
+                } else {
+                    body["generationConfig"] = json!({
+                        "thinkingConfig": {"thinkingBudget": super::thinking_budget(l)}
+                    });
+                }
+            }
+        }
         if let Some(si) = system_instruction {
             body["systemInstruction"] = si;
         }
