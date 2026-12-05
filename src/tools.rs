@@ -9,18 +9,36 @@ use tokio::process::{Child, Command};
 
 use crate::edit_diff;
 
-/// v0 built-in tools: `bash`, `read`, `write`, `edit`.
+/// The default built-in tool names (upstream `DEFAULT_TOOL_NAMES`, the v0
+/// order). The model's DEFAULT set: these built-ins + all MCP/extension
+/// tools; the full registry (E5S4: eight built-ins) is reachable through
+/// the active-set override (tool selection).
+pub fn default_tool_names() -> Vec<&'static str> {
+    vec!["bash", "read", "write", "edit"]
+}
+
+/// v0 built-in tools: `bash`, `read`, `write`, `edit`; E5S4: the remaining
+/// upstream built-ins `grep`, `find`, `ls`, `powershell` (upstream
+/// `core/tools/*.ts`, pinned commit — the goldens in
+/// `tests/fixtures/tool-schemas/` pin byte-equality).
 pub fn schemas() -> Vec<Value> {
     vec![
         json!({"name":"bash","description":"Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"}},"required":["command"]}}),
         json!({"name":"read","description":"Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"number","description":"Maximum number of lines to read"}},"required":["path"]}}),
         json!({"name":"write","description":"Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write (relative or absolute)"},"content":{"type":"string","description":"Content to write to the file"}},"required":["path","content"]}}),
         json!({"name":"edit","description":"Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)"},"edits":{"type":"array","description":"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."},"newText":{"type":"string","description":"Replacement text for this targeted edit."}},"required":["oldText","newText"]}}},"required":["path","edits"]}}),
+        json!({"name":"grep","description":"Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern (regex or literal string)"},"path":{"type":"string","description":"Directory or file to search (default: current directory)"},"glob":{"type":"string","description":"Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},"ignoreCase":{"type":"boolean","description":"Case-insensitive search (default: false)"},"literal":{"type":"boolean","description":"Treat pattern as literal string instead of regex (default: false)"},"context":{"type":"number","description":"Number of lines to show before and after each match (default: 0)"},"limit":{"type":"number","description":"Maximum number of matches to return (default: 100)"}},"required":["pattern"]}}),
+        json!({"name":"find","description":"Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to 1000 results or 50KB (whichever is hit first).","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},"path":{"type":"string","description":"Directory to search in (default: current directory)"},"limit":{"type":"number","description":"Maximum number of results (default: 1000)"}},"required":["pattern"]}}),
+        json!({"name":"ls","description":"List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)"},"limit":{"type":"number","description":"Maximum number of entries to return (default: 500)"}}}}),
+        json!({"name":"powershell","description":"Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"}},"required":["command"]}}),
     ]
 }
 
 pub fn is_builtin(name: &str) -> bool {
-    matches!(name, "bash" | "read" | "write" | "edit")
+    matches!(
+        name,
+        "bash" | "read" | "write" | "edit" | "grep" | "find" | "ls" | "powershell"
+    )
 }
 
 /// Upstream registry precedence (agent-session _refreshToolRegistry): extension
@@ -74,6 +92,10 @@ pub async fn execute(name: &str, input: &Value) -> ExecResult {
         "read" => read(input),
         "write" => write(input),
         "edit" => edit(input),
+        "grep" => grep_tool(input).await,
+        "find" => find_tool(input).await,
+        "ls" => ls_tool(input),
+        "powershell" => powershell(input).await,
         _ => ExecResult::err(format!("unknown built-in tool: {name}")),
     }
 }
@@ -339,24 +361,11 @@ async fn bash(input: &Value) -> ExecResult {
     let Some(command) = input.get("command").and_then(Value::as_str) else {
         return ExecResult::err("bash: missing string field `command`".into());
     };
-    // Upstream `resolveTimeoutMs`: finite positive seconds, max 2^31-1 ms
-    // (JS prints the maximum as 2147483.647).
-    let timeout = match input.get("timeout") {
-        None => None,
-        Some(v) => {
-            let t = match v.as_f64() {
-                Some(t) if t.is_finite() && t > 0.0 => t,
-                _ => {
-                    return ExecResult::err(
-                        "Invalid timeout: must be a finite number of seconds".into(),
-                    )
-                }
-            };
-            if t * 1000.0 > 2_147_483_647.0 {
-                return ExecResult::err("Invalid timeout: maximum is 2147483.647 seconds".into());
-            }
-            Some((t, std::time::Duration::from_secs_f64(t)))
-        }
+    // Upstream `resolveTimeoutMs`: shared by bash/powershell (identical
+    // validation messages — both use the bash input schema).
+    let timeout = match parse_shell_timeout(input) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     // WP-1008: on Windows the default `bash` on PATH is the WSL launcher
     // (System32\bash.exe), which exits 1 without an installed distro —
@@ -383,17 +392,36 @@ async fn bash(input: &Value) -> ExecResult {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    run_shell(
+        &mut cmd,
+        if cfg!(windows) {
+            "bash: failed to start — no POSIX shell found (the bash tool needs Git for Windows or a WSL distribution on Windows)"
+        } else {
+            "bash: failed to start"
+        },
+        timeout,
+    )
+    .await
+}
+
+/// E5S4: the shared shell execution (upstream `createShellToolDefinition`
+/// execute tail, bash + powershell): spawn with ignored stdin, the
+/// tail-truncating capture, the optional timeout, the "(no output)"
+/// placeholder, the truncation notices, the upstream details keys
+/// (output/truncated/exit_code/wall_time_seconds) and the exit-code error
+/// text. `spawn_error` is the message when the child cannot start.
+async fn run_shell(
+    cmd: &mut Command,
+    spawn_error: &str,
+    timeout: Option<(f64, std::time::Duration)>,
+) -> ExecResult {
     let Ok(mut child) = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
     else {
-        return ExecResult::err(if cfg!(windows) {
-            "bash: failed to start — no POSIX shell found (the bash tool needs Git for Windows or a WSL distribution on Windows)".into()
-        } else {
-            "bash: failed to start".into()
-        });
+        return ExecResult::err(spawn_error.to_string());
     };
     let wall_start = std::time::Instant::now();
     let mut capture = BashCapture::new();
@@ -497,6 +525,717 @@ async fn bash(input: &Value) -> ExecResult {
             terminate: false,
         }
     }
+}
+
+/// Upstream `resolveTimeoutMs`: finite positive seconds, max 2^31-1 ms
+/// (JS prints the maximum as 2147483.647). Shared by bash/powershell.
+fn parse_shell_timeout(input: &Value) -> Result<Option<(f64, std::time::Duration)>, ExecResult> {
+    match input.get("timeout") {
+        None => Ok(None),
+        Some(v) => {
+            let t = match v.as_f64() {
+                Some(t) if t.is_finite() && t > 0.0 => t,
+                _ => {
+                    return Err(ExecResult::err(
+                        "Invalid timeout: must be a finite number of seconds".into(),
+                    ))
+                }
+            };
+            if t * 1000.0 > 2_147_483_647.0 {
+                return Err(ExecResult::err(
+                    "Invalid timeout: maximum is 2147483.647 seconds".into(),
+                ));
+            }
+            Ok(Some((t, std::time::Duration::from_secs_f64(t))))
+        }
+    }
+}
+
+// --- E5S4: the remaining upstream built-ins (core/tools/{grep,find,ls,powershell}.ts, pinned commit). ---
+/// Upstream `truncate.ts`: max chars per grep match line.
+const GREP_MAX_LINE_LENGTH: usize = 500;
+
+/// Upstream `truncateLine`: at most `max` chars, `... [truncated]` suffix.
+/// (Rust chars, not JS UTF-16 units — the surrogate-pair edge of
+/// `sliceHead` is unreachable in the difference: a cut inside a surrogate
+/// pair is a cut inside one Rust char, which we never do.)
+fn truncate_line_chars(line: &str, max: usize) -> (String, bool) {
+    if line.chars().count() <= max {
+        (line.to_string(), false)
+    } else {
+        (
+            format!(
+                "{}... [truncated]",
+                line.chars().take(max).collect::<String>()
+            ),
+            true,
+        )
+    }
+}
+
+/// Inverse of `b64` (rg's `--json` emits non-UTF-8 path/line data as
+/// base64 `bytes`). Standard alphabet, `=` padding, no line breaks.
+fn b64_decode(s: &str) -> Vec<u8> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0;
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let Some(v) = val(c) else {
+            continue;
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+/// Decode an rg `--json` text field (`{text}` or base64 `{bytes}`).
+fn decode_rg_text(v: Option<&Value>) -> String {
+    match v {
+        Some(o) => {
+            if let Some(t) = o.get("text").and_then(Value::as_str) {
+                return t.to_string();
+            }
+            if let Some(b) = o.get("bytes").and_then(Value::as_str) {
+                return String::from_utf8_lossy(&b64_decode(b)).into_owned();
+            }
+            String::new()
+        }
+        None => String::new(),
+    }
+}
+
+/// Upstream grep: local ripgrep (`rg --no-config --json ...`), matches with
+/// file:line, context lines, the 100-match limit with its trailing-context
+/// window, 500-char line truncation, the 50KB byte cap.
+/// Divergence: no `ensureTool` auto-download — `rg` must be on PATH (the
+/// spawn failure surfaces as `Failed to run ripgrep: ...`).
+async fn grep_tool(input: &Value) -> ExecResult {
+    let Some(pattern) = input.get("pattern").and_then(Value::as_str) else {
+        return ExecResult::err("grep: missing string field `pattern`".into());
+    };
+    let search_path = resolve_read_path(input.get("path").and_then(Value::as_str).unwrap_or("."));
+    let glob = input.get("glob").and_then(Value::as_str);
+    let ignore_case = input
+        .get("ignoreCase")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let literal = input
+        .get("literal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Upstream clamps to MAX_SAFE_INTEGER (here i64 max — String() would
+    // never yield exponent notation).
+    let context_value = input
+        .get("context")
+        .and_then(Value::as_u64)
+        .filter(|c| *c > 0)
+        .unwrap_or(0)
+        .min(i64::MAX as u64);
+    let effective_limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|l| l.max(1))
+        .unwrap_or(100);
+
+    let is_directory = match std::fs::metadata(&search_path) {
+        Ok(md) => md.is_dir(),
+        Err(_) => return ExecResult::err(format!("Path not found: {}", search_path.display())),
+    };
+    // Upstream `formatPath`: directory search → path relative to the search
+    // root (posix separators); single-file search → the basename.
+    let format_path = |file: &str| -> String {
+        if is_directory {
+            let resolved = search_path.join(file);
+            if let Ok(rel) = resolved.strip_prefix(&search_path) {
+                if !rel.as_os_str().is_empty() && !rel.starts_with("..") {
+                    return rel.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+        Path::new(file)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.to_string())
+    };
+
+    // Upstream: rg never matches a leading "./" ("./src/*.ts" finds nothing),
+    // so drop it; "!" negates (kept).
+    let glob_arg = glob.map(|g| {
+        let (neg, rest) = match g.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, g),
+        };
+        let mut rest = rest;
+        while let Some(r2) = rest.strip_prefix("./") {
+            rest = r2;
+        }
+        if neg {
+            format!("!{rest}")
+        } else {
+            rest.to_string()
+        }
+    });
+    let mut args: Vec<String> = vec![
+        "--no-config".into(),
+        "--json".into(),
+        "--line-number".into(),
+        "--color=never".into(),
+        "--hidden".into(),
+    ];
+    if ignore_case {
+        args.push("--ignore-case".into());
+    }
+    if literal {
+        args.push("--fixed-strings".into());
+    }
+    if let Some(g) = &glob_arg {
+        args.push("--glob".into());
+        args.push(g.clone());
+    }
+    if context_value > 0 {
+        args.push("--context".into());
+        args.push(context_value.to_string());
+    }
+    // Upstream: rg roots --glob at its own cwd, so a directory search runs
+    // inside searchPath (searching "." — a symlinked searchPath would not
+    // lie under the glob root otherwise).
+    args.push("--".into());
+    args.push(pattern.to_string());
+    args.push(if is_directory {
+        ".".to_string()
+    } else {
+        search_path.to_string_lossy().into_owned()
+    });
+
+    let mut cmd = Command::new("rg");
+    cmd.args(&args);
+    if is_directory {
+        cmd.current_dir(&search_path);
+    }
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return ExecResult::err(format!("Failed to run ripgrep: {e}")),
+    };
+    let mut stderr = String::new();
+    let stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = stdout.lines();
+
+    let output_lines: Vec<String> = Vec::new();
+    let output_bytes: u64 = 0;
+    let output_line_count: usize = 0;
+    let mut match_count: u64 = 0;
+    let mut match_limit_reached = false;
+    let lines_truncated = false;
+    let last_file: Option<String> = None;
+    let mut limit_hit = false;
+    let mut trailing_context_end: u64 = 0;
+    let mut done = false;
+    // Upstream `pushLine`: one output row (match or context), byte-budgeted.
+    let push_line =
+        |file: &str,
+         line_number: u64,
+         line_text: &str,
+         is_match: bool,
+         state: &mut (Vec<String>, u64, usize, bool, Option<String>)| {
+            let (lines_out, bytes, count, ltr, last) = state;
+            *last = Some(file.to_string());
+            let rel = format_path(file);
+            // Strip only the line terminator: a lone CR inside a line is content.
+            let sanitized = line_text
+                .strip_suffix("\r\n")
+                .or_else(|| line_text.strip_suffix('\n'))
+                .or_else(|| line_text.strip_suffix('\r'))
+                .unwrap_or(line_text);
+            let (truncated_text, was) = truncate_line_chars(sanitized, GREP_MAX_LINE_LENGTH);
+            if was {
+                *ltr = true;
+            }
+            let out_line = if is_match {
+                format!("{rel}:{line_number}: {truncated_text}")
+            } else {
+                format!("{rel}-{line_number}- {truncated_text}")
+            };
+            let out_line_len = out_line.len() as u64;
+            // Byte truncation below drops everything past the cap, so keep
+            // counting but stop storing (upstream).
+            if bytes.saturating_sub(1) <= DEFAULT_MAX_BYTES as u64 {
+                lines_out.push(out_line);
+            }
+            *bytes += out_line_len + 1;
+            *count += 1;
+        };
+    let mut state: (Vec<String>, u64, usize, bool, Option<String>) = (
+        output_lines,
+        output_bytes,
+        output_line_count,
+        lines_truncated,
+        last_file,
+    );
+    while !done {
+        let Ok(Some(line)) = lines.next_line().await else {
+            break;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let etype = event.get("type").and_then(Value::as_str);
+        let is_match = etype == Some("match");
+        if !is_match && etype != Some("context") {
+            continue;
+        }
+        let data = event.get("data");
+        let file_path = decode_rg_text(data.and_then(|d| d.get("path")));
+        let line_number = data
+            .and_then(|d| d.get("line_number"))
+            .and_then(Value::as_u64);
+        if file_path.is_empty() || line_number.is_none() {
+            continue;
+        }
+        let line_number = line_number.unwrap();
+        let line_text = decode_rg_text(data.and_then(|d| d.get("lines")));
+        if !limit_hit {
+            push_line(&file_path, line_number, &line_text, is_match, &mut state);
+            if is_match {
+                match_count += 1;
+                if match_count >= effective_limit {
+                    limit_hit = true;
+                    trailing_context_end = line_number.saturating_add(context_value);
+                }
+            }
+            continue;
+        }
+        let in_window =
+            state.4.as_deref() == Some(file_path.as_str()) && line_number <= trailing_context_end;
+        // A match inside the last match's trailing context is shown as context.
+        if in_window {
+            push_line(&file_path, line_number, &line_text, false, &mut state);
+        }
+        // Only another match proves that the limit cut results off.
+        if is_match {
+            match_limit_reached = true;
+        }
+        if match_limit_reached && !(in_window && line_number < trailing_context_end) {
+            done = true;
+            let _ = child.start_kill();
+        }
+    }
+    let status = child.wait().await.ok();
+    if let Some(mut err) = child.stderr.take() {
+        use tokio::io::AsyncReadExt;
+        let mut err_bytes = Vec::new();
+        let _ = err.read_to_end(&mut err_bytes).await;
+        stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+    }
+    let (output_lines, output_bytes, output_line_count, lines_truncated, _) = state;
+    let code = status.and_then(|s| s.code()).unwrap_or(1);
+    if !done && !(0..=1).contains(&code) {
+        let msg = stderr.trim();
+        return ExecResult::err(if msg.is_empty() {
+            format!("ripgrep exited with code {code}")
+        } else {
+            msg.to_string()
+        });
+    }
+    if match_count == 0 {
+        return ExecResult::text("No matches found".to_string());
+    }
+    let raw = output_lines.join("\n");
+    // Upstream: head truncation (maxLines: Infinity — the 2000-line default
+    // is effectively never the binding limit here; the byte cap decides).
+    let t = truncate_head(&raw);
+    let mut details = json!({});
+    let mut notices: Vec<String> = Vec::new();
+    if match_limit_reached {
+        notices.push(format!(
+            "{effective_limit} matches limit reached. Use limit={} for more, or refine pattern",
+            effective_limit.saturating_mul(2)
+        ));
+        details["matchLimitReached"] = json!(effective_limit);
+    }
+    if t.truncated {
+        notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
+        let mut truncation = truncation_details(&t)["truncation"].clone();
+        // Upstream: the totals count the lines/bytes past the byte cap that
+        // were counted but not stored.
+        truncation["totalLines"] = json!(output_line_count);
+        truncation["totalBytes"] = json!(output_bytes.saturating_sub(1));
+        details["truncation"] = truncation;
+    }
+    if lines_truncated {
+        notices.push(format!(
+            "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines"
+        ));
+        details["linesTruncated"] = json!(true);
+    }
+    let mut output = t.content;
+    if !notices.is_empty() {
+        output.push_str(&format!("\n\n[{}]", notices.join(". ")));
+    }
+    ExecResult {
+        content: json!([{"type":"text","text":output}]),
+        details,
+        is_error: false,
+        terminate: false,
+    }
+}
+
+/// Upstream `find`: local fd (`fd --color=never --hidden ...`), glob
+/// basename or (with a "/") full-path patterns, fd's smart case, the 1000
+/// result limit (one past the limit proves "more"), the 50KB byte cap.
+/// Divergences: no `ensureTool` auto-download (`fd` must be on PATH), and
+/// no Windows `minimatch` fallback for old fd's `--full-path` bug (the CI
+/// fd is current; shortcut: re-add if an old-fd Windows environment
+/// appears).
+async fn find_tool(input: &Value) -> ExecResult {
+    let Some(pattern) = input.get("pattern").and_then(Value::as_str) else {
+        return ExecResult::err("find: missing string field `pattern`".into());
+    };
+    let search_path = resolve_read_path(input.get("path").and_then(Value::as_str).unwrap_or("."));
+    let effective_limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|l| l.max(1))
+        .unwrap_or(1000);
+    if !search_path.exists() {
+        return ExecResult::err(format!("Path not found: {}", search_path.display()));
+    }
+    // Upstream: fd normally ignores .gitignore outside git repos — keep
+    // --no-require-git there; inside repos use fd's default git-aware
+    // behavior (parent .gitignore rules stop at nested repo boundaries).
+    let mut inside_git_repo = false;
+    let mut current = search_path.clone();
+    loop {
+        if current.join(".git").exists() {
+            inside_git_repo = true;
+            break;
+        }
+        match current.parent() {
+            Some(p) if p != &current => current = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    // Upstream: fd's full paths never contain "/./" — drop a leading "./".
+    let effective_pattern = pattern.trim_start_matches("./");
+    let is_path_pattern = effective_pattern.contains('/');
+    // fd's smart case: an all-lowercase pattern matches case-insensitively.
+    let ignore_case = effective_pattern == effective_pattern.to_lowercase();
+    let is_relative_path_pattern = is_path_pattern && !Path::new(effective_pattern).is_absolute();
+    let mut args: Vec<String> = vec!["--color=never".into(), "--hidden".into()];
+    if !inside_git_repo {
+        args.push("--no-require-git".into());
+    }
+    // Upstream: one result past the limit tells "exactly N matches" apart
+    // from "more than N".
+    args.push("--glob".into());
+    args.push("--max-results".into());
+    args.push((effective_limit + 1).to_string());
+    let mut effective_pattern = effective_pattern.to_string();
+    if is_path_pattern {
+        args.push("--full-path".into());
+    }
+    if is_relative_path_pattern {
+        // fd matches the absolute path — prefix the glob-escaped search
+        // path (smart case is decided by the user's pattern, set explicitly).
+        let escaped_root = search_path
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .chars()
+            .map(|c| match c {
+                '\\' | '*' | '?' | '[' | ']' | '{' | '}' => format!("\\{c}"),
+                other => other.to_string(),
+            })
+            .collect::<String>();
+        effective_pattern = format!("{escaped_root}/{effective_pattern}");
+        if ignore_case {
+            args.push("--ignore-case".into());
+        }
+    }
+    args.push("--".into());
+    args.push(effective_pattern);
+    args.push(search_path.to_string_lossy().into_owned());
+
+    let mut child = match Command::new("fd")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return ExecResult::err(format!("Failed to run fd: {e}")),
+    };
+    let mut stderr = String::new();
+    let stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = stdout.lines();
+    let mut stored: Vec<String> = Vec::new();
+    let mut result_count: u64 = 0;
+    let mut output_bytes: u64 = 0;
+    let mut result_limit_reached = false;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        // Upstream `relativizeFindResultPath`: relative to the search root,
+        // posix separators, a trailing separator preserved.
+        let had_trailing = line.ends_with('/') || line.ends_with('\\');
+        let rel = Path::new(&line)
+            .strip_prefix(&search_path)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| line.replace('\\', "/"));
+        let result = if had_trailing && !rel.ends_with('/') {
+            format!("{rel}/")
+        } else {
+            rel
+        };
+        if result_count == effective_limit {
+            result_limit_reached = true;
+            let _ = child.start_kill();
+            break;
+        }
+        result_count += 1;
+        if output_bytes.saturating_sub(1) <= DEFAULT_MAX_BYTES as u64 {
+            stored.push(result.clone());
+        }
+        // Each result counted with a trailing newline (upstream).
+        output_bytes += result.len() as u64 + 1;
+    }
+    if let Some(mut err) = child.stderr.take() {
+        use tokio::io::AsyncReadExt;
+        let mut err_bytes = Vec::new();
+        let _ = err.read_to_end(&mut err_bytes).await;
+        stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+    }
+    let status = child.wait().await.ok();
+    let code = status.and_then(|s| s.code()).unwrap_or(1);
+    if code != 0 && result_count == 0 {
+        let msg = stderr.trim();
+        return ExecResult::err(if msg.is_empty() {
+            format!("fd exited with code {code}")
+        } else {
+            msg.to_string()
+        });
+    }
+    if result_count == 0 {
+        return ExecResult::text("No files found matching pattern".to_string());
+    }
+    let raw = stored.join("\n");
+    let t = truncate_head(&raw);
+    let mut details = json!({});
+    let mut notices: Vec<String> = Vec::new();
+    if result_limit_reached {
+        notices.push(format!(
+            "{effective_limit} results limit reached. Use limit={} for more, or refine pattern",
+            effective_limit.saturating_mul(2)
+        ));
+        details["resultLimitReached"] = json!(effective_limit);
+    }
+    if t.truncated {
+        notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
+        details["truncation"] = truncation_details(&t)["truncation"].clone();
+    }
+    let mut output = t.content;
+    if !notices.is_empty() {
+        output.push_str(&format!("\n\n[{}]", notices.join(". ")));
+    }
+    ExecResult {
+        content: json!([{"type":"text","text":output}]),
+        details,
+        is_error: false,
+        terminate: false,
+    }
+}
+
+/// Upstream `ls`: sorted (case-insensitive) entry names with a `/` suffix
+/// for directories, dotfiles included, the 500-entry limit and the 50KB
+/// byte cap. Entries that cannot be stat'd are skipped.
+fn ls_tool(input: &Value) -> ExecResult {
+    let dir_path = resolve_read_path(input.get("path").and_then(Value::as_str).unwrap_or("."));
+    let effective_limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|l| l.max(1))
+        .unwrap_or(500) as usize;
+    if !dir_path.exists() {
+        return ExecResult::err(format!("Path not found: {}", dir_path.display()));
+    }
+    let Ok(md) = std::fs::metadata(&dir_path) else {
+        return ExecResult::err(format!("Path not found: {}", dir_path.display()));
+    };
+    if !md.is_dir() {
+        return ExecResult::err(format!("Not a directory: {}", dir_path.display()));
+    }
+    let entries = match std::fs::read_dir(&dir_path) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Vec<_>>(),
+        Err(e) => return ExecResult::err(format!("Cannot read directory: {e}")),
+    };
+    // Upstream: case-insensitive alphabetical sort (localeCompare on the
+    // lowercased name — codepoint order on lowercased ASCII).
+    let mut entries = entries;
+    entries.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    let mut results: Vec<String> = Vec::new();
+    let mut entry_limit_reached = false;
+    for entry in &entries {
+        if results.len() >= effective_limit {
+            entry_limit_reached = true;
+            break;
+        }
+        let full = dir_path.join(entry);
+        let Ok(entry_md) = std::fs::metadata(&full) else {
+            continue; // skip entries we cannot stat
+        };
+        let suffix = if entry_md.is_dir() { "/" } else { "" };
+        results.push(format!("{entry}{suffix}"));
+    }
+    if results.is_empty() {
+        return ExecResult::text("(empty directory)".to_string());
+    }
+    let raw = results.join("\n");
+    let t = truncate_head(&raw);
+    let mut details = json!({});
+    let mut notices: Vec<String> = Vec::new();
+    if entry_limit_reached {
+        notices.push(format!(
+            "{effective_limit} entries limit reached. Use limit={} for more",
+            effective_limit.saturating_mul(2)
+        ));
+        details["entryLimitReached"] = json!(effective_limit);
+    }
+    if t.truncated {
+        notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
+        details["truncation"] = truncation_details(&t)["truncation"].clone();
+    }
+    let mut output = t.content;
+    if !notices.is_empty() {
+        output.push_str(&format!("\n\n[{}]", notices.join(". ")));
+    }
+    ExecResult {
+        content: json!([{"type":"text","text":output}]),
+        details,
+        is_error: false,
+        terminate: false,
+    }
+}
+
+/// Upstream `powershell`: the bash input schema run through
+/// `pwsh`/`powershell` with a UTF-8 output prefix and (Windows PowerShell
+/// 5.1 only) the exit-code suffix. Same capture/truncation/exit semantics
+/// as `bash` via `run_shell`.
+async fn powershell(input: &Value) -> ExecResult {
+    let Some(command) = input.get("command").and_then(Value::as_str) else {
+        return ExecResult::err("powershell: missing string field `command`".into());
+    };
+    let timeout = match parse_shell_timeout(input) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    #[cfg(not(windows))]
+    {
+        let _ = (command, timeout);
+        return ExecResult::err("The powershell tool is only available on Windows.".into());
+    }
+    #[cfg(windows)]
+    {
+        let Some(shell) = find_powershell() else {
+            return ExecResult::err(
+                "No PowerShell executable found. Install PowerShell or add powershell.exe/pwsh.exe to PATH.".into(),
+            );
+        };
+        // Upstream: a final backtick would continue the user's last line
+        // into the suffix, so leave such commands unchanged.
+        let is_ws5 = shell
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("powershell.exe"))
+            .unwrap_or(false);
+        let suffix = if is_ws5 && !command.ends_with('`') {
+            "\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and (\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) { exit 0 }\nexit 1"
+        } else {
+            ""
+        };
+        let full = format!(
+            "try {{ [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 }} catch {{}}\n{command}{suffix}"
+        );
+        let mut cmd = Command::new(shell);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+        ]);
+        cmd.arg(full);
+        run_shell(&mut cmd, "powershell: failed to start", timeout).await
+    }
+}
+
+/// PATH lookup (upstream `findExecutableOnPath`).
+#[cfg(windows)]
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Upstream `getPowerShellConfig`: prefer PowerShell 7 (`pwsh.exe`) when
+/// available, then Windows PowerShell 5.1.
+#[cfg(windows)]
+fn find_powershell() -> Option<PathBuf> {
+    if let Some(p) = find_on_path("pwsh.exe") {
+        return Some(p);
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let p7 = Path::new(&pf).join(r"PowerShell\7\pwsh.exe");
+        if p7.is_file() {
+            return Some(p7);
+        }
+    }
+    if let Some(p) = find_on_path("powershell.exe") {
+        return Some(p);
+    }
+    if let Some(sr) = std::env::var_os("SystemRoot") {
+        let p5 = Path::new(&sr).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if p5.is_file() {
+            return Some(p5);
+        }
+    }
+    None
 }
 
 /// Upstream read-tool caps (truncate.ts): 2000 lines or 50KB, whichever is hit first.
@@ -2137,14 +2876,34 @@ mod tests {
     #[tokio::test]
     async fn preserve_tool_registration_and_write_dispatch() {
         // PRESERVE: WP-503 adds edit to schemas()/is_builtin()/execute(); the existing
-        // entries and the write dispatch (pinned by WP-502) must be unchanged.
+        // entries and the write dispatch (pinned by WP-502) must be unchanged. E5S4
+        // appends the four remaining upstream built-ins (order: v0 set first).
         let names: Vec<String> = schemas()
             .into_iter()
             .map(|s| s["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names, vec!["bash", "read", "write", "edit"]);
+        assert_eq!(
+            names,
+            vec![
+                "bash",
+                "read",
+                "write",
+                "edit",
+                "grep",
+                "find",
+                "ls",
+                "powershell"
+            ]
+        );
         assert!(
-            is_builtin("bash") && is_builtin("read") && is_builtin("write") && is_builtin("edit")
+            is_builtin("bash")
+                && is_builtin("read")
+                && is_builtin("write")
+                && is_builtin("edit")
+                && is_builtin("grep")
+                && is_builtin("find")
+                && is_builtin("ls")
+                && is_builtin("powershell")
         );
         assert!(!is_builtin("nope"));
         let dir = tmpdir();
@@ -2159,7 +2918,16 @@ mod tests {
     // (golden files from the pinned upstream, tests/fixtures/tool-schemas/).
     #[test]
     fn builtin_schemas_match_upstream_goldens() {
-        for name in ["bash", "read", "write", "edit"] {
+        for name in [
+            "bash",
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "find",
+            "ls",
+            "powershell",
+        ] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("tests/fixtures/tool-schemas/{name}.json"));
             let golden: Value =
@@ -2187,7 +2955,17 @@ mod tests {
         let names: Vec<&str> = merged.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(
             names,
-            vec!["bash", "read", "write", "edit", "custom"],
+            vec![
+                "bash",
+                "read",
+                "write",
+                "edit",
+                "grep",
+                "find",
+                "ls",
+                "powershell",
+                "custom",
+            ],
             "shadowed read keeps its position, custom appends"
         );
         assert_eq!(
@@ -2197,5 +2975,279 @@ mod tests {
         // Unchanged built-ins stay intact.
         let plain = merge_with_extensions(schemas(), vec![]);
         assert_eq!(plain, schemas());
+    }
+
+    // --- E5S4: the four new built-ins (fixture tests, upstream behavior). ---
+
+    #[tokio::test]
+    async fn grep_matches_relative_paths_and_context() {
+        let dir = tmpdir();
+        std::fs::write(
+            dir.join("a.txt"),
+            "line one\nNEEDLE alpha\nline three\nline four\nNEEDLE beta\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.txt"), "no match here\nNEEDLE gamma\n").unwrap();
+        let r = execute(
+            "grep",
+            &json!({"pattern": "NEEDLE", "path": dir.to_string_lossy(), "context": 1}),
+        )
+        .await;
+        assert!(!r.is_error, "{}", text(&r));
+        let t = text(&r);
+        // Upstream order: the context before a match precedes it (both files).
+        let expected = format!(
+            "a.txt-1- line one\na.txt:2: NEEDLE alpha\na.txt-3- line three\na.txt-4- line four\na.txt:5: NEEDLE beta\nb.txt-1- no match here\nb.txt:2: NEEDLE gamma"
+        );
+        assert_eq!(t, expected, "{t}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grep_limit_notice_and_details() {
+        let dir = tmpdir();
+        std::fs::write(dir.join("a.txt"), "NEEDLE 1\nNEEDLE 2\nNEEDLE 3\n").unwrap();
+        let r = execute(
+            "grep",
+            &json!({"pattern": "NEEDLE", "path": dir.to_string_lossy(), "limit": 2}),
+        )
+        .await;
+        assert!(!r.is_error, "{}", text(&r));
+        let t = text(&r);
+        assert!(
+            t.starts_with("a.txt:1: NEEDLE 1\na.txt:2: NEEDLE 2\n\n["),
+            "two matches then the notice\n{t}"
+        );
+        assert!(
+            t.contains("[2 matches limit reached. Use limit=4 for more, or refine pattern]"),
+            "{t}"
+        );
+        assert_eq!(r.details["matchLimitReached"], json!(2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grep_literal_and_ignore_case_and_file_path() {
+        let dir = tmpdir();
+        std::fs::write(dir.join("a.txt"), "a.b\naxb\nab\n").unwrap();
+        // Regex default: the dot is any char — lines 1 and 2 (line 3 is too short).
+        let r = execute(
+            "grep",
+            &json!({"pattern": "a.b", "path": dir.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(text(&r), "a.txt:1: a.b\na.txt:2: axb", "{}", text(&r));
+        // Literal: the dot is exact — only line 1.
+        let r = execute(
+            "grep",
+            &json!({"pattern": "a.b", "path": dir.to_string_lossy(), "literal": true}),
+        )
+        .await;
+        assert_eq!(text(&r), "a.txt:1: a.b", "{}", text(&r));
+        // ignoreCase: an uppercase pattern matches the lowercase lines.
+        let r = execute(
+            "grep",
+            &json!({"pattern": "A.B", "path": dir.to_string_lossy(), "ignoreCase": true}),
+        )
+        .await;
+        assert_eq!(text(&r), "a.txt:1: a.b\na.txt:2: axb", "{}", text(&r));
+        // Single-file search: the basename in the output.
+        let r = execute(
+            "grep",
+            &json!({"pattern": "ab", "path": dir.join("a.txt").to_string_lossy(), "literal": true}),
+        )
+        .await;
+        assert_eq!(text(&r), "a.txt:3: ab", "{}", text(&r));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grep_no_matches_and_path_not_found() {
+        let dir = tmpdir();
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let r = execute(
+            "grep",
+            &json!({"pattern": "NOPE", "path": dir.to_string_lossy()}),
+        )
+        .await;
+        assert!(!r.is_error);
+        assert_eq!(text(&r), "No matches found");
+        let r = execute(
+            "grep",
+            &json!({"pattern": "x", "path": dir.join("missing").to_string_lossy()}),
+        )
+        .await;
+        assert!(r.is_error);
+        assert!(text(&r).starts_with("Path not found:"), "{}", text(&r));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(not(windows))]
+    async fn find_basename_pattern_any_depth_and_path_pattern_anchored() {
+        let dir = tmpdir();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("x.txt"), "x").unwrap();
+        std::fs::write(dir.join("sub").join("y.txt"), "y").unwrap();
+        std::fs::write(dir.join("sub").join("z.md"), "z").unwrap();
+        std::fs::write(dir.join("top.md"), "t").unwrap();
+        // "*.txt" (no "/") matches file names at any depth.
+        let r = execute(
+            "find",
+            &json!({"pattern": "*.txt", "path": dir.to_string_lossy()}),
+        )
+        .await;
+        assert!(!r.is_error, "{}", text(&r));
+        let t = text(&r);
+        let mut out: Vec<&str> = t.lines().collect();
+        out.sort();
+        assert_eq!(out, vec!["sub/y.txt", "x.txt"], "{t}");
+        // "sub/*.txt" (a path pattern) is anchored at the search root.
+        let r = execute(
+            "find",
+            &json!({"pattern": "sub/*.txt", "path": dir.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(text(&r), "sub/y.txt", "{}", text(&r));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(not(windows))]
+    async fn find_limit_no_matches_and_path_not_found() {
+        let dir = tmpdir();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("b.txt"), "b").unwrap();
+        std::fs::write(dir.join("c.txt"), "c").unwrap();
+        let r = execute(
+            "find",
+            &json!({"pattern": "*.txt", "path": dir.to_string_lossy(), "limit": 2}),
+        )
+        .await;
+        assert!(!r.is_error, "{}", text(&r));
+        let t = text(&r);
+        let out: Vec<&str> = t.lines().take_while(|l| !l.is_empty()).collect();
+        assert_eq!(out.len(), 2, "{t}");
+        assert!(
+            t.contains("[2 results limit reached. Use limit=4 for more, or refine pattern]"),
+            "{t}"
+        );
+        assert_eq!(r.details["resultLimitReached"], json!(2));
+        let r = execute(
+            "find",
+            &json!({"pattern": "*.nope", "path": dir.to_string_lossy()}),
+        )
+        .await;
+        assert!(!r.is_error);
+        assert_eq!(text(&r), "No files found matching pattern");
+        let r = execute(
+            "find",
+            &json!({"pattern": "*.txt", "path": dir.join("missing").to_string_lossy()}),
+        )
+        .await;
+        assert!(r.is_error);
+        assert!(text(&r).starts_with("Path not found:"), "{}", text(&r));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ls_sorted_dotfiles_dir_suffix_and_limits() {
+        let dir = tmpdir();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join(".hidden"), "h").unwrap();
+        std::fs::write(dir.join("10.txt"), "10").unwrap();
+        std::fs::write(dir.join("2.txt"), "2").unwrap();
+        std::fs::write(dir.join("a.md"), "a").unwrap();
+        std::fs::write(dir.join("B.txt"), "B").unwrap();
+        std::fs::write(dir.join("sub").join("in.txt"), "in").unwrap();
+        let r = execute("ls", &json!({"path": dir.to_string_lossy()})).await;
+        assert!(!r.is_error, "{}", text(&r));
+        // Case-insensitive alphabetical: .hidden < 10.txt < 2.txt < a.md < B.txt < sub/.
+        assert_eq!(
+            text(&r),
+            ".hidden\n10.txt\n2.txt\na.md\nB.txt\nsub/",
+            "{}",
+            text(&r)
+        );
+        // The entry limit + notice.
+        let r = execute("ls", &json!({"path": dir.to_string_lossy(), "limit": 2})).await;
+        let t = text(&r);
+        let out: Vec<&str> = t.lines().take_while(|l| !l.is_empty()).collect();
+        assert_eq!(out.len(), 2, "{t}");
+        assert!(
+            t.contains("[2 entries limit reached. Use limit=4 for more]"),
+            "{t}"
+        );
+        assert_eq!(r.details["entryLimitReached"], json!(2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ls_empty_and_not_a_directory() {
+        let dir = tmpdir();
+        let r = execute("ls", &json!({"path": dir.to_string_lossy()})).await;
+        assert_eq!(text(&r), "(empty directory)");
+        let f = dir.join("f.txt");
+        std::fs::write(&f, "x").unwrap();
+        let r = execute("ls", &json!({"path": f.to_string_lossy()})).await;
+        assert!(r.is_error);
+        assert!(text(&r).starts_with("Not a directory:"), "{}", text(&r));
+        let r = execute(
+            "ls",
+            &json!({"path": dir.join("missing").to_string_lossy()}),
+        )
+        .await;
+        assert!(r.is_error);
+        assert!(text(&r).starts_with("Path not found:"), "{}", text(&r));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn find_windows_basic() {
+        // fd on Windows normalizes path casing (the runner's short temp name
+        // vs the resolved one), so the strict relative-path assertions are
+        // unix-only — here: the files are found, the others are not.
+        let dir = tmpdir();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("x.txt"), "x").unwrap();
+        std::fs::write(dir.join("sub").join("y.txt"), "y").unwrap();
+        std::fs::write(dir.join("top.md"), "t").unwrap();
+        let r = execute(
+            "find",
+            &json!({"pattern": "*.txt", "path": dir.to_string_lossy()}),
+        )
+        .await;
+        assert!(!r.is_error, "{}", text(&r));
+        let t = text(&r);
+        assert!(t.contains("x.txt"), "{t}");
+        assert!(t.contains("y.txt"), "{t}");
+        assert!(!t.contains("top.md"), "{t}");
+        let r = execute(
+            "find",
+            &json!({"pattern": "*.nope", "path": dir.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(text(&r), "No files found matching pattern");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn powershell_requires_windows() {
+        let r = execute("powershell", &json!({"command": "Write-Output hi"})).await;
+        #[cfg(not(windows))]
+        {
+            assert!(r.is_error);
+            assert_eq!(
+                text(&r),
+                "The powershell tool is only available on Windows."
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(!r.is_error, "{}", text(&r));
+            assert!(text(&r).contains("hi"), "{}", text(&r));
+            assert_eq!(r.details["exit_code"], json!(0));
+        }
     }
 }

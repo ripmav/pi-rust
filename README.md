@@ -158,6 +158,7 @@ milestone (all milestone stacks are merged into `main`):
 | upstream session-file format, `--resume`/`--fork` | ✅ M3 |
 | `~/.pi/agent` config, model catalog, auth storage | ✅ M3 |
 | built-in tools parity (read/write/edit/bash) | ✅ M5 |
+| remaining built-ins (grep/find/ls + Windows `powershell`) — the full upstream registry exists with upstream schemas/behavior; the default model set stays the upstream four (selection via `defaultTools`/`--tools`/`--exclude-tools`/`--no-tools`/`--no-builtin-tools` is the E5S4 follow-up) | ✅ E5S4 (tools part) |
 | real human dialog answers (select/confirm/input/editor) | ✅ M6 (TUI) |
 | TUI: themes, keybindings, pickers, slash commands, print/json modes | ✅ M6 |
 | `registerProvider` (custom providers invoked) | ✅ M7 |

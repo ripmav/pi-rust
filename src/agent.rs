@@ -2046,6 +2046,11 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // E3S3: the core's `direct`-exposure MCP tools join the model's set
     // (upstream naming/schemas); sidecar extension tools still shadow on a
     // name collision (upstream override semantics).
+    // E5S4: the full built-in registry (the eight) is the FILTER TARGET —
+    // the active-set override (core-ext `set_active_tools`; `defaultTools`/
+    // `--tools` in E5S4-B) can widen the model's set to grep/find/ls/
+    // powershell. The DEFAULT (no override) shows only the upstream four
+    // built-ins; MCP and extension tools are active by default.
     let mcp = ctx.mcp.declared_tools();
     let defs = tools::merge_with_extensions(tools::schemas(), mcp);
     // WP-1207: the model-visible extension tools — merged across ALL running
@@ -2058,7 +2063,15 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // by the set (upstream `getActiveTools` semantics: the active set
     // decides what the model sees; unknown names match nothing).
     let Some(names) = ctx.active_tools.lock().unwrap().clone() else {
-        return defs;
+        return defs
+            .into_iter()
+            .filter(|t| {
+                let n = t.get("name").and_then(Value::as_str);
+                n.is_some_and(|n| {
+                    !tools::is_builtin(n) || tools::default_tool_names().iter().any(|d| *d == n)
+                })
+            })
+            .collect();
     };
     filter_active_tool_defs(defs, &names)
 }
@@ -2995,7 +3008,7 @@ mod wp1216_session_reset_tests {
 
     /// WP-1216 bug fix 2 (pins a + b): session 1's core-ext
     /// `set_active_tools` override (the plan-mode pattern) must NOT leak
-    /// into session 2 — the session-start reset restores the FULL
+    /// into session 2 — the session-start reset restores the DEFAULT
     /// built-in set. The reset is the CORE's (it runs at every session
     /// start, before the extensions' `session_start` handlers), so it
     /// holds even when the extension FAULTS while its filtered set is in
@@ -3003,12 +3016,14 @@ mod wp1216_session_reset_tests {
     #[tokio::test]
     async fn session_start_reset_clears_the_previous_sessions_override() {
         let (ctx, dir) = minimal_core();
-        let full = tools::schemas()
-            .iter()
-            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect::<Vec<_>>();
+        // E5S4: the default model set is the upstream four (the full
+        // registry is reachable only through the active-set override).
+        let full: Vec<String> = tools::default_tool_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         assert!(
-            full.iter().any(|n| *n == "write"),
+            full.iter().any(|n| n == "write"),
             "the built-ins include write"
         );
         // Session 1: the core-ext (the plan-mode pattern) filters the
@@ -3032,7 +3047,7 @@ mod wp1216_session_reset_tests {
         let resumed = merged_tool_names(&ctx);
         assert_eq!(
             resumed, full,
-            "the full built-in set, in the core's built-in order"
+            "the default built-in set, in the core's built-in order"
         );
         assert!(
             resumed.iter().any(|n| n == "write" || n == "edit"),
