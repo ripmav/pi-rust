@@ -381,9 +381,10 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Evidence:** PTY capture `/tmp/gapaudit/tui-plan.raw` (lines precede
   `ESC[?1049h`); `R/src/coreext.rs` report-line logging.
 - **Upstream counterpart:** n/a (pi-rust extra).
-- **Tracking:** **UNTRACKED** — one-line fix (route the report lines through
-  the same log-file sink the TUI uses); no story needed unless the PO wants
-  the queue — noted here so it isn't lost.
+- **Tracking:** **fixed in [PR 217](https://github.com/ripmav/pi-rust/pull/217)**
+  (the `initial_ctx` seed's additive `logFile` routes the in-process
+  init lines through the core's log sink — `docs/core-extension-abi.md`,
+  `docs/tests/core_ext.md` T-06); no story needed, per the note above.
 
 ---
 
