@@ -346,17 +346,6 @@ pub fn format_for_prompt(skills: &[Skill]) -> String {
     lines.join("\n")
 }
 
-/// Upstream `system-prompt.ts` section wrapping: `<skills>\n{block.trim()}\n</skills>`,
-/// sections joined with `\n\n`.
-pub fn append_section(base: &str, skills: &[Skill]) -> String {
-    let block = format_for_prompt(skills);
-    let trimmed = block.trim();
-    if trimmed.is_empty() {
-        return base.to_string();
-    }
-    format!("{base}\n\n<skills>\n{trimmed}\n</skills>")
-}
-
 /// Upstream `_expandSkillCommand` block, verbatim: the file body with
 /// frontmatter stripped, wrapped in a `<skill>` tag; args appended.
 pub fn expand_skill(skill: &Skill, args: &str) -> Result<String, String> {
@@ -699,34 +688,6 @@ mod tests {
         assert_eq!(format_for_prompt(&[a.clone(), b.clone(), c]), expected);
         // All disabled -> empty.
         assert_eq!(format_for_prompt(&[b]), "");
-    }
-
-    #[test]
-    fn append_section_golden_and_empty_passthrough() {
-        let d = dir();
-        let s = Skill {
-            name: "s1".into(),
-            description: "d1".into(),
-            file_path: d.join("s1/SKILL.md"),
-            base_dir: d.join("s1"),
-            disable_model_invocation: false,
-        };
-        let expected = format!(
-            "BASE\n\n<skills>\nThe following skills provide specialized instructions for specific tasks.\n\
-             Use the read tool to load a skill's file when the task matches its description.\n\
-             Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\
-             \n\
-             <available_skills>\n\
-             \u{20}\u{20}<skill>\n\
-             \u{20}\u{20}\u{20}\u{20}<name>s1</name>\n\
-             \u{20}\u{20}\u{20}\u{20}<description>d1</description>\n\
-             \u{20}\u{20}\u{20}\u{20}<location>{}</location>\n\
-             \u{20}\u{20}</skill>\n\
-             </available_skills>\n</skills>",
-            s.file_path.display()
-        );
-        assert_eq!(append_section("BASE", &[s]), expected);
-        assert_eq!(append_section("BASE", &[]), "BASE");
     }
 
     #[test]

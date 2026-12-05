@@ -126,7 +126,23 @@ fn untrusted_identical_with_or_without_project_files() {
     let work2 = tmp("wp1102b2");
     let (code2, without, stderr2) = run(&work2, &agent, &[]);
     assert_eq!(code2, 0, "{stderr2}");
-    assert_eq!(with_files, without, "untrusted project files must be inert");
+    // E5S1: the `<cwd>` section is environment-dependent (the two fixture
+    // dirs) — normalize it before the inertness comparison.
+    let strip_cwd = |p: &str| -> String {
+        match (p.find("<cwd>"), p.find("</cwd>")) {
+            (Some(s), Some(e)) => {
+                let mut out = p.to_string();
+                out.replace_range(s..e + "</cwd>".len(), "<cwd>…</cwd>");
+                out
+            }
+            _ => p.to_string(),
+        }
+    };
+    assert_eq!(
+        strip_cwd(&with_files),
+        strip_cwd(&without),
+        "untrusted project files must be inert"
+    );
     let _ = std::fs::remove_dir_all(&work);
     let _ = std::fs::remove_dir_all(&work2);
 }
