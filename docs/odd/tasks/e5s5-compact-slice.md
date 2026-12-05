@@ -66,6 +66,7 @@ provider models and in fake-model runs; refused compactions report why.
 
 | Round | Role | Result |
 |-------|------|--------|
-| 0 | implementer (orchestrator session, qwen3.8-27b via pi) | implementation + unit/e2e tests written; local gates green (pending final run) |
-| 1 | completeness reviewer | (pending) |
-| 1 | bug reviewer | (pending) |
+| 0 | implementer (orchestrator session, qwen3.8-27b via pi) | implementation + unit/e2e tests written; local gates green |
+| 1 | completeness reviewer (fresh subagent, read-only) | INCOMPLETE → 3 gaps (too-small test + kept-tail assertion; 6 new clippy sites; out-of-scope `list` hunk) — all fixed (commit f570d46 + bf625d7 nits) |
+| 2 | completeness reviewer (fresh subagent, read-only) | COMPLETE (all round-1 gaps verified closed with evidence) |
+| 1 | bug reviewer (fresh subagent, read-only) | 2 MED bugs — (1) failed /compact emitted a false "compact: done" when an older compaction entry existed (success detection was a no-op: every entry has a timestamp); (2) a failed /compact reported no outcome in the transcript (no failure branch, no TUI arm for compaction_failed) — unified fix: `run_compaction` now returns the failure reason, `compact_on_demand` gates the done line on a genuinely new entry (count delta) and emits `compact: failed — {err}` otherwise; regression test `e5s5_compact_failure_reports_failure_not_done` (dead-endpoint provider + old entry → failed line, no false done, no new entry) |
