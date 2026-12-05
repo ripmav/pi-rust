@@ -361,6 +361,17 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
   "Footer component that shows pwd, token stats, and context usage" (+ git
   branch, extension statuses).
 - **Tracking:** **tracked — E5S20** (proposal 2.E recorded in [epics.md](../epics.md) 2026-12-05).
+- **Status: fixed (token stats + context usage)** (PR #224, 2026-12-05):
+  the status bar now carries the upstream footer stats parts per turn
+  (`↑input ↓output RcacheRead WcacheWrite` — nonzero only, `CH{rate}%`
+  latest cache-hit rate, `${cost:.3}` nonzero only, and `ctx 38k/200k ·
+  19%` computed from the compaction-aware session projection + the
+  `estimateContextTokens` anchor, upstream `getContextUsage` semantics).
+  Window-less models (the fake) render zeros (`ctx 0/0`). Divergences:
+  no git branch segment, no per-run cost-subscription indicator, the
+  >70/>90% color coding (the numbers carry it), and upstream's
+  "percent unknown until after a post-compaction response" (pi-rust's
+  chars/4 fallback always yields a number).
 
 #### P2-4 — Settings surface: 7 fields recognized, 2 of them inert
 - **Symptom:** `settings.json` accepts `defaultProvider`, `defaultModel`,

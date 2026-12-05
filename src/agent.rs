@@ -1555,6 +1555,31 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             ctx.usage_total.lock().unwrap().add(&turn.usage);
             *ctx.cost_total.lock().unwrap() += cost;
         }
+        // E5S20: the status bar's usage + context-usage update (TUI-only,
+        // per turn; fake runs emit zeros — upstream footer.ts shape).
+        {
+            let u = *ctx.usage_total.lock().unwrap();
+            let (tokens, window) = context_usage(ctx);
+            let cache_hit = (turn.usage.cache_read > 0 || turn.usage.cache_write > 0).then(|| {
+                let p = turn.usage.input + turn.usage.cache_read + turn.usage.cache_write;
+                if p > 0 {
+                    (turn.usage.cache_read as f64 / p as f64) * 100.0
+                } else {
+                    0.0
+                }
+            });
+            ctx.log.emit_tui(json!({
+                "kind": "usage",
+                "input": u.input,
+                "output": u.output,
+                "cacheRead": u.cache_read,
+                "cacheWrite": u.cache_write,
+                "cost": *ctx.cost_total.lock().unwrap(),
+                "cacheHit": cache_hit,
+                "ctxTokens": tokens,
+                "ctxWindow": window,
+            }));
+        }
         // The fake model does not stream: message_start + message_end only.
         let assistant = assistant_message(&turn, &ctx.model.lock().unwrap().0);
         if subscribed(ctx, "message_start") {
@@ -2428,6 +2453,38 @@ fn read_image_warning(
     ))
 }
 
+/// E5S20: the status bar's context usage (upstream `getContextUsage`
+/// semantics, pinned): the compaction-aware message projection
+/// (`project_messages`) + the `estimateContextTokens` anchor (last valid
+/// assistant usage + the chars/4 tail). Returns (tokens, window) — window
+/// is `None` when the model is not cataloged (fake → the TUI shows zeros).
+/// Divergence: upstream reports `percent: null` until an assistant
+/// responds after a compaction; pi-rust's estimate is always a number
+/// (the chars/4 fallback covers that window).
+fn context_usage(ctx: &Core) -> (u64, Option<u64>) {
+    let active = ctx.model.lock().unwrap().0.clone();
+    let p = active
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("fake")
+        .to_string();
+    let m = active
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("fake")
+        .to_string();
+    let window = ctx
+        .registry()
+        .resolve(&p, &m)
+        .and_then(|x| x.context_window)
+        .unwrap_or(0);
+    let msgs = crate::session::project_messages(&ctx.session.entries());
+    (
+        crate::session::estimate_context_tokens(&msgs),
+        (window > 0).then_some(window),
+    )
+}
+
 fn assistant_message(turn: &AssistantTurn, model: &Value) -> Value {
     let mut content = Vec::new();
     // E5S2: the thinking block leads (upstream order: thinking, then text,
@@ -2739,6 +2796,34 @@ mod provider_stream_tests {
         assert_eq!(m["content"].as_array().unwrap().len(), 1);
     }
 
+    /// E5S20: context usage — the compaction-aware projection + the
+    /// last-usage anchor; uncataloged model → no window (fake shows zeros).
+    #[tokio::test]
+    async fn e5s20_context_usage_anchors_on_last_assistant_usage() {
+        let (ctx, dir) = super::wp1216_session_reset_tests::minimal_core();
+        let _ = dir;
+        // A conversation whose text is small but whose assistant usage is
+        // large: the estimate must anchor on the usage, not the chars/4.
+        ctx.session
+            .append_message(&json!({"role":"user","content":[{"type":"text","text":"hi"}]}));
+        ctx.session.append_message(&json!({
+            "role":"assistant","content":[{"type":"text","text":"ok"}],
+            "provider":"fake","model":"fake-model",
+            "usage":{"input":100000,"output":50,"cacheRead":0,"cacheWrite":0,"totalTokens":100050}
+        }));
+        ctx.session
+            .append_message(&json!({"role":"user","content":[{"type":"text","text":"more"}]}));
+        // Fake model: no window; tokens = 100050 (usage) + "more" (chars/4 = 1).
+        let (tokens, window) = super::context_usage(&ctx);
+        assert!(window.is_none(), "{window:?}");
+        assert!((100050..=100052).contains(&tokens), "{tokens}");
+
+        // A cataloged model resolves its window.
+        ctx.model.lock().unwrap().0 = json!({"provider":"openai","id":"gpt-5"});
+        let (tokens, window) = super::context_usage(&ctx);
+        assert_eq!(window, Some(400_000), "{window:?}");
+        assert!((100050..=100052).contains(&tokens), "{tokens}");
+    }
     #[test]
     fn terminal_error_event_yields_the_error_message() {
         let events = vec![
@@ -3137,7 +3222,7 @@ mod wp1216_session_reset_tests {
     /// sidecar (no peers), a fresh session, no MCP servers — the model's
     /// tool universe is the built-in schemas alone. Returns the core +
     /// its scratch dir (the test cleans it up).
-    fn minimal_core() -> (Arc<Core>, std::path::PathBuf) {
+    pub(crate) fn minimal_core() -> (Arc<Core>, std::path::PathBuf) {
         let (dead, ev) = crate::client::BridgeClient::dead();
         let (rt, _events, _ready) = crate::bridge::BridgeRuntime::new(
             crate::coreext::placeholder_registry(),
