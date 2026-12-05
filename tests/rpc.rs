@@ -599,3 +599,181 @@ fn e5s1_rpc_system_prompt_system_md_replace_and_append() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+// --- E5S4 part 2: tool selection e2e (the prompt's `<tools>` section is
+// the model's built-in set; MCP/extension tools are absent in these
+// hermetic runs, so the section pins the built-in selection exactly). ---
+
+/// One RPC prompt round-trip → the system message's sections.
+fn rpc_prompt_sections(cwd: &std::path::Path, args: &[&str]) -> Value {
+    let mut child = spawn_rpc(cwd, args, &[]);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"id":"req_1","type":"prompt","message":"hello"}}"#
+    )
+    .unwrap();
+    let _resp = wait_for(&sink, "id", |v| {
+        v.get("id").and_then(Value::as_str) == Some("req_1") && v["type"] == "response"
+    });
+    let _settled = wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+    let _ = child.kill();
+    let _ = child.wait();
+    first_system_sections(&sink)
+}
+
+fn e5s4_dirs(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-rpc-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let project = tmp.join("proj");
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    (tmp, project, agent)
+}
+
+/// e2e acceptance: a run with `--no-tools` exposes no built-ins.
+#[test]
+fn e5s4_rpc_no_tools_exposes_no_builtins() {
+    let (tmp, project, agent) = e5s4_dirs("e5s4-notools");
+    let s = rpc_prompt_sections(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+            "--no-tools",
+        ],
+    );
+    assert_eq!(
+        s["tools"].as_str().unwrap(),
+        "(none)\n\nAdditional tools may be available.",
+        "--no-tools: no built-ins in the prompt\n{s}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// `--tools` modifiers change the default; a plain `--tools` list is an
+/// allowlist (upstream cli/args.ts semantics).
+#[test]
+fn e5s4_rpc_tools_flag_modifiers_and_allowlist() {
+    // `+grep` on the default four.
+    let (tmp, project, agent) = e5s4_dirs("e5s4-tools-mod");
+    let s = rpc_prompt_sections(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+            "--tools",
+            "+grep",
+        ],
+    );
+    let t = s["tools"].as_str().unwrap();
+    for name in ["read", "bash", "write", "edit", "grep"] {
+        assert!(t.contains(&format!("- {name}:")), "missing {name}\n{t}");
+    }
+    assert!(!t.contains("- powershell:"), "powershell stays opt-in\n{t}");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // A plain allowlist: only the listed built-ins.
+    let (tmp, project, agent) = e5s4_dirs("e5s4-tools-plain");
+    let s = rpc_prompt_sections(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+            "--tools",
+            "read",
+        ],
+    );
+    let t = s["tools"].as_str().unwrap();
+    assert!(t.contains("- read:"), "{t}");
+    for name in ["bash", "write", "edit", "grep"] {
+        assert!(!t.contains(&format!("- {name}:")), "only read allowed\n{t}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The `defaultTools` setting (upstream array form): plain names replace,
+/// `+name`/`-name` modify.
+#[test]
+fn e5s4_rpc_default_tools_setting() {
+    let (tmp, project, agent) = e5s4_dirs("e5s4-setting");
+    // Replacement: read + bash only.
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"defaultTools":["read","bash"]}"#,
+    )
+    .unwrap();
+    let s = rpc_prompt_sections(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+        ],
+    );
+    let t = s["tools"].as_str().unwrap();
+    assert!(t.contains("- read:") && t.contains("- bash:"), "{t}");
+    for name in ["write", "edit", "grep"] {
+        assert!(
+            !t.contains(&format!("- {name}:")),
+            "setting replaces the default\n{t}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Modifiers: the default four minus bash, plus grep.
+    let (tmp, project, agent) = e5s4_dirs("e5s4-setting-mod");
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"defaultTools":["-bash","+grep"]}"#,
+    )
+    .unwrap();
+    let s = rpc_prompt_sections(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+        ],
+    );
+    let t = s["tools"].as_str().unwrap();
+    for name in ["read", "write", "edit", "grep"] {
+        assert!(t.contains(&format!("- {name}:")), "{t}");
+    }
+    assert!(!t.contains("- bash:"), "bash removed by -bash\n{t}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// `--exclude-tools` removes the named tools (patterns work).
+#[test]
+fn e5s4_rpc_exclude_tools() {
+    let (tmp, project, agent) = e5s4_dirs("e5s4-exclude");
+    let s = rpc_prompt_sections(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+            "--exclude-tools",
+            "bash",
+        ],
+    );
+    let t = s["tools"].as_str().unwrap();
+    assert!(!t.contains("- bash:"), "bash excluded\n{t}");
+    for name in ["read", "write", "edit"] {
+        assert!(t.contains(&format!("- {name}:")), "{t}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}

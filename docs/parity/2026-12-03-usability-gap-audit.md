@@ -170,7 +170,15 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
   declared, zero other references in `src/`).
 - **Upstream counterpart:** `U/src/core/tools/{grep,find,ls,powershell}.ts`;
   `U/docs/cli.md` §Tools.
-- **Tracking:** **tracked — E5S4**.
+- **Tracking:** **fixed — E5S4 (PR #220)**: the four tools (grep via
+  ripgrep, find via fd, ls, Windows powershell) with upstream
+  schemas/behavior; tool selection — `defaultTools` (replacement +
+  `+name`/`-name` modifiers, upstream array form), `--tools`/`-t` (allowlist
+  or modifiers), `--exclude-tools`/`-xt` (name/`*` patterns),
+  `--no-builtin-tools`/`-nbt`, `--no-tools`/`-nt` — with the e2e
+  (a `--no-tools` run exposes no built-ins). Divergences: no
+  `ensureTool` auto-download (`rg`/`fd` must be on PATH); no Windows
+  `minimatch` fallback for old fd.
 
 #### P1-2 — In-session session management and session output: absent
 - **Symptom:** no `/new`, `/tree` (+ double-Esc), `/fork`, `/clone`, `/name`,

@@ -9,6 +9,244 @@ use tokio::process::{Child, Command};
 
 use crate::edit_diff;
 
+/// Upstream read-tool caps (truncate.ts): 2000 lines or 50KB, whichever is hit first.
+const DEFAULT_MAX_LINES: usize = 2000;
+const DEFAULT_MAX_BYTES: usize = 50 * 1024;
+
+// --- E5S4 (part 2): tool selection (upstream settings-manager.ts, sdk.ts,
+// cli/args.ts + mcp-servers.ts name matching, pinned commit). ---
+
+/// Upstream `isToolModifier`: a `+name` or `-name` entry.
+pub fn is_tool_modifier(entry: &str) -> bool {
+    entry.starts_with('+') || entry.starts_with('-')
+}
+
+/// Upstream `getToolListError` (the `--tools` list validation).
+pub fn tool_list_error(entries: &[String]) -> Option<String> {
+    let modifiers: Vec<&String> = entries.iter().filter(|e| is_tool_modifier(e)).collect();
+    if modifiers.is_empty() {
+        return None;
+    }
+    if modifiers.len() < entries.len() {
+        return Some("tool names cannot be mixed with +name or -name entries".into());
+    }
+    let pattern = modifiers.iter().find(|e| e.contains('*'));
+    if let Some(p) = pattern {
+        return Some(format!(
+            "+name and -name entries take exact tool names, not patterns: {p}"
+        ));
+    }
+    None
+}
+
+/// Upstream `applyToolModifiers`: `+name` adds, `-name` removes, in order.
+pub fn apply_tool_modifiers(base: &[String], entries: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = base.to_vec();
+    for e in entries {
+        if let Some(n) = e.strip_prefix('+') {
+            if !out.iter().any(|x| x == n) {
+                out.push(n.to_string());
+            }
+        } else if let Some(n) = e.strip_prefix('-') {
+            out.retain(|x| x != n);
+        }
+    }
+    out
+}
+
+/// Upstream `resolveDefaultTools` (the `defaultTools` setting): plain names
+/// replace the inherited selection; an all-modifier list (or an empty
+/// list) modifies/removes from the default.
+pub fn resolve_default_tools(entries: &[String]) -> Vec<String> {
+    let plain: Vec<String> = entries
+        .iter()
+        .filter(|e| !is_tool_modifier(e))
+        .cloned()
+        .collect();
+    let base: Vec<String> = if !plain.is_empty() || entries.is_empty() {
+        plain
+    } else {
+        default_tool_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
+    apply_tool_modifiers(&base, entries)
+}
+
+/// Upstream `toolPatternRegExp`: `*` matches any characters, everything
+/// else literal (the regex metachars are escaped there; a two-pointer
+/// `*`-glob is the same language).
+fn glob_match(pattern: &str, s: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let sc: Vec<char> = s.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while si < sc.len() {
+        if pi < p.len() && p[pi] == sc[si] {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Upstream `createToolNameMatcher`: exact names + `*` patterns.
+pub fn tool_name_matches(entries: &[String], name: &str) -> bool {
+    entries.iter().any(|e| {
+        if e.contains('*') {
+            glob_match(e, name)
+        } else {
+            e == name
+        }
+    })
+}
+
+/// The startup tool selection (upstream sdk.ts's
+/// `defaultToolNames`/`selectedToolNames`/`allowedToolNames`/
+/// `initialActiveToolNames` computation, resolved against the startup
+/// state). Applied by `agent::merged_tool_defs` per run (the live MCP/
+/// extension sets) and restored by the session-start reset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolSelection {
+    /// The initially-active built-ins (default: the upstream four).
+    pub builtins: Vec<String>,
+    /// MCP tools: `None` = all kept, `Some(list)` = the name/pattern
+    /// allowlist (empty list = none; a plain `--tools` list without an
+    /// `mcp__` entry keeps MCP — the list holds the `mcp__` entries
+    /// only, so MCP names must match one of them).
+    pub mcp_allowed: Option<Vec<String>>,
+    /// Extension/other (non-builtin, non-MCP) tools: same shape as
+    /// `mcp_allowed`.
+    pub ext_allowed: Option<Vec<String>>,
+    /// `--exclude-tools`: removed from the registry entirely (built-ins,
+    /// MCP, extension — upstream `_isAllowedTool`'s exclude check).
+    pub exclude: Option<Vec<String>>,
+}
+
+impl ToolSelection {
+    pub fn mcp_active(&self, name: &str) -> bool {
+        match &self.mcp_allowed {
+            None => true,
+            Some(list) => tool_name_matches(list, name),
+        }
+    }
+    pub fn ext_active(&self, name: &str) -> bool {
+        match &self.ext_allowed {
+            None => true,
+            Some(list) => tool_name_matches(list, name),
+        }
+    }
+    pub fn excluded(&self, name: &str) -> bool {
+        self.exclude
+            .as_deref()
+            .is_some_and(|list| tool_name_matches(list, name))
+    }
+}
+
+/// Upstream sdk.ts (pinned): the startup tool selection from the
+/// `defaultTools` setting (already `resolve_default_tools`-shaped or the
+/// raw list — the resolver is applied here), the `--tools`/`--exclude-tools`
+/// lists and the `--no-tools`/`--no-builtin-tools` flags.
+pub fn compute_tool_selection(
+    setting: Option<Vec<String>>,
+    cli_tools: Option<Vec<String>>,
+    cli_exclude: Option<Vec<String>>,
+    no_tools: bool,
+    no_builtin_tools: bool,
+) -> ToolSelection {
+    let resolved_setting: Option<Vec<String>> = setting.map(|s| resolve_default_tools(&s));
+    // `noTools` empties the DEFAULT selection (both forms — the setting is
+    // not consulted); an explicit `--tools` list still works under both.
+    let base_names: Vec<String> = if no_tools || no_builtin_tools {
+        Vec::new()
+    } else {
+        resolved_setting.clone().unwrap_or_else(|| {
+            default_tool_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        })
+    };
+    let is_modifier_list = cli_tools
+        .as_deref()
+        .is_some_and(|t| t.iter().any(|e| is_tool_modifier(e)));
+    // A `--tools` list of only `+name`/`-name` entries changes the default
+    // selection instead of replacing it.
+    let selected: Option<Vec<String>> = if is_modifier_list {
+        Some(apply_tool_modifiers(
+            &base_names,
+            cli_tools.as_ref().unwrap(),
+        ))
+    } else {
+        cli_tools.clone()
+    };
+    let exclude = cli_exclude.clone();
+    let is_excluded = |n: &String| exclude.as_deref().is_some_and(|l| tool_name_matches(l, n));
+    // Initial active built-ins (upstream `initialActiveToolNames`), with
+    // the excludes applied.
+    let builtins: Vec<String> = (selected.clone().unwrap_or(base_names))
+        .into_iter()
+        .filter(|n| !is_excluded(n))
+        .collect();
+    // The allowlist (upstream `allowedToolNames`): filters MCP + extension
+    // tools. `--no-tools` (all) without `--tools` = nothing allowed.
+    let (mcp_allowed, ext_allowed): (Option<Vec<String>>, Option<Vec<String>>) =
+        if let Some(list) = &selected {
+            if is_modifier_list {
+                // Upstream: modifiers + no `--no-tools` → no allowlist at
+                // all; modifiers + `--no-tools` → the selection is the
+                // allowlist.
+                if no_tools {
+                    let mcp: Vec<String> = list
+                        .iter()
+                        .filter(|e| e.starts_with("mcp__"))
+                        .cloned()
+                        .collect();
+                    (Some(mcp), Some(list.clone()))
+                } else {
+                    (None, None)
+                }
+            } else {
+                // A plain allowlist keeps MCP unless an entry starts with
+                // `mcp__` (upstream `_allowlistFiltersMcp`); extension
+                // tools must be listed.
+                let mcp: Vec<String> = list
+                    .iter()
+                    .filter(|e| e.starts_with("mcp__"))
+                    .cloned()
+                    .collect();
+                (
+                    if mcp.is_empty() { None } else { Some(mcp) },
+                    Some(list.clone()),
+                )
+            }
+        } else if no_tools {
+            (Some(Vec::new()), Some(Vec::new()))
+        } else {
+            (None, None)
+        };
+    ToolSelection {
+        builtins,
+        mcp_allowed,
+        ext_allowed,
+        exclude,
+    }
+}
+
 /// The default built-in tool names (upstream `DEFAULT_TOOL_NAMES`, the v0
 /// order). The model's DEFAULT set: these built-ins + all MCP/extension
 /// tools; the full registry (E5S4: eight built-ins) is reachable through
@@ -1237,10 +1475,6 @@ fn find_powershell() -> Option<PathBuf> {
     }
     None
 }
-
-/// Upstream read-tool caps (truncate.ts): 2000 lines or 50KB, whichever is hit first.
-const DEFAULT_MAX_LINES: usize = 2000;
-const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 
 /// MIME detection by magic bytes (mirrors the M4 `--image` detection in cli.rs: png/jpeg/gif/webp).
 fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -3249,5 +3483,196 @@ mod tests {
             assert!(text(&r).contains("hi"), "{}", text(&r));
             assert_eq!(r.details["exit_code"], json!(0));
         }
+    }
+
+    // --- E5S4 part 2: selection semantics (upstream settings-manager /
+    // sdk.ts / cli args, pinned). ---
+
+    #[test]
+    fn tool_list_error_rules() {
+        let s = |e: &[&str]| e.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(tool_list_error(&s(&[])), None);
+        assert_eq!(tool_list_error(&s(&["read", "bash"])), None);
+        assert_eq!(tool_list_error(&s(&["+grep", "-bash"])), None);
+        assert_eq!(
+            tool_list_error(&s(&["read", "+grep"])).as_deref(),
+            Some("tool names cannot be mixed with +name or -name entries")
+        );
+        assert!(tool_list_error(&s(&["+read*"])).unwrap().contains("+read*"));
+    }
+
+    #[test]
+    fn apply_tool_modifiers_in_order() {
+        let d = || {
+            default_tool_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        // Upstream example: defaults minus bash plus grep.
+        assert_eq!(
+            apply_tool_modifiers(&d(), &["-bash".into(), "+grep".into()]),
+            vec!["read", "write", "edit", "grep"]
+        );
+        // Order matters: remove after the add removes the added tool.
+        assert_eq!(
+            apply_tool_modifiers(&d(), &["+grep".into(), "-grep".into()]),
+            vec!["bash", "read", "write", "edit"]
+        );
+        // A duplicate add is a no-op.
+        assert_eq!(
+            apply_tool_modifiers(&d(), &["+read".into()]),
+            vec!["bash", "read", "write", "edit"]
+        );
+    }
+
+    #[test]
+    fn resolve_default_tools_semantics() {
+        let d = || {
+            default_tool_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        // Plain names replace the inherited selection.
+        assert_eq!(
+            resolve_default_tools(&["read".into(), "bash".into()]),
+            vec!["read", "bash"]
+        );
+        // All-modifier entries modify the default.
+        assert_eq!(
+            resolve_default_tools(&["+grep".into()]),
+            vec!["bash", "read", "write", "edit", "grep"]
+        );
+        // An empty list = no built-ins by default (upstream).
+        assert_eq!(resolve_default_tools(&[]), Vec::<String>::new());
+        // Plain names take the base; the modifiers still apply to it.
+        assert_eq!(
+            resolve_default_tools(&["read".into(), "+bash".into()]),
+            vec!["read", "bash"]
+        );
+        assert_eq!(d().len(), 4, "the default is the upstream four");
+    }
+
+    #[test]
+    fn tool_name_matching_exact_and_globs() {
+        let e = vec![
+            "read".to_string(),
+            "mcp__weather__get*".to_string(),
+            "find".to_string(),
+        ];
+        assert!(tool_name_matches(&e, "read"));
+        assert!(tool_name_matches(&e, "mcp__weather__get_forecast"));
+        assert!(!tool_name_matches(&e, "mcp__other__get"));
+        assert!(tool_name_matches(&e, "find"));
+        assert!(!tool_name_matches(&e, "bash"));
+        // `*` matches any characters (including empty); the rest literal.
+        assert!(tool_name_matches(&["*".into()], "mcp__x__y"));
+        assert!(tool_name_matches(&["mcp*".into()], "mcp__x__y"));
+        assert!(!tool_name_matches(&["mcp*".into()], "x"));
+    }
+
+    #[test]
+    fn selection_defaults_to_the_upstream_four() {
+        let sel = compute_tool_selection(None, None, None, false, false);
+        assert_eq!(sel.builtins, vec!["bash", "read", "write", "edit"]);
+        assert_eq!(sel.mcp_allowed, None);
+        assert_eq!(sel.ext_allowed, None);
+        assert_eq!(sel.exclude, None);
+    }
+
+    #[test]
+    fn selection_setting_replacement_and_modifiers() {
+        // Replacement (plain names).
+        let sel = compute_tool_selection(Some(vec!["read".into()]), None, None, false, false);
+        assert_eq!(sel.builtins, vec!["read"]);
+        // Modifiers on the default.
+        let sel = compute_tool_selection(Some(vec!["+grep".into()]), None, None, false, false);
+        assert_eq!(sel.builtins, vec!["bash", "read", "write", "edit", "grep"]);
+        // Empty setting = no built-ins by default.
+        let sel = compute_tool_selection(Some(vec![]), None, None, false, false);
+        assert_eq!(sel.builtins, Vec::<String>::new());
+    }
+
+    #[test]
+    fn selection_cli_tools_modifier_and_plain() {
+        // Modifiers: applied to the default (or the setting), no allowlist
+        // for MCP/extension.
+        let sel = compute_tool_selection(None, Some(vec!["+grep".into()]), None, false, false);
+        assert_eq!(sel.builtins, vec!["bash", "read", "write", "edit", "grep"]);
+        assert_eq!(sel.mcp_allowed, None);
+        assert_eq!(sel.ext_allowed, None);
+        // Modifiers under the setting.
+        let sel = compute_tool_selection(
+            Some(vec!["read".into(), "bash".into()]),
+            Some(vec!["+grep".into()]),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(sel.builtins, vec!["read", "bash", "grep"]);
+        // A plain allowlist replaces built-ins and filters extension tools;
+        // MCP is kept unless an entry starts with `mcp__`.
+        let sel = compute_tool_selection(
+            None,
+            Some(vec!["read".into(), "bash".into()]),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(sel.builtins, vec!["read", "bash"]);
+        assert_eq!(sel.mcp_allowed, None);
+        assert_eq!(sel.ext_allowed, Some(vec!["read".into(), "bash".into()]));
+        // An `mcp__` entry turns MCP into a filtered set.
+        let sel = compute_tool_selection(
+            None,
+            Some(vec!["read".into(), "mcp__weather__*".into()]),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(sel.mcp_allowed, Some(vec!["mcp__weather__*".into()]));
+    }
+
+    #[test]
+    fn selection_no_tools_disables_all() {
+        // --no-tools: no built-ins, no MCP, no extension tools.
+        let sel = compute_tool_selection(None, None, None, true, false);
+        assert_eq!(sel.builtins, Vec::<String>::new());
+        assert_eq!(sel.mcp_allowed, Some(Vec::<String>::new()));
+        assert_eq!(sel.ext_allowed, Some(Vec::<String>::new()));
+        // --no-builtin-tools: only the built-ins are disabled.
+        let sel = compute_tool_selection(None, None, None, false, true);
+        assert_eq!(sel.builtins, Vec::<String>::new());
+        assert_eq!(sel.mcp_allowed, None);
+        assert_eq!(sel.ext_allowed, None);
+    }
+
+    #[test]
+    fn selection_exclude_tools_removes_everywhere() {
+        let sel = compute_tool_selection(
+            None,
+            None,
+            Some(vec!["write".into(), "bash".into()]),
+            false,
+            false,
+        );
+        // Excluded built-ins drop out of the active set.
+        assert_eq!(sel.builtins, vec!["read", "edit"]);
+        assert!(sel.excluded("write"));
+        assert!(sel.excluded("bash"));
+        assert!(!sel.excluded("read"));
+        // Excludes apply to MCP + extension names too (patterns work).
+        let sel = compute_tool_selection(None, None, Some(vec!["mcp__*".into()]), false, false);
+        assert!(sel.excluded("mcp__anything__x"));
+    }
+
+    #[test]
+    fn selection_modifier_with_no_tools_is_the_allowlist() {
+        // Modifiers + --no-tools: the selection becomes the allowlist.
+        let sel = compute_tool_selection(None, Some(vec!["+grep".into()]), None, true, false);
+        assert_eq!(sel.builtins, vec!["grep"]);
+        assert_eq!(sel.ext_allowed, Some(vec!["grep".into()]));
+        assert_eq!(sel.mcp_allowed, Some(Vec::<String>::new()));
     }
 }

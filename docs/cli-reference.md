@@ -27,6 +27,10 @@ usage: pi-rust [options]
   --bench                   measure the perf baseline (cold start, idle RSS, bridge throughput), then exit
   --approve, -a             Trust project-local files for this run
   --no-approve, -na         Ignore project-local files for this run
+  --tools, -t <list>        tool selection: an allowlist (read,bash,*, mcp__x) or, all-entries, +name/-name modifiers on the default (see --exclude-tools)
+  --exclude-tools, -xt <list>  remove tools by name or * pattern (applies to built-ins, MCP, extension tools)
+  --no-builtin-tools, -nbt  start with all built-in tools disabled (MCP/extension tools kept)
+  --no-tools, -nt           start with all tools disabled (built-ins, extension, MCP)
   --version                 print the version and exit
   -h, --help                show this help and exit
 
