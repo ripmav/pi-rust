@@ -524,14 +524,12 @@ fn e5s1_rpc_system_prompt_shape_and_context_walk() {
         "farther ancestor before the cwd's own file (upstream unshift order)\n{pc}"
     );
     assert!(pc.contains("<project_instructions path=\""), "{pc}");
-    // The cwd section.
+    // The cwd section — compared against the SPAWNED (non-canonicalized)
+    // path: on Windows, canonicalize resolves 8.3 short names
+    // (`RUNNER~1`) that the process cwd keeps as given.
     assert_eq!(
         s["cwd"].as_str().unwrap().replace('\\', "/"),
-        project
-            .canonicalize()
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/"),
+        project.to_string_lossy().replace('\\', "/"),
         "{s}"
     );
     // No skills / addendum in this fixture.
