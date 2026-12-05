@@ -490,6 +490,35 @@ struct CoreInitContext {
     /// fallback view only — the host's live set is authoritative on
     /// both sides).
     active_tools: Option<Vec<String>>,
+    /// The host's diagnostic log file (in-process hosts — the Rust
+    /// core in TUI mode): init-phase lines (the `ready` report, a
+    /// rejected load-time MCP forward) are appended there instead of
+    /// raw stderr, which would leak onto the terminal before the TUI
+    /// takes the screen (usability audit 2026-12-03, P2-8).
+    log_file: Option<String>,
+}
+
+/// An init-phase diagnostic. The Rust core is an IN-PROCESS host: a raw
+/// `eprintln!` before the TUI takes the screen leaks onto the terminal
+/// (the six `[pi-ext] core extension ready` lines — usability audit
+/// 2026-12-03 P2-8), so when `initial_ctx` carries a `logFile` the line
+/// is appended there. `None` (headless, the standalone dlopen test
+/// hosts) or an unopenable file → stderr, as before.
+fn init_log(log_file: &Option<String>, msg: &str) {
+    use std::io::Write as _;
+    let opened = log_file.as_deref().and_then(|p| {
+        std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+    });
+    match opened {
+        Some(mut f) => {
+            let _ = writeln!(f, "{msg}");
+        }
+        None => eprintln!("{msg}"),
+    }
 }
 
 fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState {
@@ -657,10 +686,13 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
         // The vtable contract for the call's duration (the host copies strings during the call).
         let err = (api.register_mcp_server)(ud(state), name_c.as_ptr(), config_c.as_ptr());
         if !err.is_null() {
-            eprintln!(
-                "[pi-ext] register_mcp_server(\"{}\") was not hosted by the core: {}",
-                m.name,
-                read_cstr(err)
+            init_log(
+                &seed.log_file,
+                &format!(
+                    "[pi-ext] register_mcp_server(\"{}\") was not hosted by the core: {}",
+                    m.name,
+                    read_cstr(err)
+                ),
             );
         }
     }
@@ -677,12 +709,15 @@ fn init_inner<E: Extension + 'static>(api: &PiCoreApi, ext: E) -> *mut CoreState
         shutdown: cb_shutdown,
     };
     (api.install_callbacks)(ud(state), &CB);
-    eprintln!(
-        "[pi-ext] core extension ready: {} tools, {} commands, {} providers (events: {})",
-        state.pi.tools().len(),
-        state.pi.commands().len(),
-        state.pi.providers().len(),
-        state.events.join(", ")
+    init_log(
+        &seed.log_file,
+        &format!(
+            "[pi-ext] core extension ready: {} tools, {} commands, {} providers (events: {})",
+            state.pi.tools().len(),
+            state.pi.commands().len(),
+            state.pi.providers().len(),
+            state.events.join(", ")
+        ),
     );
     takedown.complete()
 }

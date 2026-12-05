@@ -8,6 +8,11 @@ use std::sync::Mutex;
 
 static SINK: Mutex<Option<File>> = Mutex::new(None);
 
+/// The TUI-mode diagnostic log file name (agent dir): the sidecar's
+/// stderr, the core's own diagnostics and the in-process core-ext init
+/// lines (the seed's `logFile`, P2-8) all land here.
+pub const TUI_LOG_FILE: &str = "tui-stderr.log";
+
 /// Route subsequent lines to `path` (created/appended) instead of stderr.
 /// Keeps stderr if the file cannot be opened.
 pub fn set_log_file(path: impl AsRef<std::path::Path>) {
