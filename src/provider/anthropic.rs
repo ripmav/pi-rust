@@ -213,14 +213,17 @@ impl AnthropicDriver {
         // per content-block index: ("text", text) | ("tool", id, name, partial_json)
         #[derive(Default)]
         struct Block {
-            kind: u8, // 0=unknown, 1=text, 2=tool
+            kind: u8, // 0=unknown, 1=text, 2=tool, 3=thinking (E5S2)
             text: String,
             id: String,
             name: String,
             partial: String,
+            /// E5S2: accumulated thinking text + signature delta.
+            signature: String,
         }
         let mut blocks: BTreeMap<u32, Block> = BTreeMap::new();
         let mut text_started = false;
+        let mut thinking = String::new(); // E5S2: concatenated across blocks
         let mut usage = crate::model::Usage::default();
         let mut buf = String::new();
         let mut event = String::new();
@@ -268,6 +271,10 @@ impl AnthropicDriver {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_string();
+                        } else if cb.get("type").and_then(Value::as_str) == Some("thinking") {
+                            // E5S2: a signed thinking block starts.
+                            let b = blocks.entry(idx).or_default();
+                            b.kind = 3;
                         } else {
                             let b = blocks.entry(idx).or_default();
                             b.kind = 1;
@@ -293,6 +300,27 @@ impl AnthropicDriver {
                                     delta: t.to_string(),
                                 }); // WP-603: TUI renders tokens as they arrive
                             }
+                            // E5S2: thinking content streams to the TUI (and
+                            // is kept for replay + the transcript).
+                            Some("thinking_delta") => {
+                                let t = delta
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                b.text.push_str(t);
+                                thinking.push_str(t);
+                                on_delta(StreamDelta::ThinkingDelta {
+                                    delta: t.to_string(),
+                                });
+                            }
+                            Some("signature_delta") => {
+                                b.signature.push_str(
+                                    delta
+                                        .get("signature")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default(),
+                                );
+                            }
                             Some("input_json_delta") => b.partial.push_str(
                                 delta
                                     .get("partial_json")
@@ -300,6 +328,18 @@ impl AnthropicDriver {
                                     .unwrap_or_default(),
                             ),
                             _ => {}
+                        }
+                    }
+                    "content_block_stop" => {
+                        // E5S2: the thinking run finished — hand the full
+                        // text + signature to the turn assembly.
+                        let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        if blocks.get(&idx).is_some_and(|b| b.kind == 3) {
+                            let b = &blocks[&idx];
+                            on_delta(StreamDelta::ThinkingEnd {
+                                content: b.text.clone(),
+                                signature: (!b.signature.is_empty()).then(|| b.signature.clone()),
+                            });
                         }
                     }
                     "message_start" => {
@@ -322,12 +362,14 @@ impl AnthropicDriver {
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
                     }
-                    _ => {} // message_stop, content_block_stop
+                    _ => {} // message_stop (block stop handled above)
                 }
             }
         }
         let mut text = String::new();
         let mut tool_calls = Vec::new();
+        // E5S2: the last non-empty signed-thinking signature wins (replay).
+        let mut thinking_signature = None;
         for (_, b) in blocks {
             match b.kind {
                 1 if !b.text.is_empty() => {
@@ -347,6 +389,9 @@ impl AnthropicDriver {
                         name: b.name,
                         input,
                     });
+                }
+                3 if !b.signature.is_empty() => {
+                    thinking_signature = Some(b.signature);
                 }
                 _ => {}
             }
@@ -376,6 +421,8 @@ impl AnthropicDriver {
             text: if text.is_empty() { None } else { Some(text) },
             tool_calls,
             usage,
+            thinking: (!thinking.is_empty()).then(|| thinking.clone()),
+            thinking_signature,
         })
     }
 }
@@ -538,5 +585,50 @@ mod tests {
             .to_string();
         assert!(err.contains("400"), "{err}");
         assert!(err.contains("bad model"), "{err}");
+    }
+
+    /// E5S2: a signed thinking block streams as ThinkingDelta(s) +
+    /// ThinkingEnd (before the text), and the turn carries the text +
+    /// signature for replay.
+    #[tokio::test]
+    async fn e5s2_thinking_streams_with_signature() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sse = concat!(
+            "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Let me \"}}\n\n",
+            "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think.\"}}\n\n",
+            "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG123\"}}\n\n",
+            "event: content_block_stop\ndata: {\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\ndata: {\"index\":1}\n\n",
+            "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        );
+        let base = mock::start_mock(mock::sse_response(sse), tx).await;
+        let d = AnthropicDriver::new(base, "k".into(), "claude-sonnet-4-5".into());
+        let mut events: Vec<String> = Vec::new();
+        let turn = d
+            .complete(
+                &mock::test_convo(),
+                Box::new(|ev: crate::model::StreamDelta| {
+                    events.push(format!("{ev:?}"));
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.thinking.as_deref(), Some("Let me think."));
+        assert_eq!(turn.thinking_signature.as_deref(), Some("SIG123"));
+        assert_eq!(turn.text.as_deref(), Some("ok"));
+        let joined = events.join("\n");
+        let ti = events
+            .iter()
+            .position(|e| e.contains("ThinkingDelta"))
+            .unwrap();
+        let te = events
+            .iter()
+            .position(|e| e.contains("ThinkingEnd"))
+            .unwrap();
+        let tt = events.iter().position(|e| e.contains("TextDelta")).unwrap();
+        assert!(ti < te && te < tt, "order: {joined}");
     }
 }

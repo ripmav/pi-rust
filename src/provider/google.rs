@@ -223,6 +223,7 @@ impl GoogleDriver {
         .map_err(|f| anyhow::anyhow!("{}", f.message("google")))?;
         let mut text = String::new();
         let mut text_started = false;
+        let mut thinking = String::new(); // E5S2: thought parts
         let mut tool_calls: Vec<ToolCallSpec> = Vec::new();
         let mut usage = Usage::default();
         let mut finish_reason: Option<String> = None;
@@ -252,15 +253,24 @@ impl GoogleDriver {
                 {
                     for part in parts {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
-                            if !text_started {
-                                text_started = true;
-                                on_delta(StreamDelta::TextStart { index: 0 });
+                            // E5S2: a `thought: true` part is the model's
+                            // thinking summary, not answer text.
+                            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                                thinking.push_str(t);
+                                on_delta(StreamDelta::ThinkingDelta {
+                                    delta: t.to_string(),
+                                });
+                            } else {
+                                if !text_started {
+                                    text_started = true;
+                                    on_delta(StreamDelta::TextStart { index: 0 });
+                                }
+                                text.push_str(t);
+                                on_delta(StreamDelta::TextDelta {
+                                    index: 0,
+                                    delta: t.to_string(),
+                                }); // WP-603: TUI renders tokens as they arrive
                             }
-                            text.push_str(t);
-                            on_delta(StreamDelta::TextDelta {
-                                index: 0,
-                                delta: t.to_string(),
-                            }); // WP-603: TUI renders tokens as they arrive
                         }
                         if let Some(fc) = part.get("functionCall") {
                             let name = fc
@@ -344,10 +354,19 @@ impl GoogleDriver {
                 tool_call: json!({"id":tc.id,"name":tc.name,"arguments":tc.input.clone()}),
             });
         }
+        // E5S2: close the thinking run (no signature on this wire).
+        if !thinking.is_empty() {
+            on_delta(StreamDelta::ThinkingEnd {
+                content: thinking.clone(),
+                signature: None,
+            });
+        }
         Ok(AssistantTurn {
             text: if text.is_empty() { None } else { Some(text) },
             tool_calls,
             usage,
+            thinking: (!thinking.is_empty()).then(|| thinking.clone()),
+            thinking_signature: None,
         })
     }
 }

@@ -991,6 +991,7 @@ fn delta_emitter<'c>(
     turn_index: u32,
     rpc_skeleton: Arc<std::sync::Mutex<bool>>,
 ) -> Box<dyn FnMut(StreamDelta) + Send + 'c> {
+    let thinking_open = Arc::new(std::sync::Mutex::new(false));
     Box::new(move |ev: StreamDelta| {
         if let StreamDelta::TextDelta { delta, .. } = &ev {
             ctx.log
@@ -999,8 +1000,15 @@ fn delta_emitter<'c>(
                 json_delta(ctx, 0, delta);
             }
         }
+        // E5S2: thinking streams to the TUI (its own block, never answer
+        // text); headless Json keeps its text-only contract.
+        if let StreamDelta::ThinkingDelta { delta } = &ev {
+            ctx.log
+                .emit_tui(json!({"kind":"thinking_delta","turnIndex":turn_index,"text":delta}));
+        }
         // WP-802: Rpc mode carries the full upstream `message_update` event
-        // set (text_start/delta/end, toolcall_start/delta/end); Json keeps
+        // set (text_start/delta/end, toolcall_start/delta/end);
+        // E5S2 adds thinking_start/delta/end; Json keeps
         // its shipped text_delta-only contract.
         if ctx.out_mode == OutputMode::Rpc {
             // The message_start arrives with the first stream delta
@@ -1008,6 +1016,9 @@ fn delta_emitter<'c>(
             if !*rpc_skeleton.lock().unwrap() {
                 let items: Vec<Value> = match &ev {
                     StreamDelta::TextStart { .. } => vec![json!({"type":"text","text":""})],
+                    StreamDelta::ThinkingDelta { .. } => {
+                        vec![json!({"type":"thinking","thinking":""})]
+                    }
                     StreamDelta::ToolCallStart {
                         id,
                         name,
@@ -1035,30 +1046,56 @@ fn delta_emitter<'c>(
                 jemit(ctx, json!({"type":"message_start","message":m}));
                 *rpc_skeleton.lock().unwrap() = true;
             }
-            let ame = match &ev {
+            // E5S2: the first thinking delta emits the thinking_start too.
+            let mut thinking_started = *thinking_open.lock().unwrap();
+            let ames: Vec<Value> = match &ev {
                 StreamDelta::TextStart { index } => {
-                    json!({"type":"text_start","contentIndex":index})
+                    vec![json!({"type":"text_start","contentIndex":index})]
                 }
                 StreamDelta::TextDelta { index, delta } => {
-                    json!({"type":"text_delta","contentIndex":index,"delta":delta})
+                    vec![json!({"type":"text_delta","contentIndex":index,"delta":delta})]
                 }
                 StreamDelta::TextEnd { index, content } => {
-                    json!({"type":"text_end","contentIndex":index,"content":content})
+                    vec![json!({"type":"text_end","contentIndex":index,"content":content})]
                 }
                 StreamDelta::ToolCallStart {
                     index, id, name, ..
-                } => json!({"type":"toolcall_start","contentIndex":index,"id":id,"toolName":name}),
+                } => vec![
+                    json!({"type":"toolcall_start","contentIndex":index,"id":id,"toolName":name}),
+                ],
                 StreamDelta::ToolCallDelta { index, delta } => {
-                    json!({"type":"toolcall_delta","contentIndex":index,"delta":delta})
+                    vec![json!({"type":"toolcall_delta","contentIndex":index,"delta":delta})]
                 }
                 StreamDelta::ToolCallEnd { index, tool_call } => {
-                    json!({"type":"toolcall_end","contentIndex":index,"toolCall":tool_call})
+                    vec![json!({"type":"toolcall_end","contentIndex":index,"toolCall":tool_call})]
+                }
+                StreamDelta::ThinkingDelta { delta } => {
+                    let mut v = Vec::new();
+                    if !thinking_started {
+                        v.push(json!({"type":"thinking_start","contentIndex":0}));
+                    }
+                    thinking_started = true;
+                    v.push(json!({"type":"thinking_delta","contentIndex":0,"delta":delta}));
+                    v
+                }
+                StreamDelta::ThinkingEnd { content, signature } => {
+                    thinking_started = false;
+                    if let Some(sig) = signature {
+                        vec![
+                            json!({"type":"thinking_end","contentIndex":0,"content":content,"thinkingSignature":sig}),
+                        ]
+                    } else {
+                        vec![json!({"type":"thinking_end","contentIndex":0,"content":content})]
+                    }
                 }
             };
-            jemit(
-                ctx,
-                json!({"type":"message_update","usage":rpc_usage6(&crate::model::Usage::default()),"assistantMessageEvent":ame}),
-            );
+            *thinking_open.lock().unwrap() = thinking_started;
+            for ame in ames {
+                jemit(
+                    ctx,
+                    json!({"type":"message_update","usage":rpc_usage6(&crate::model::Usage::default()),"assistantMessageEvent":ame}),
+                );
+            }
         }
     })
 }
@@ -2393,6 +2430,15 @@ fn read_image_warning(
 
 fn assistant_message(turn: &AssistantTurn, model: &Value) -> Value {
     let mut content = Vec::new();
+    // E5S2: the thinking block leads (upstream order: thinking, then text,
+    // then tool calls); `thinkingSignature` carries the replay data.
+    if let Some(t) = &turn.thinking {
+        let mut block = json!({"type":"thinking","thinking":t});
+        if let Some(sig) = &turn.thinking_signature {
+            block["thinkingSignature"] = json!(sig);
+        }
+        content.push(block);
+    }
     if let Some(t) = &turn.text {
         content.push(json!({"type":"text","text":t}));
     }
@@ -2459,12 +2505,19 @@ fn usage_from_message(v: Option<&Value>) -> crate::model::Usage {
 pub(crate) fn provider_events_to_turn(events: &[Value]) -> Result<AssistantTurn, String> {
     use crate::model::ToolCallSpec;
     let mut text = String::new();
+    let mut thinking = String::new(); // E5S2
     let mut tool_calls: Vec<ToolCallSpec> = Vec::new();
     for ev in events {
         match ev.get("type").and_then(Value::as_str) {
             Some("text_delta") => {
                 if let Some(d) = ev.get("delta").and_then(Value::as_str) {
                     text.push_str(d);
+                }
+            }
+            // E5S2: extension/plugin provider thinking stream.
+            Some("thinking_delta") => {
+                if let Some(d) = ev.get("delta").and_then(Value::as_str) {
+                    thinking.push_str(d);
                 }
             }
             Some("toolcall_end") => {
@@ -2493,12 +2546,25 @@ pub(crate) fn provider_events_to_turn(events: &[Value]) -> Result<AssistantTurn,
                 let has_content = content.is_some_and(|c| !c.is_empty());
                 if has_content {
                     let mut final_text = String::new();
+                    let mut final_thinking = String::new();
+                    let mut final_thinking_sig: Option<String> = None;
                     let mut final_tools: Vec<ToolCallSpec> = Vec::new();
                     for part in content.unwrap() {
                         match part.get("type").and_then(Value::as_str) {
                             Some("text") => {
                                 if let Some(t) = part.get("text").and_then(Value::as_str) {
                                     final_text.push_str(t);
+                                }
+                            }
+                            // E5S2: extension/plugin provider thinking block.
+                            Some("thinking") => {
+                                if let Some(t) = part.get("thinking").and_then(Value::as_str) {
+                                    final_thinking.push_str(t);
+                                }
+                                if let Some(s) =
+                                    part.get("thinkingSignature").and_then(Value::as_str)
+                                {
+                                    final_thinking_sig = Some(s.to_string());
                                 }
                             }
                             Some("toolCall") => final_tools.push(ToolCallSpec {
@@ -2521,12 +2587,16 @@ pub(crate) fn provider_events_to_turn(events: &[Value]) -> Result<AssistantTurn,
                         text: Some(final_text),
                         tool_calls: final_tools,
                         usage,
+                        thinking: (!final_thinking.is_empty()).then(|| final_thinking),
+                        thinking_signature: final_thinking_sig,
                     });
                 }
                 return Ok(AssistantTurn {
                     text: Some(text),
                     tool_calls,
                     usage,
+                    thinking: (!thinking.is_empty()).then(|| thinking),
+                    thinking_signature: None,
                 });
             }
             Some("error") => {
@@ -2607,6 +2677,66 @@ mod provider_stream_tests {
                 cache_write: 4
             }
         );
+    }
+
+    /// E5S2: the done message's thinking block lands on the turn (plugin /
+    /// extension provider path), with the replay signature.
+    #[test]
+    fn e5s2_done_message_thinking_block_lands_on_turn() {
+        let events = vec![
+            json!({"type":"thinking_delta","contentIndex":0,"delta":"think ","partial":{}}),
+            json!({"type":"thinking_delta","contentIndex":0,"delta":"more","partial":{}}),
+            done_event(
+                json!([
+                    {"type":"thinking","thinking":"think more","thinkingSignature":"SIG"},
+                    {"type":"text","text":"ans"}
+                ]),
+                None,
+            ),
+        ];
+        let turn = provider_events_to_turn(&events).unwrap();
+        assert_eq!(turn.text.as_deref(), Some("ans"));
+        assert_eq!(turn.thinking.as_deref(), Some("think more"));
+        assert_eq!(turn.thinking_signature.as_deref(), Some("SIG"));
+
+        // No done content: the accumulated thinking_delta stream is kept.
+        let events = vec![
+            json!({"type":"thinking_delta","contentIndex":0,"delta":"acc","partial":{}}),
+            json!({"type":"done","reason":"stop","message":{"role":"assistant","content":[]}}),
+        ];
+        let turn = provider_events_to_turn(&events).unwrap();
+        assert_eq!(turn.thinking.as_deref(), Some("acc"));
+        assert_eq!(turn.thinking_signature, None);
+    }
+
+    /// E5S2: the stored assistant message carries the thinking block (with
+    /// signature) ahead of the text.
+    #[test]
+    fn e5s2_assistant_message_carries_thinking_block() {
+        let turn = crate::model::AssistantTurn {
+            text: Some("ans".into()),
+            tool_calls: Vec::new(),
+            usage: Usage::default(),
+            thinking: Some("thought".into()),
+            thinking_signature: Some("SIG".into()),
+        };
+        let m = super::assistant_message(&turn, &json!({"provider":"anthropic","id":"claude"}));
+        let c = m["content"].as_array().unwrap();
+        assert_eq!(c[0]["type"], "thinking");
+        assert_eq!(c[0]["thinking"], "thought");
+        assert_eq!(c[0]["thinkingSignature"], "SIG");
+        assert_eq!(c[1]["type"], "text");
+
+        // No thinking: the stored shape is unchanged.
+        let turn = crate::model::AssistantTurn {
+            text: Some("ans".into()),
+            tool_calls: Vec::new(),
+            usage: Usage::default(),
+            thinking: None,
+            thinking_signature: None,
+        };
+        let m = super::assistant_message(&turn, &json!({"provider":"fake","id":"fake"}));
+        assert_eq!(m["content"].as_array().unwrap().len(), 1);
     }
 
     #[test]

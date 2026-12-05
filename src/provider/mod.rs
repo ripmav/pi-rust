@@ -281,9 +281,7 @@ pub fn bedrock_thinking_fields(
     model_id: &str,
     level: Option<&str>,
 ) -> Option<Vec<(String, Value)>> {
-    let Some(l) = level else {
-        return None;
-    };
+    let l = level?;
     if !meta.reasoning {
         return None;
     }
@@ -1492,9 +1490,7 @@ mod family_tests {
     /// the model's `thinkingLevelMap`.
     #[tokio::test]
     async fn e5s2_google_driver_thinking_config() {
-        let sse = concat!(
-            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
-        );
+        let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
         // budget wire: gemini-2.5-pro, level high → 16384
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let base = mock::start_mock(mock::sse_response(sse), tx).await;

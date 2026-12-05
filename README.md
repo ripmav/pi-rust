@@ -470,12 +470,14 @@ commit, the discovered prompt templates (WP-307) and the extension
 conflicts with a built-in is skipped (the built-in wins, upstream
 semantics).
 
-Wired in v0: `/theme <name>` (WP-607), `/thinking <level>`,
-`/model <provider/model>` (argument) and `/model` (picker, WP-609),
-`/resume` (session picker, WP-609), `/session` and
-`/hotkeys` (local info), `/quit`, and every prompt template + extension
+Wired in v0: `/theme <name>` (WP-607), `/thinking <level>` (E5S2 — the
+level reaches the provider wire), `/model <provider/model>` (argument)
+and `/model` (picker, WP-609), `/resume` (session picker, WP-609),
+`/session` and `/hotkeys` (local info), `/quit`, and every prompt template + extension
 command (the bridge `command` path, M1). The remaining built-ins report
-`not supported in v0`. An unknown command is an error listing the
+`not supported in v0`. Thinking/reasoning content streams into the TUI as
+a dimmed thinking block (E5S2); `ctrl+t` (`app.thinking.toggle`) collapses
+all thinking blocks into a `Thinking...` label. An unknown command is an error listing the
 available ones. Command results render in the transcript (a set-model
 success also updates the status bar).
 

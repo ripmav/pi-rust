@@ -51,7 +51,7 @@ the binary is `~/.local/bin/pi-rust` (install.sh) with the same flags.
 | Interactive TUI | `pi-rust --provider fake` (on a TTY) | Alt-screen TUI: transcript (`▸ user` / assistant lines, `● working` indicator), multi-line editor (line 49), status bar line 50 = `provider/model  cwd  session-id`. Multi-turn works; `Ctrl+C` clears input, second `Ctrl+C` exits (upstream semantics, `wp605` test). |
 | Slash-command menu | type `/` in the TUI | Full upstream-ordered menu (27 built-ins + templates + extension commands) with filtering; **wired**: `/theme /quit /trust /session /hotkeys /thinking /model /resume /skill:<n>` + prompt templates + extension commands; the other 18 answer `"<cmd> is not supported in v0"` (`src/tui/mod.rs:450`). |
 | `/model` picker | `/model` + Enter | Catalog picker (1,800+ bundled models) **including `models.json` custom models** (verified: `mylab/lab-1`, `mylab/lab-2` listed); Enter completes the menu, second Enter submits (upstream flow). |
-| `/thinking` picker | `/thinking` + Enter | Level picker opens; level is recorded and resumed with the session — but has **no provider-side effect** (see §2, P1-3). |
+| `/thinking` picker | `/thinking` + Enter | Level picker opens; level is recorded, resumed with the session **and sent to the provider wire** (E5S2, PR #222; thinking content renders as a collapsible block, PR #223 — see §2, P1-3). |
 | `/session` | `/session` | Prints `session: <id> \| model: <p/m> \| cwd: <path>` only — no entry count, no token stats, no context %. |
 | CLI session lifecycle | `--resume <file\|id>`, `--fork <file\|id>`, `--list-sessions` | All verified: resume continues the same session id, fork creates a `parentSession`, `--list-sessions` prints NDJSON (id, name, cwd, updated, entries). |
 | Built-in tools | scripted fake-model scenario (the fake model only echoes; a real model would drive the same path) | All four built-ins executed on a scratch dir: `bash` (create file), `read` (content), `write` (new file), `edit` (modify). No `grep`/`find`/`ls`/`powershell` (see P1-1). |
@@ -212,22 +212,29 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Upstream counterpart:** `U/docs/models.md` (7 levels, budgets,
   `thinkingLevelMap`), thinking blocks in `U/packages/ai`, collapsible
   thinking display in the interactive mode.
-- **Tracking:** **tracked — E5S2.** Wire side **fixed** (PR #222, 2026-12-05):
-  every bundled driver now sends the upstream-equivalent thinking parameters
-  for the active level (`reasoning_effort` for the OpenAI family, budget-based
-  `thinking` + adjusted `max_tokens` for Anthropic, `thinkingConfig`
-  budget/discrete for Google, Converse `thinking`/`reasoning` fields for
-  Bedrock), honoring the catalog `thinkingLevelMap` + default budgets; a level
-  a model/driver does not support is a typed no-op (request body unchanged).
-  The level reaches the driver at startup (`defaultThinkingLevel`), on
-  `set_thinking_level` and on every model swap. The **TUI display of thinking
-  content** stays open in E5S2 (folded into its acceptance 2026-12-05 — the
-  user-visible half of the same feature).
+- **Status: fixed** (E5S2, 2026-12-05 — PR #222 wire side, PR #223 display side).
+  Wire: every bundled driver sends the upstream-equivalent thinking
+  parameters for the active level (`reasoning_effort` for the OpenAI
+  family, budget-based `thinking` + adjusted `max_tokens` for Anthropic,
+  `thinkingConfig` budget/discrete for Google, Converse `thinking`/`reasoning`
+  fields for Bedrock), honoring the catalog `thinkingLevelMap` + default
+  budgets; a level a model/driver does not support is a typed no-op
+  (request body unchanged). The level reaches the driver at startup
+  (`defaultThinkingLevel`), on `set_thinking_level` and on every model swap.
+  Display: thinking content streams as `thinking_delta` TUI events into a
+  dimmed, collapsible thinking block (theme `thinkingText`; `ctrl+t` /
+  `app.thinking.toggle` collapses all blocks into the `Thinking...` label,
+  upstream `hideThinkingBlock` semantics); the turn stores the thinking text
+  (+ the Anthropic signed-thinking `thinkingSignature`) in the session
+  transcript (the upstream `{type:"thinking"}` block), and RPC carries
+  `thinking_start/delta/end` message events + the thinking content item.
   Divergences (v0): no per-model `compat.thinkingFormat` variants
   (zai/qwen/deepseek/openrouter/…), no settings-level `thinkingBudgets`
   overrides, no adaptive `block_binding` + binding-controls beta (all
-  E5S13/signature territory), plugin drivers are a typed no-op (E4S1 plugins
-  own their wire).
+  E5S13/signature territory), plugin drivers take the level as a typed
+  no-op (E4S1 plugins own their wire), thinking blocks are not replayed
+  into provider requests in v0 (the signature is stored for it), and the
+  per-run click override from upstream is out (the global toggle covers it).
 
 #### P1-4 — Model/provider CLI surface: thin
 - **Symptom:** no `--api-key`, `--models`, `--list-models`, `--thinking`,
