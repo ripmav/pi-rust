@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 /// - `on_dialog`: called when a dialog closes (WP-604).
 /// - `agent_dir`: used by `/theme <name>` to load the named theme (WP-607);
 ///   an invalid theme is shown in the status bar, the old theme stays.
+/// - `session_dir`: E5S21 — the settings `sessionDir` (the `/resume`
+///   picker lists the default dir + this one).
 /// - `on_request`: WP-608 slash commands that need the bridge; the closure
 ///   sends the request and renders the result via a TUI-only event.
 /// - `on_resume`: WP-609 session resume — loads the file and swaps the
@@ -46,6 +48,7 @@ pub async fn run<F, G, H, I, J, K>(
     mut on_submit: F,
     mut on_dialog: H,
     agent_dir: std::path::PathBuf,
+    session_dir: Option<std::path::PathBuf>,
     mut on_request: I,
     mut on_resume: J,
     mut on_exit: G,
@@ -272,7 +275,12 @@ where
                                 super::TuiAction::OpenSessionsPicker => {
                                     // WP-609: the session list (shared with
                                     // --list-sessions) feeds the picker.
-                                    let infos = crate::session::list(&agent_dir);
+                                    // E5S21: default dir + settings sessionDir.
+                                    let mut roots = vec![agent_dir.join("sessions")];
+                                    if let Some(c) = &session_dir {
+                                        roots.push(c.clone());
+                                    }
+                                    let infos = crate::session::list_roots(&roots);
                                     if infos.is_empty() {
                                         app.last_error =
                                             Some("no sessions to resume under the agent dir".into());

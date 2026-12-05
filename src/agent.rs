@@ -204,6 +204,13 @@ pub struct Core {
     /// fake model has no catalog contextWindow, so without the override the
     /// auto trigger stays off for it.
     pub compact_override: Option<(u64, u64, u64)>,
+    /// E5S21: the settings `compaction` knobs (enabled, reserveTokens,
+    /// keepRecentTokens) — consumed by `compaction_settings` (a scenario
+    /// `compact` override still wins over it).
+    pub compaction_settings: Option<crate::config::CompactionSettings>,
+    /// E5S21: the settings `shellPath` (already `~`-expanded) for the bash
+    /// tool.
+    pub shell_path: Option<String>,
     /// WP-1216: the core extension's active tool override (the
     /// `set_active_tools` v1 slot, now honored): `Some(names)` = filter
     /// the merged tool definitions by these names (`merged_tool_defs`);
@@ -683,6 +690,24 @@ pub(crate) fn set_thinking_level_apply(ctx: &Core, level: Option<&str>) -> bool 
     level.is_some()
 }
 
+/// E5S21 (upstream bash.ts, pinned): the session env for the bash tool —
+/// the current session id/file + the active model + the active thinking
+/// level, plus the settings `shellPath`.
+fn bash_env(ctx: &Core) -> tools::BashEnv {
+    let model = ctx.model.lock().unwrap().0.clone();
+    tools::BashEnv {
+        shell_path: ctx.shell_path.clone(),
+        session_id: Some(ctx.session.id()),
+        session_file: Some(ctx.session.path().to_string_lossy().into_owned()),
+        provider: model
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        model: model.get("id").and_then(Value::as_str).map(str::to_string),
+        reasoning_level: ctx.model.lock().unwrap().1.clone(),
+    }
+}
+
 /// Sidecar→core `tool_call_request` (nested `ctx.executeTool`): execute the
 /// named tool with the normal hooks and answer with the `AgentToolResult`.
 /// The nested result is NOT appended to the main transcript (upstream: nested
@@ -861,7 +886,7 @@ async fn run_tool(
             "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
         );
     if !ext_hit && !mcp_name && tools::is_builtin(name) {
-        return Ok(tools::execute(name, input).await);
+        return Ok(tools::execute_env(name, input, &bash_env(ctx)).await);
     }
     if !ext_hit && !mcp_name && !tools::is_builtin(name) {
         // Extension tools are dropped from the model's tool set while their
@@ -1915,11 +1940,17 @@ async fn model_call<'a>(
 
 /// WP-704: the run's compaction settings — the scenario `compact` override
 /// (window, reserve, keep) wins; else the bundled registry's contextWindow
-/// with the upstream defaults. Models without a catalog contextWindow (like
-/// the fake) keep auto-compaction off without the override.
+/// with the upstream defaults (the settings `compaction` knobs — E5S21 —
+/// override the defaults; an explicit `enabled: false` turns auto-
+/// compaction off). Models without a catalog contextWindow (like the fake)
+/// keep auto-compaction off without the override.
 fn compaction_settings(ctx: &Core) -> Option<(u64, u64, u64)> {
     if let Some(o) = ctx.compact_override {
         return Some(o);
+    }
+    let settings = ctx.compaction_settings.clone();
+    if matches!(settings.as_ref().and_then(|s| s.enabled), Some(false)) {
+        return None;
     }
     let active = ctx.model.lock().unwrap().0.clone();
     let p = active
@@ -1935,8 +1966,14 @@ fn compaction_settings(ctx: &Core) -> Option<(u64, u64, u64)> {
     let window = ctx.registry().resolve(&p, &mid)?.context_window?;
     Some((
         window,
-        crate::session::DEFAULT_RESERVE_TOKENS,
-        crate::session::DEFAULT_KEEP_RECENT_TOKENS,
+        settings
+            .as_ref()
+            .and_then(|s| s.reserve_tokens)
+            .unwrap_or(crate::session::DEFAULT_RESERVE_TOKENS),
+        settings
+            .as_ref()
+            .and_then(|s| s.keep_recent_tokens)
+            .unwrap_or(crate::session::DEFAULT_KEEP_RECENT_TOKENS),
     ))
 }
 
@@ -2644,7 +2681,7 @@ pub(crate) fn provider_events_to_turn(events: &[Value]) -> Result<AssistantTurn,
                         text: Some(final_text),
                         tool_calls: final_tools,
                         usage,
-                        thinking: (!final_thinking.is_empty()).then(|| final_thinking),
+                        thinking: Some(final_thinking).filter(|s| !s.is_empty()),
                         thinking_signature: final_thinking_sig,
                     });
                 }
@@ -2652,7 +2689,7 @@ pub(crate) fn provider_events_to_turn(events: &[Value]) -> Result<AssistantTurn,
                     text: Some(text),
                     tool_calls,
                     usage,
-                    thinking: (!thinking.is_empty()).then(|| thinking),
+                    thinking: Some(thinking).filter(|s| !s.is_empty()),
                     thinking_signature: None,
                 });
             }
@@ -2796,7 +2833,64 @@ mod provider_stream_tests {
         assert_eq!(m["content"].as_array().unwrap().len(), 1);
     }
 
-    /// E5S20: context usage — the compaction-aware projection + the
+    /// E5S21: the settings `compaction` knobs override the upstream
+    /// defaults; an explicit `enabled: false` disables auto-compaction.
+    #[tokio::test]
+    async fn e5s21_compaction_settings_knobs() {
+        let (ctx, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        ctx.model.lock().unwrap().0 = json!({"provider":"openai","id":"gpt-5"});
+        apply_knobs(&ctx, crate::config::CompactionSettings::default(), None);
+        // Defaults (no settings): the upstream constants.
+        assert_eq!(
+            super::compaction_settings(&ctx),
+            Some((400_000, 16_384, 20_000))
+        );
+        // Settings knobs override.
+        apply_knobs(
+            &ctx,
+            crate::config::CompactionSettings {
+                enabled: None,
+                reserve_tokens: Some(111),
+                keep_recent_tokens: Some(222),
+            },
+            None,
+        );
+        assert_eq!(super::compaction_settings(&ctx), Some((400_000, 111, 222)));
+        // Explicit disabled wins over everything.
+        apply_knobs(
+            &ctx,
+            crate::config::CompactionSettings {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(super::compaction_settings(&ctx), None);
+        // The scenario override still wins over the settings.
+        apply_knobs(&ctx, Default::default(), Some((1, 2, 3)));
+        assert_eq!(super::compaction_settings(&ctx), Some((1, 2, 3)));
+    }
+
+    /// E5S21 test helper: the Core fields are settable only before the
+    /// test's Arc is shared — `minimal_core` returns the pre-Arc value, so
+    /// the direct assignments below are the honest path.
+    fn apply_knobs(
+        ctx: &std::sync::Arc<super::Core>,
+        settings: crate::config::CompactionSettings,
+        override_: Option<(u64, u64, u64)>,
+    ) {
+        // The fields are plain data; set them via the Arc (the Arc is not
+        // shared in this test).
+        let raw = std::sync::Arc::as_ptr(ctx) as *mut super::Core;
+        unsafe {
+            if override_.is_some() {
+                (*raw).compact_override = override_;
+            }
+            (*raw).compaction_settings = Some(settings);
+        }
+    }
+
+    /// E5S21: context usage — the compaction-aware projection + the
     /// last-usage anchor; uncataloged model → no window (fake shows zeros).
     #[tokio::test]
     async fn e5s20_context_usage_anchors_on_last_assistant_usage() {
@@ -3270,6 +3364,8 @@ mod wp1216_session_reset_tests {
             ui_tx,
             tools_sync_tx,
             compact_override: None,
+            compaction_settings: None,
+            shell_path: None,
             active_tools: Mutex::new(None),
             // The default startup selection (no settings/flags): the
             // upstream four built-ins, MCP + extension tools allowed.

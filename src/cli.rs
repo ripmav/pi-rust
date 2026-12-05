@@ -602,7 +602,7 @@ pub async fn run() -> Result<i32> {
     // the WP-1102 trust resolution above (it reads `defaultProjectTrust`,
     // D4). Flags beat settings; settings beat the fake-driver default.
     if list_sessions {
-        list_sessions_json(&agent_dir)?;
+        list_sessions_json(&agent_dir, agent_config.session_dir.as_deref())?;
         return Ok(0);
     }
 
@@ -813,9 +813,13 @@ pub async fn run() -> Result<i32> {
         anyhow::bail!("--resume and --fork are mutually exclusive");
     }
     let (session_file, existing, fork_from) = match (&resume_ref, &fork_ref) {
-        (Some(r), _) => (resolve_session_ref(&agent_dir, r)?, true, None),
+        (Some(r), _) => (
+            resolve_session_ref(&agent_dir, agent_config.session_dir.as_deref(), r)?,
+            true,
+            None,
+        ),
         (None, Some(r)) => {
-            let old = resolve_session_ref(&agent_dir, r)?;
+            let old = resolve_session_ref(&agent_dir, agent_config.session_dir.as_deref(), r)?;
             let dir = old
                 .parent()
                 .context("forked session file has no parent dir")?;
@@ -828,9 +832,16 @@ pub async fn run() -> Result<i32> {
         }
         _ => {
             let sf = session_file.unwrap_or_else(|| {
-                let dir = agent_dir
-                    .join("sessions")
-                    .join(crate::session::encode_cwd(&cwd.to_string_lossy()));
+                // E5S21: a settings `sessionDir` holds files directly (the
+                // upstream flat layout); else the default per-cwd dir.
+                let dir = match crate::config::normalized_session_dir(
+                    agent_config.session_dir.as_deref(),
+                ) {
+                    Some(custom) => custom,
+                    None => agent_dir
+                        .join("sessions")
+                        .join(crate::session::encode_cwd(&cwd.to_string_lossy())),
+                };
                 std::fs::create_dir_all(&dir).ok();
                 let ts = crate::session::now_iso().replace(":", "-");
                 dir.join(format!("{}_{}.jsonl", ts, uuid::Uuid::new_v4()))
@@ -1177,6 +1188,10 @@ pub async fn run() -> Result<i32> {
         ui_tx,
         tools_sync_tx,
         compact_override,
+        // E5S21: the settings `compaction` knobs + `shellPath` (already
+        // `~`-expanded) for the bash tool.
+        compaction_settings: agent_config.compaction.clone(),
+        shell_path: crate::config::expand_tilde(agent_config.shell_path.as_deref()),
         active_tools: Mutex::new(None),
         tool_selection,
         out_mode: out_mode.unwrap_or(crate::agent::OutputMode::Ndjson),
@@ -1582,6 +1597,11 @@ pub async fn run() -> Result<i32> {
         }
         let submit_tx = msg_tx.clone();
         let end_tx = msg_tx.clone();
+        // E5S21: the `hideThinkingBlock` setting starts the TUI with all
+        // thinking blocks collapsed (upstream default false).
+        if agent_config.hide_thinking_block == Some(true) {
+            app.hide_thinking = true;
+        }
         // WP-1102 (D6): the upstream renderProjectTrustWarningIfNeeded —
         // one transcript line when the run resolved untrusted AND
         // trust-requiring resources exist.
@@ -1641,6 +1661,7 @@ pub async fn run() -> Result<i32> {
                 }
             },
             agent_dir.clone(),
+            crate::config::normalized_session_dir(agent_config.session_dir.as_deref()),
             {
                 let req_rt = rt.clone();
                 let req_log = log.clone();
@@ -1989,10 +2010,12 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
 }
 
 /// `--list-sessions`: one NDJSON line per session file under
-/// `<agentDir>/sessions/` (recursive): {file, id, cwd, name, updated, entries}.
-fn list_sessions_json(agent_dir: &Path) -> Result<()> {
+/// `<agentDir>/sessions/` (recursive) — plus a settings `sessionDir` when
+/// set (E5S21): {file, id, cwd, name, updated, entries}.
+fn list_sessions_json(agent_dir: &Path, session_dir: Option<&str>) -> Result<()> {
     // WP-609: the shared session listing (same source as the TUI picker).
-    for s in crate::session::list(agent_dir) {
+    let roots = listing_roots(agent_dir, session_dir);
+    for s in crate::session::list_roots(&roots) {
         println!(
             "{}",
             json!({
@@ -2011,12 +2034,12 @@ fn list_sessions_json(agent_dir: &Path) -> Result<()> {
 
 /// Resolves a `--resume`/`--fork` reference: an existing file path wins;
 /// otherwise it is matched against session ids under the agent dir.
-fn resolve_session_ref(agent_dir: &Path, ref_: &str) -> Result<PathBuf> {
+fn resolve_session_ref(agent_dir: &Path, session_dir: Option<&str>, ref_: &str) -> Result<PathBuf> {
     let p = PathBuf::from(ref_);
     if p.exists() {
         return Ok(p);
     }
-    for f in crate::session::list(agent_dir)
+    for f in crate::session::list_roots(&listing_roots(agent_dir, session_dir))
         .iter()
         .map(|s| s.path.clone())
     {
@@ -2034,10 +2057,22 @@ fn resolve_session_ref(agent_dir: &Path, ref_: &str) -> Result<PathBuf> {
             }
         }
     }
-    anyhow::bail!(
-        "no session {ref_}: not an existing file and no session id match under {}",
-        agent_dir.join("sessions").display()
-    )
+    let under = listing_roots(agent_dir, session_dir)
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::bail!("no session {ref_}: not an existing file and no session id match under {under}")
+}
+
+/// E5S21: the session listing roots — the default `<agentDir>/sessions`
+/// plus a settings/flag `sessionDir` when set.
+fn listing_roots(agent_dir: &Path, session_dir: Option<&str>) -> Vec<PathBuf> {
+    let mut roots = vec![agent_dir.join("sessions")];
+    if let Some(custom) = crate::config::normalized_session_dir(session_dir) {
+        roots.push(custom);
+    }
+    roots
 }
 
 #[cfg(test)]

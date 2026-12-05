@@ -324,9 +324,61 @@ impl ExecResult {
     }
 }
 
+/// E5S21 (upstream bash.ts `resolveSpawnContext`, pinned): the session
+/// metadata the bash tool injects as `PI_*` environment variables into the
+/// shell child — plus the settings `shellPath`. All-None = the pre-E5S21
+/// behavior (inherited env, platform default shell).
+#[derive(Debug, Clone, Default)]
+pub struct BashEnv {
+    /// Settings `shellPath` (`~` already expanded); None = platform default.
+    pub shell_path: Option<String>,
+    /// `PI_SESSION_ID` — the current session id.
+    pub session_id: Option<String>,
+    /// `PI_SESSION_FILE` — the current session file.
+    pub session_file: Option<String>,
+    /// `PI_PROVIDER` — the active model's provider.
+    pub provider: Option<String>,
+    /// `PI_MODEL` — the active model's id.
+    pub model: Option<String>,
+    /// `PI_REASONING_LEVEL` — the active thinking level (None: unset).
+    pub reasoning_level: Option<String>,
+}
+
+/// E5S21: apply the `PI_*` session env to the shell child — upstream
+/// bash.ts deletes the inherited markers first (a nested pi must not leak
+/// the parent's session), then re-adds the CURRENT session's values.
+fn apply_session_env(cmd: &mut tokio::process::Command, env: &BashEnv) {
+    cmd.env_remove("PI_SESSION_ID");
+    cmd.env_remove("PI_SESSION_FILE");
+    cmd.env_remove("PI_PROVIDER");
+    cmd.env_remove("PI_MODEL");
+    cmd.env_remove("PI_REASONING_LEVEL");
+    if let Some(v) = &env.session_id {
+        cmd.env("PI_SESSION_ID", v);
+    }
+    if let Some(v) = &env.session_file {
+        cmd.env("PI_SESSION_FILE", v);
+    }
+    if let Some(v) = &env.provider {
+        cmd.env("PI_PROVIDER", v);
+    }
+    if let Some(v) = &env.model {
+        cmd.env("PI_MODEL", v);
+    }
+    if let Some(v) = &env.reasoning_level {
+        cmd.env("PI_REASONING_LEVEL", v);
+    }
+}
+
+/// `execute` with the bash tool's session env (E5S21).
 pub async fn execute(name: &str, input: &Value) -> ExecResult {
+    execute_env(name, input, &BashEnv::default()).await
+}
+
+/// `execute` with the bash tool's session env (E5S21).
+pub async fn execute_env(name: &str, input: &Value, bash_env: &BashEnv) -> ExecResult {
     match name {
-        "bash" => bash(input).await,
+        "bash" => bash(input, bash_env).await,
         "read" => read(input),
         "write" => write(input),
         "edit" => edit(input),
@@ -595,7 +647,7 @@ async fn pump_child(child: &mut Child, capture: &mut BashCapture) -> Option<Exit
     child.wait().await.ok()
 }
 
-async fn bash(input: &Value) -> ExecResult {
+async fn bash(input: &Value, env: &BashEnv) -> ExecResult {
     let Some(command) = input.get("command").and_then(Value::as_str) else {
         return ExecResult::err("bash: missing string field `command`".into());
     };
@@ -605,18 +657,24 @@ async fn bash(input: &Value) -> ExecResult {
         Ok(t) => t,
         Err(r) => return r,
     };
+    // E5S21: settings `shellPath` wins; else the platform default —
     // WP-1008: on Windows the default `bash` on PATH is the WSL launcher
     // (System32\bash.exe), which exits 1 without an installed distro —
     // prefer Git Bash, the POSIX shell that is actually there.
-    let bash_prog: std::path::PathBuf = if cfg!(windows) {
-        let git_bash = std::path::Path::new(r"C:\Program Files\Git\bin\bash.exe");
-        if git_bash.is_file() {
-            git_bash.to_path_buf()
-        } else {
-            std::path::PathBuf::from("bash")
+    let bash_prog: std::path::PathBuf = match &env.shell_path {
+        Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => {
+            if cfg!(windows) {
+                let git_bash = std::path::Path::new(r"C:\Program Files\Git\bin\bash.exe");
+                if git_bash.is_file() {
+                    git_bash.to_path_buf()
+                } else {
+                    std::path::PathBuf::from("bash")
+                }
+            } else {
+                std::path::PathBuf::from("bash")
+            }
         }
-    } else {
-        std::path::PathBuf::from("bash")
     };
     // Upstream parity (core/tools/bash.ts): the shell child gets ignored
     // stdin ("ignore") and windowsHide — on Windows the inherited stdin is
@@ -624,6 +682,8 @@ async fn bash(input: &Value) -> ExecResult {
     // stdin-reading command would swallow protocol bytes on any platform.
     let mut cmd = Command::new(bash_prog);
     cmd.arg("-c").arg(command);
+    // E5S21: the PI_* session env (upstream bash.ts resolveSpawnContext).
+    apply_session_env(&mut cmd, env);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1980,6 +2040,59 @@ mod tests {
 
     async fn bash_tool(input: Value) -> ExecResult {
         execute("bash", &input).await
+    }
+
+    /// E5S21 (upstream bash.ts resolveSpawnContext): the shell child gets
+    /// the CURRENT session's PI_* vars — and only them: inherited parent
+    /// values are deleted first (a nested pi must not leak the parent's
+    /// session), and absent values are absent.
+    #[tokio::test]
+    async fn e5s21_bash_session_env_injection_and_parent_stripping() {
+        // Parent-process pollution that must NOT reach the child:
+        std::env::set_var("PI_SESSION_ID", "parent-session");
+        std::env::set_var("PI_MODEL", "parent-model");
+        // The current session's values:
+        let env = BashEnv {
+            session_id: Some("child-session".into()),
+            session_file: Some("/tmp/s.jsonl".into()),
+            provider: Some("openai".into()),
+            model: Some("gpt-5".into()),
+            reasoning_level: Some("high".into()),
+            ..Default::default()
+        };
+        let r = execute_env(
+            "bash",
+            &json!({"command":"printenv PI_SESSION_ID PI_SESSION_FILE PI_PROVIDER PI_MODEL PI_REASONING_LEVEL | tr '\n' '|'"}),
+            &env,
+        ).await;
+        assert_eq!(
+            text(&r).trim_end_matches('|'),
+            "child-session|/tmp/s.jsonl|openai|gpt-5|high"
+        );
+
+        // Default env: the inherited markers are stripped (absent).
+        let r = execute_env(
+            "bash",
+            &json!({"command":"printenv PI_SESSION_ID PI_MODEL || echo NONE"}),
+            &BashEnv::default(),
+        )
+        .await;
+        assert_eq!(text(&r).trim(), "NONE");
+
+        // Partial env: only the set values appear.
+        let env2 = BashEnv {
+            provider: Some("p".into()),
+            ..Default::default()
+        };
+        let r = execute_env(
+            "bash",
+            &json!({"command":"echo [$(printenv PI_PROVIDER)]"}),
+            &env2,
+        )
+        .await;
+        assert_eq!(text(&r).trim(), "[p]");
+        std::env::remove_var("PI_SESSION_ID");
+        std::env::remove_var("PI_MODEL");
     }
 
     fn text(r: &ExecResult) -> String {

@@ -1124,6 +1124,16 @@ impl Session {
             "name":inner.name,"entries":inner.entries,"messages":inner.messages,
             "file":self.path.lock().unwrap().to_string_lossy()})
     }
+
+    /// The session id (the bash tool's `PI_SESSION_ID`, E5S21).
+    pub fn id(&self) -> String {
+        self.id.lock().unwrap().clone()
+    }
+
+    /// The session file path (the bash tool's `PI_SESSION_FILE`, E5S21).
+    pub fn path(&self) -> std::path::PathBuf {
+        self.path.lock().unwrap().clone()
+    }
 }
 
 /// Extracts the text of a user message (string or text-block content).
@@ -1153,12 +1163,22 @@ pub struct SessionInfo {
 }
 
 /// Lists session files under `<agentDir>/sessions/` (recursive), most
-/// recently modified first. Unreadable/unparseable files are skipped.
+/// recently modified first. Unreadable/unparseable files are skipped
+/// (kept for the default-dir call sites without a settings `sessionDir`).
+#[allow(dead_code)]
 pub fn list(agent_dir: &Path) -> Vec<SessionInfo> {
-    let root = agent_dir.join("sessions");
+    list_roots(&[agent_dir.join("sessions")])
+}
+
+/// E5S21: list across explicit roots — the default `<agentDir>/sessions`
+/// plus a settings/flag `sessionDir` (its files sit directly in it, the
+/// upstream flat layout). Absent/missing roots are skipped.
+pub fn list_roots(roots: &[std::path::PathBuf]) -> Vec<SessionInfo> {
     let mut files = Vec::new();
-    if root.exists() {
-        collect_session_files(&root, &mut files);
+    for root in roots {
+        if root.exists() {
+            collect_session_files(root, &mut files);
+        }
     }
     let mut out = Vec::new();
     for f in &files {

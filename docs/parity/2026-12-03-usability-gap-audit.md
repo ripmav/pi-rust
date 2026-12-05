@@ -382,8 +382,21 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
   silently (unknown keys ignored).
 - **Evidence:** `R/src/config.rs:15-39` (the 7 fields); Nov audit §2 #39.
 - **Upstream counterpart:** `U/docs/settings.md` (~45 fields).
-- **Tracking:** `defaultTools` → **E5S4**; `sessionDir` and the rest →
-  **E5S21** (proposal 2.F recorded in [epics.md](../epics.md) 2026-12-05).
+- **Tracking:** `defaultTools` → **E5S4** (delivered, PR #220); `sessionDir`
+  and the rest → **E5S21** (proposal 2.F recorded in [epics.md](../epics.md)
+  2026-12-05).
+- **Status: fixed (the E5S21 slice)** (PR #225, 2026-12-05): `sessionDir` is
+  consumed (session files land directly under it — the upstream flat layout;
+  the TUI `/resume` picker and `--list-sessions` list it too), unknown
+  top-level keys get a one-time stderr diagnostic naming the key (the run
+  proceeds — still ignored, just no longer silently), and the next
+  most-used fields are wired: `compaction` (`enabled` / `reserveTokens` /
+  `keepRecentTokens` → the auto-compaction settings; explicit
+  `enabled: false` disables it), `shellPath` (the bash tool's shell, `~`
+  expanded) and `hideThinkingBlock` (the TUI starts with thinking blocks
+  collapsed, E5S2). The `PI_*` env contract from P2-7 landed with it. The
+  remaining ~35 upstream fields (interaction/display/network/telemetry,
+  `retry.*` → E5S13) stay out; `--session-dir` (CLI parity) is E5S12.
 
 #### P2-5 — Provider wire fidelity (compat/retry/cache)
 - **Symptom:** no `compat` flag machinery, naive single retry, no prompt
@@ -412,6 +425,14 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Tracking:** checkbox in **E5S21** (recorded 2026-12-05; the remaining
   `PI_OFFLINE`/`PI_PACKAGE_DIR`/telemetry/terminal overrides stay with E5S12
   as it lands).
+- **Status: fixed (the E5S21 slice)** (PR #225, 2026-12-05): the pi process
+  sets `PI_CODING_AGENT=true` + `AI_AGENT=pi` (upstream `cli/setup.ts` /
+  `rpc-entry.ts`), and the bash tool injects `PI_SESSION_ID` /
+  `PI_SESSION_FILE` / `PI_PROVIDER` / `PI_MODEL` / `PI_REASONING_LEVEL` into
+  its shell child — with upstream `bash.ts` semantics (the inherited parent
+  values are stripped first, so a nested pi never leaks the parent's
+  session; unset values stay unset). `PI_OFFLINE`/`PI_PACKAGE_DIR`/
+  telemetry/terminal overrides stay with E5S12.
 
 #### P2-8 — Cosmetic: `[pi-ext]` startup lines leak before the TUI alt-screen
 - **Symptom:** in TUI runs with bundled core-exts, six
