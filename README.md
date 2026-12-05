@@ -91,6 +91,27 @@ cargo run -- --extension-dir upstream/packages/coding-agent/examples/extensions/
   --scenario scenario.json
 ```
 
+### First run (fresh install)
+
+A **fresh install** (the default agent dir `~/.pi/agent` has no
+`settings.json` and no `auth.json`) never silently boots into the `fake`
+echo model (E5S18, audit P0-1):
+
+- **Interactive** (`pi-rust` on a TTY): a first-run wizard asks for the
+  theme (dark/light), then what to use — a provider (shows the
+  `pi-rust auth login <provider>` command; `--no-browser` prints the URL
+  for headless hosts), the fake test model (marked `fake/fake (test
+  model)` in the status bar), or skip. Finishing writes
+  `~/.pi/agent/settings.json` — the wizard never repeats while either
+  `settings.json` or `auth.json` exists (a migrating pi user is
+  unaffected).
+- **Non-interactive** (`--prompt`/`--scenario`/`--mode json|rpc`, no
+  `--provider`): a typed, actionable error names `auth login`,
+  `settings.json` and `--provider` (exit 1) instead of echoing.
+- **Hermetic runs** (`--agent-dir`, `$PI_CODING_AGENT_DIR`, `--isolated`)
+  are never gated — the `fake` model stays the implicit default there
+  (upstream parity: an agent-dir override skips first-time setup).
+
 ## Architecture
 
 ```
