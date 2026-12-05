@@ -1596,6 +1596,9 @@ pub async fn run() -> Result<i32> {
             }
         }
         let submit_tx = msg_tx.clone();
+        // E5S5 slice 1: the /compact sender (the agent loop consumes the
+        // Item::Compact off the same channel as user turns).
+        let compact_tx = msg_tx.clone();
         let end_tx = msg_tx.clone();
         // E5S21: the `hideThinkingBlock` setting starts the TUI with all
         // thinking blocks collapsed (upstream default false).
@@ -1754,6 +1757,9 @@ pub async fn run() -> Result<i32> {
                     // the pane's origin peer.
                     pane_rt.send_pane_key(key);
                 }
+            },
+            move |instructions: Option<String>| {
+                let _ = compact_tx.send(crate::agent::Item::Compact(instructions));
             },
         )
         .await;

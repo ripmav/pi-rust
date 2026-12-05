@@ -155,6 +155,7 @@ impl Inner {
     /// summaries; `usage`/`systemMessage` are included when available.
     fn append_compaction(
         &mut self,
+        reason: &str,
         summary: &str,
         first_kept_entry_id: &str,
         tokens_before: u64,
@@ -164,7 +165,8 @@ impl Inner {
     ) -> String {
         let id = new_entry_id();
         let mut e = json!({"type":"compaction","id":id,"parentId":self.leaf_id,"timestamp":now_iso(),
-            "summary":summary,"firstKeptEntryId":first_kept_entry_id,"tokensBefore":tokens_before});
+            "summary":summary,"firstKeptEntryId":first_kept_entry_id,"tokensBefore":tokens_before,
+            "reason":reason});
         if let Some(u) = usage {
             e["usage"] = json!({"input":u.input,"output":u.output,"cacheRead":u.cache_read,"cacheWrite":u.cache_write});
         }
@@ -579,6 +581,9 @@ pub struct CompactionPreparation {
     pub tokens_before: u64,
     /// Summary from the previous compaction entry (iterative update).
     pub previous_summary: Option<String>,
+    /// E5S5 slice 1: the `/compact [instructions]` argument (upstream
+    /// `customInstructions` — appended to the summarization prompt).
+    pub custom_instructions: Option<String>,
 }
 
 /// Upstream prepareCompaction over the session entry path. The cut domain is
@@ -660,6 +665,7 @@ pub fn prepare_compaction(
         messages_to_summarize,
         tokens_before,
         previous_summary,
+        custom_instructions: None,
     })
 }
 
@@ -1089,6 +1095,7 @@ impl Session {
     /// re-project the transcript. Returns the entry id.
     pub fn append_compaction(
         &self,
+        reason: &str,
         summary: &str,
         first_kept_entry_id: &str,
         tokens_before: u64,
@@ -1097,6 +1104,7 @@ impl Session {
         system_message: Option<&Value>,
     ) -> String {
         self.inner.lock().unwrap().append_compaction(
+            reason,
             summary,
             first_kept_entry_id,
             tokens_before,
@@ -1163,9 +1171,7 @@ pub struct SessionInfo {
 }
 
 /// Lists session files under `<agentDir>/sessions/` (recursive), most
-/// recently modified first. Unreadable/unparseable files are skipped
-/// (kept for the default-dir call sites without a settings `sessionDir`).
-#[allow(dead_code)]
+/// recently modified first. Unreadable/unparseable files are skipped.
 pub fn list(agent_dir: &Path) -> Vec<SessionInfo> {
     list_roots(&[agent_dir.join("sessions")])
 }
@@ -1798,7 +1804,8 @@ mod wp704_tests {
             .unwrap()
             .to_string();
         let system = json!({"role":"system","content":"sys","toolsAdded":[],"timestamp":1});
-        let entry_id = s.append_compaction("SUM", &u2_id, 77, None, false, Some(&system));
+        let entry_id =
+            s.append_compaction("threshold", "SUM", &u2_id, 77, None, false, Some(&system));
         let file = std::fs::read_to_string(&path).unwrap();
         let last: Value = serde_json::from_str(file.lines().last().unwrap()).unwrap();
         assert_eq!(last["type"], "compaction");
@@ -1823,7 +1830,7 @@ mod wp704_tests {
             cache_read: 0,
             cache_write: 0,
         };
-        let entry_id = s2.append_compaction("S", "abc", 1, Some(&u), true, None);
+        let entry_id = s2.append_compaction("manual", "S", "abc", 1, Some(&u), true, None);
         let file = std::fs::read_to_string(d.join("comp2.jsonl")).unwrap();
         let last: Value = serde_json::from_str(file.lines().last().unwrap()).unwrap();
         assert_eq!(last["fromHook"], json!(true));

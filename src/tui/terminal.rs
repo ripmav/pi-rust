@@ -38,10 +38,13 @@ use tokio::sync::mpsc;
 ///   core's active session; the return carries the loaded session for the
 ///   TUI display reset.
 /// - `on_exit`: called once when the user quits.
+/// - `on_compact`: E5S5 slice 1 — `/compact [instructions]` sends the
+///   `Item::Compact` to the core's agent loop (the outcome arrives as a
+///   TUI `system` event).
 // Nine wire/callback parameters: each maps to one TUI responsibility
 // (events, ui, submit, dialog, theme dir, request, resume, exit).
 #[allow(clippy::too_many_arguments)]
-pub async fn run<F, G, H, I, J, K>(
+pub async fn run<F, G, H, I, J, K, L>(
     app: &mut super::TuiApp,
     mut events: mpsc::UnboundedReceiver<Value>,
     mut ui: mpsc::UnboundedReceiver<Value>,
@@ -53,6 +56,7 @@ pub async fn run<F, G, H, I, J, K>(
     mut on_resume: J,
     mut on_exit: G,
     mut on_pane_key: K,
+    mut on_compact: L,
 ) -> anyhow::Result<()>
 where
     F: FnMut(&str) + Send,
@@ -63,6 +67,8 @@ where
     // WP-1006: a key for the open custom pane — fire-and-forget over the
     // bridge (the sidecar's component decides when the pane closes).
     K: FnMut(Value) + Send,
+    // E5S5 slice 1: /compact — send the item to the core's agent loop.
+    L: FnMut(Option<String>) + Send,
 {
     // Stdin reader thread: crossterm's blocking poll+read into a channel.
     // The stop flag bounds the final join: without it the reader only
@@ -271,6 +277,12 @@ where
                                         "set_model_request",
                                         json!({ "provider": provider, "modelId": model }),
                                     );
+                                }
+                                // E5S5 slice 1: /compact — the core runs the
+                                // on-demand compaction (the outcome is a TUI
+                                // system line, no bridge round trip).
+                                super::TuiAction::Compact(instructions) => {
+                                    on_compact(instructions);
                                 }
                                 super::TuiAction::OpenSessionsPicker => {
                                     // WP-609: the session list (shared with

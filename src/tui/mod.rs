@@ -210,6 +210,9 @@ pub enum TuiAction {
     SetThinking { level: String },
     /// WP-608: `/model <provider/model>` over the bridge (WP-406 request).
     SetModel { provider: String, model: String },
+    /// E5S5 slice 1: `/compact [instructions]` — the core runs the
+    /// on-demand compaction and reports the outcome in the transcript.
+    Compact(Option<String>),
     /// WP-609: `/resume` — the terminal loads the session list and opens
     /// the picker (it owns the agent dir).
     OpenSessionsPicker,
@@ -529,6 +532,20 @@ impl TuiApp {
             self.leave_history();
             self.scroll = 0;
             return Some(TuiAction::OpenSessionsPicker);
+        }
+        // E5S5 slice 1: /compact (audit 2.B) — the core runs the existing
+        // compaction path on demand; the outcome lands in the transcript.
+        if name == "compact" {
+            let instr = if args.is_empty() {
+                None
+            } else {
+                Some(args.to_string())
+            };
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::Compact(instr));
         }
         // Known built-in, not wired in v0 (upstream has a full
         // implementation; v0 says so explicitly).
@@ -1442,6 +1459,22 @@ impl TuiApp {
                     .or_else(|| ev.get("error"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
+            }
+            // E5S5 slice 1: the /compact outcome + the extension notify
+            // channel share the transcript system line.
+            Some("system") => {
+                let message = ev
+                    .get("text")
+                    .or_else(|| ev.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !message.is_empty() {
+                    self.transcript.push(Msg {
+                        role: "system",
+                        text: message.to_string(),
+                    });
+                    self.scroll = 0;
+                }
             }
             // WP-604: fire-and-forget UI channel (dialogs arrive over the ui
             // channel, not the broadcast).
@@ -2733,6 +2766,45 @@ mod tests {
         assert_eq!(format_tokens(38000), "38k");
         assert_eq!(format_tokens(1230000), "1.2M");
         assert_eq!(format_tokens(12_300_000), "12M");
+    }
+
+    /// E5S5 slice 1: `/compact [instructions]` routes to the core (the
+    /// action carries the optional instructions), and the outcome `system`
+    /// event lands in the transcript as a system line.
+    #[test]
+    fn e5s5_compact_command_routes_and_reports() {
+        // The routing (the submit flow dispatches on the typed command).
+        let mut app = TuiApp::new("m", "/w", "s");
+        assert_eq!(
+            submit_cmd(&mut app, "/compact"),
+            Some(TuiAction::Compact(None))
+        );
+        assert_eq!(
+            submit_cmd(&mut app, "/compact focus on the tests"),
+            Some(TuiAction::Compact(Some("focus on the tests".into())))
+        );
+        // The outcome line (compact_on_demand's TUI event).
+        app.apply_event(
+            &json!({"kind":"system","text":"compact: done — 900 → ~400 context tokens"}),
+        );
+        assert!(
+            app.transcript
+                .iter()
+                .any(|m| m.role == "system" && m.text.starts_with("compact: done")),
+            "{:?}",
+            app.transcript
+        );
+        // A refused /compact also reports (not an error state).
+        app.apply_event(
+            &json!({"kind":"system","text":"compact: nothing to compact (session too small)"}),
+        );
+        assert!(
+            app.transcript
+                .iter()
+                .any(|m| m.text.contains("nothing to compact")),
+            "{:?}",
+            app.transcript
+        );
     }
 
     /// E5S2: thinking chunks stream into a collapsible thinking block —
