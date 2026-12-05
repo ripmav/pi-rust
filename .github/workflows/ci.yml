@@ -57,6 +57,35 @@ jobs:
         # only).
         run: cargo build --workspace
 
+      # E5S4: the core's grep/find tools shell out to ripgrep/fd (upstream
+      # parity; no ensureTool auto-download — the divergence is documented
+      # in src/tools.rs). Same install recipe as upstream CI.
+      - name: Install ripgrep + fd (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fd-find ripgrep
+          sudo ln -sf "$(which fdfind)" /usr/local/bin/fd
+          fd --version
+          rg --version
+      - name: Install ripgrep + fd (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          command -v fd >/dev/null 2>&1 || brew install fd
+          command -v rg >/dev/null 2>&1 || brew install ripgrep
+          fd --version
+          rg --version
+      - name: Install ripgrep + fd (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $packages = @()
+          if (-not (Get-Command fd -ErrorAction SilentlyContinue)) { $packages += "fd" }
+          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) { $packages += "ripgrep" }
+          if ($packages.Count -gt 0) { choco install $packages -y --no-progress }
+          fd --version
+          rg --version
+
       - name: Test
         run: cargo test --workspace
 
