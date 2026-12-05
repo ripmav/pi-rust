@@ -864,7 +864,9 @@ fn decode_rg_text(v: Option<&Value>) -> String {
 /// file:line, context lines, the 100-match limit with its trailing-context
 /// window, 500-char line truncation, the 50KB byte cap.
 /// Divergence: no `ensureTool` auto-download — `rg` must be on PATH (the
-/// spawn failure surfaces as `Failed to run ripgrep: ...`).
+/// spawn failure surfaces as `Failed to run ripgrep: ...`); the output is
+/// sorted by (path, line) — rg's event order is the directory-walk order,
+/// which is OS-dependent (upstream streams the events as they arrive).
 async fn grep_tool(input: &Value) -> ExecResult {
     let Some(pattern) = input.get("pattern").and_then(Value::as_str) else {
         return ExecResult::err("grep: missing string field `pattern`".into());
@@ -982,7 +984,11 @@ async fn grep_tool(input: &Value) -> ExecResult {
     use tokio::io::AsyncBufReadExt;
     let mut lines = stdout.lines();
 
-    let output_lines: Vec<String> = Vec::new();
+    // Rows are (path, line, formatted) — sorted before render: rg's event
+    // order is the directory-walk order (OS-dependent — the Windows runner
+    // interleaves files differently). Deterministic (path, line) order is
+    // a documented divergence; upstream streams the events as they arrive.
+    let output_rows: Vec<(String, u64, String)> = Vec::new();
     let output_bytes: u64 = 0;
     let output_line_count: usize = 0;
     let mut match_count: u64 = 0;
@@ -998,8 +1004,8 @@ async fn grep_tool(input: &Value) -> ExecResult {
          line_number: u64,
          line_text: &str,
          is_match: bool,
-         state: &mut (Vec<String>, u64, usize, bool, Option<String>)| {
-            let (lines_out, bytes, count, ltr, last) = state;
+         state: &mut (Vec<(String, u64, String)>, u64, usize, bool, Option<String>)| {
+            let (rows, bytes, count, ltr, last) = state;
             *last = Some(file.to_string());
             let rel = format_path(file);
             // Strip only the line terminator: a lone CR inside a line is content.
@@ -1021,13 +1027,13 @@ async fn grep_tool(input: &Value) -> ExecResult {
             // Byte truncation below drops everything past the cap, so keep
             // counting but stop storing (upstream).
             if bytes.saturating_sub(1) <= DEFAULT_MAX_BYTES as u64 {
-                lines_out.push(out_line);
+                rows.push((rel, line_number, out_line));
             }
             *bytes += out_line_len + 1;
             *count += 1;
         };
-    let mut state: (Vec<String>, u64, usize, bool, Option<String>) = (
-        output_lines,
+    let mut state: (Vec<(String, u64, String)>, u64, usize, bool, Option<String>) = (
+        output_rows,
         output_bytes,
         output_line_count,
         lines_truncated,
@@ -1092,7 +1098,11 @@ async fn grep_tool(input: &Value) -> ExecResult {
         let _ = err.read_to_end(&mut err_bytes).await;
         stderr = String::from_utf8_lossy(&err_bytes).into_owned();
     }
-    let (output_lines, output_bytes, output_line_count, lines_truncated, _) = state;
+    let (mut output_rows, output_bytes, output_line_count, lines_truncated, _) = state;
+    // Deterministic order: (path, line) — rg's event order is the
+    // directory-walk order (OS-dependent).
+    output_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let output_lines: Vec<String> = output_rows.into_iter().map(|(_, _, l)| l).collect();
     let code = status.and_then(|s| s.code()).unwrap_or(1);
     if !done && !(0..=1).contains(&code) {
         let msg = stderr.trim();
