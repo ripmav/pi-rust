@@ -14,6 +14,7 @@ mod mcp;
 mod model;
 mod models_json;
 mod oauth;
+mod prompt;
 mod provider;
 mod registry;
 mod session;

@@ -10,7 +10,6 @@ use crate::session::{now_ms, Session};
 use crate::tools;
 
 /// Base system prompt for v0 fake-model runs.
-const BASE_SYSTEM_PROMPT: &str = "You are pi-rust, a minimal Rust agent core for the extension-bridge PoC. Use the provided tools.";
 
 /// A queued user turn: scenario input ("rpc") or a sidecar `user_message` ("extension").
 pub struct QueuedUser {
@@ -1105,14 +1104,43 @@ fn rpc_assistant_message(
     m
 }
 
+/// E5S1: the run's prompt parts, built fresh per call — the rendered base
+/// prompt (upstream shape, `src/prompt.rs`) + its section map (the RPC
+/// wire's `SystemMessage.sections`). Reflects the CURRENT active tool set,
+/// trust state and on-disk context files (the per-run rebuild is the same
+/// seam as the spon snapshot below).
+fn run_prompt_parts(ctx: &Core) -> (String, Vec<(String, String)>) {
+    let cwd_str = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cwd = std::path::Path::new(&cwd_str);
+    let system_md = crate::prompt::discover_system_prompt(cwd, &ctx.agent_dir, ctx.project_trusted);
+    let append_md =
+        crate::prompt::discover_append_system_prompt(cwd, &ctx.agent_dir, ctx.project_trusted);
+    let context_files = crate::prompt::discover_context_files(cwd, &ctx.agent_dir);
+    let skills_block = crate::skills::format_for_prompt(&ctx.skills);
+    let input = crate::prompt::PromptInput {
+        custom_preamble: system_md.as_ref().map(|(_, c)| c.as_str()),
+        append: append_md.as_deref(),
+        selected_tools: merged_tool_names(ctx),
+        skills: skills_block,
+        context_files,
+        cwd: &cwd_str,
+    };
+    (
+        crate::prompt::render(&input),
+        crate::prompt::section_map(&input),
+    )
+}
+
 /// WP-802: the upstream system-message wire shape emitted around every run
 /// (key structure only — the prompt section values are pi's own).
 fn rpc_system_message(ctx: &Core) -> Value {
-    let mut sections = json!({"preamble":BASE_SYSTEM_PROMPT,
-        "cwd":std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()});
-    if !ctx.skills.is_empty() {
-        sections["skills"] = json!(crate::skills::format_for_prompt(&ctx.skills));
-    }
+    let (_, sections) = run_prompt_parts(ctx);
+    let sections: serde_json::Map<String, Value> = sections
+        .into_iter()
+        .map(|(name, content)| (name, Value::String(content)))
+        .collect();
     let tools_added: Vec<Value> = merged_tool_defs(ctx)
         .iter()
         .map(|t| {
@@ -1260,10 +1288,14 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
     // once per session) so their tools are declared in the first turn — the
     // sidecar used to do this in its mcp extension's before_agent_start.
     ctx.mcp.await_direct().await;
-    // WP-801: the skills section is part of the base prompt (upstream builds
-    // it before before_agent_start); a handler-returned systemPrompt replaces
-    // the whole prompt including the section.
-    let mut system_prompt = crate::skills::append_section(BASE_SYSTEM_PROMPT, &ctx.skills);
+    // E5S1: the upstream-shaped base prompt — preamble + `<tools>`/`<rules>`
+    // (the active tools' contributions), a discovered SYSTEM.md (replaces
+    // the prompt) + APPEND_SYSTEM.md (the `addendum` section), the
+    // discovered context files (global + ancestor walk), the skills block,
+    // the cwd. Built FRESH per run, like the spon snapshot below (the active
+    // tool set can change mid-session). A handler-returned systemPrompt
+    // still replaces the whole prompt; a sections patch still appends.
+    let (mut system_prompt, _) = run_prompt_parts(ctx);
     // WP-1003 follow-up: drain sidecar lines queued before the previous
     // run's last response (e.g. the tools_activated an extension tool's
     // execute flushed with its response) — the declaration below is built
@@ -1288,13 +1320,6 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
         // core-ext `set_active_tools` override (WP-1216: the active set
         // CAN change mid-session; the fresh snapshot picks it up with no
         // port change).
-        let selected_tools: Vec<String> = merged_tool_defs(ctx)
-            .iter()
-            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        // The upstream `Skill` shape subset the core has (the original's
-        // extension reads `name`; the rest keeps the shape for future
-        // ports).
         let skills: Vec<Value> = ctx
             .skills
             .iter()
@@ -1306,7 +1331,7 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             .collect();
         let spon = json!({
             "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
-            "selectedTools": selected_tools,
+            "selectedTools": merged_tool_names(ctx),
             "skills": skills,
             "sections": {},
         });

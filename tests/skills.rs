@@ -76,8 +76,11 @@ fn wp801_skill_block_in_system_prompt() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     let prompt = std::fs::read_to_string(&dump).unwrap_or_else(|e| panic!("no dump: {e} {stderr}"));
-    // Base prompt preserved, then the upstream section wrapper.
-    assert!(prompt.starts_with("You are pi-rust"), "{prompt}");
+    // E5S1: the upstream preamble first, then the upstream section wrappers.
+    assert!(
+        prompt.starts_with("You are a coding assistant running inside pi"),
+        "{prompt}"
+    );
     assert!(prompt.contains("\n\n<skills>\nThe following skills provide specialized instructions for specific tasks."), "{prompt}");
     assert!(
         prompt.contains(
@@ -93,7 +96,9 @@ fn wp801_skill_block_in_system_prompt() {
         prompt.contains("<name>proj</name>\n    <description>project skill</description>"),
         "{prompt}"
     );
-    assert!(prompt.trim_end().ends_with("</skills>"), "{prompt}");
+    // E5S1: the cwd section is the last section (upstream order), so the
+    // prompt ends with `</cwd>`, not `</skills>`.
+    assert!(prompt.trim_end().ends_with("</cwd>"), "{prompt}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

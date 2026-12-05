@@ -10,7 +10,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Spawns `pi-rust --mode rpc ...` with stdin/stdout pipes kept open.
-fn spawn_rpc(args: &[&str], env: &[(&str, &str)]) -> Child {
+/// `cwd` is the project dir (the context-file ancestor walk starts there —
+/// E5S1: the prompt-shape tests pin it hermetically).
+fn spawn_rpc(cwd: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> Child {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi-rust"));
     cmd.arg("--mode").arg("rpc");
     for a in args {
@@ -19,7 +21,8 @@ fn spawn_rpc(args: &[&str], env: &[(&str, &str)]) -> Child {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    cmd.stdin(Stdio::piped())
+    cmd.current_dir(cwd)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd.spawn().expect("spawning pi-rust rpc")
@@ -84,6 +87,7 @@ fn wp802_rpc_prompt_roundtrip_echo() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let mut child = spawn_rpc(
+        &tmp,
         &[
             "--agent-dir",
             &tmp.join("agent").to_string_lossy(),
@@ -215,6 +219,7 @@ fn wp802_rpc_tool_events_via_mock() {
     let (base, _server) = sse_mock(vec![turn1, turn2], 4);
 
     let mut child = spawn_rpc(
+        &tmp,
         &[
             "--provider",
             "openai",
@@ -410,6 +415,194 @@ fn wp802_protocol_diff_vs_upstream() {
         Some(0),
         "diff harness failed\n{stderr}\nstdout: {}",
         String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S1: the out-of-the-box system prompt is upstream-shaped (preamble +
+/// `<tools>`/`<rules>` + discovered context files + cwd), and the RPC wire
+/// carries it as the `SystemMessage.sections` map. The fixture project pins
+/// the ancestor walk (global agent-dir file first, then nearest-ancestor
+/// first) through the REAL binary.
+fn first_system_sections(sink: &Arc<Mutex<Vec<String>>>) -> Value {
+    let lines = lines_json(sink);
+    lines
+        .iter()
+        .find(|l| {
+            l.get("type").and_then(Value::as_str) == Some("message_end")
+                && l.get("message")
+                    .and_then(|m| m.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("system")
+        })
+        .expect("no system message on the wire")
+        .get("message")
+        .and_then(|m| m.get("sections"))
+        .cloned()
+        .expect("system message has no sections")
+}
+
+#[test]
+fn e5s1_rpc_system_prompt_shape_and_context_walk() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-rpc-e5s1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let project = tmp.join("proj");
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    // The three context files: global (agent dir), project (cwd), ancestor.
+    std::fs::write(agent.join("AGENTS.md"), "Global rule G.").unwrap();
+    std::fs::write(project.join("AGENTS.md"), "Project rule A.").unwrap();
+    std::fs::write(tmp.join("AGENTS.md"), "Ancestor rule P.").unwrap();
+
+    let mut child = spawn_rpc(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"id":"req_1","type":"prompt","message":"hello"}}"#
+    )
+    .unwrap();
+    let _resp = wait_for(&sink, "id", |v| {
+        v.get("id").and_then(Value::as_str) == Some("req_1") && v["type"] == "response"
+    });
+    let _settled = wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let s = first_system_sections(&sink);
+    // The upstream default preamble (the placeholder is gone).
+    assert_eq!(
+        s["preamble"].as_str().unwrap(),
+        "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+        "preamble\n{s}"
+    );
+    // The tools + rules sections (the four built-ins).
+    assert!(
+        s["tools"]
+            .as_str()
+            .unwrap()
+            .contains("- read: Read file contents"),
+        "{s}"
+    );
+    assert!(
+        s["tools"]
+            .as_str()
+            .unwrap()
+            .contains("Additional tools may be available."),
+        "{s}"
+    );
+    assert!(
+        s["rules"]
+            .as_str()
+            .unwrap()
+            .contains("- Use bash for file operations like ls, rg, find"),
+        "{s}"
+    );
+    // The discovered context files, in upstream order: global first, then
+    // the ancestor walk FARTHEST first (upstream unshifts while walking up,
+    // so the cwd's own file comes last — recency in the prompt).
+    let pc = s["project_context"]
+        .as_str()
+        .expect("project_context missing\n{s}");
+    let g = pc.find("Global rule G.").expect("global missing\n{pc}");
+    let a = pc.find("Project rule A.").expect("project missing\n{pc}");
+    let p = pc.find("Ancestor rule P.").expect("ancestor missing\n{pc}");
+    assert!(g < p, "global before ancestors\n{pc}");
+    assert!(
+        p < a,
+        "farther ancestor before the cwd's own file (upstream unshift order)\n{pc}"
+    );
+    assert!(pc.contains("<project_instructions path=\""), "{pc}");
+    // The cwd section — compare CANONICAL paths on both sides: the process
+    // cwd is canonicalized by the OS on some platforms (macOS: /var →
+    // /private/var) but keeps short names on others (Windows: RUNNER~1),
+    // while the spawn path is always the raw one.
+    let actual = s["cwd"].as_str().unwrap().replace('\\', "/");
+    let actual_canon = std::fs::canonicalize(&actual)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or(actual);
+    assert_eq!(
+        actual_canon,
+        project
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/"),
+        "{s}"
+    );
+    // No skills / addendum in this fixture.
+    assert!(s.get("skills").is_none() || s["skills"].is_null(), "{s}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S1: a `SYSTEM.md` (replaces the prompt, dropping tools/rules) and an
+/// `APPEND_SYSTEM.md` (the `addendum` section) from the agent dir flow into
+/// the run's system prompt.
+#[test]
+fn e5s1_rpc_system_prompt_system_md_replace_and_append() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-rpc-e5s1b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let project = tmp.join("proj");
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("SYSTEM.md"), "My custom agent preamble.").unwrap();
+    std::fs::write(agent.join("APPEND_SYSTEM.md"), "Always cite sources.").unwrap();
+
+    let mut child = spawn_rpc(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"id":"req_1","type":"prompt","message":"hello"}}"#
+    )
+    .unwrap();
+    let _resp = wait_for(&sink, "id", |v| {
+        v.get("id").and_then(Value::as_str) == Some("req_1") && v["type"] == "response"
+    });
+    let _settled = wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let s = first_system_sections(&sink);
+    assert_eq!(
+        s["preamble"].as_str().unwrap(),
+        "My custom agent preamble.",
+        "SYSTEM.md must replace the preamble\n{s}"
+    );
+    assert!(
+        s.get("tools").is_none() || s["tools"].is_null(),
+        "custom preamble drops tools\n{s}"
+    );
+    assert!(
+        s.get("rules").is_none() || s["rules"].is_null(),
+        "custom preamble drops rules\n{s}"
+    );
+    assert_eq!(
+        s["addendum"].as_str().unwrap(),
+        "Always cite sources.",
+        "APPEND_SYSTEM.md must be the addendum\n{s}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
