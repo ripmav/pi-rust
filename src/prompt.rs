@@ -38,7 +38,7 @@ const CONTEXT_FILE_CANDIDATES: [&str; 5] = [
 /// `*ToolSystemPromptContribution`, verbatim). A tool only appears in the
 /// `tools` section when it has a contribution (upstream
 /// `visibleTools = declaredTools.filter(!!toolSnippets[name])`).
-const TOOL_CONTRIBUTIONS: [(&str, &str, &[&str]); 4] = [
+const TOOL_CONTRIBUTIONS: [(&str, &str, &[&str]); 8] = [
     (
         "read",
         "Read file contents",
@@ -58,6 +58,14 @@ const TOOL_CONTRIBUTIONS: [(&str, &str, &[&str]); 4] = [
         ],
     ),
     ("write", "Create or overwrite files", &["Use write only for new files or complete rewrites."]),
+    ("grep", "Search file contents for patterns (respects .gitignore)", &[]),
+    ("find", "Find files by glob pattern (respects .gitignore)", &[]),
+    ("ls", "List directory contents", &[]),
+    (
+        "powershell",
+        "Execute PowerShell commands",
+        &["You can inspect PI_* environment variables for current model and session details."],
+    ),
 ];
 
 fn contribution(name: &str) -> Option<(&str, &[&str])> {

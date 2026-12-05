@@ -188,6 +188,10 @@ pub const USAGE: &str = "usage: pi-rust [options]
   --bench                   measure the perf baseline (cold start, idle RSS, bridge throughput), then exit
   --approve, -a             Trust project-local files for this run
   --no-approve, -na         Ignore project-local files for this run
+  --tools, -t <list>        tool selection: an allowlist (read,bash,*, mcp__x) or, all-entries, +name/-name modifiers on the default (see --exclude-tools)
+  --exclude-tools, -xt <list>  remove tools by name or * pattern (applies to built-ins, MCP, extension tools)
+  --no-builtin-tools, -nbt  start with all built-in tools disabled (MCP/extension tools kept)
+  --no-tools, -nt           start with all tools disabled (built-ins, extension, MCP)
   --version                 print the version and exit
   -h, --help                show this help and exit
 
@@ -270,6 +274,11 @@ pub async fn run() -> Result<i32> {
     let mut trust_override: Option<bool> = None;
     let mut prompt: Option<String> = None;
     let mut bench = false;
+    // E5S4 part 2: tool selection (upstream cli/args.ts flag names).
+    let mut tools_flag: Option<String> = None;
+    let mut exclude_tools_flag: Option<String> = None;
+    let mut no_builtin_tools = false;
+    let mut no_tools = false;
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut out_mode: Option<crate::agent::OutputMode> = None;
     let mut template_name: Option<String> = None;
@@ -318,6 +327,11 @@ pub async fn run() -> Result<i32> {
             // last occurrence wins, as upstream).
             "--approve" | "-a" => trust_override = Some(true),
             "--no-approve" | "-na" => trust_override = Some(false),
+            // E5S4 part 2: tool selection (upstream flag names).
+            "--tools" | "-t" => tools_flag = Some(val(&args, &mut i)?),
+            "--exclude-tools" | "-xt" => exclude_tools_flag = Some(val(&args, &mut i)?),
+            "--no-builtin-tools" | "-nbt" => no_builtin_tools = true,
+            "--no-tools" | "-nt" => no_tools = true,
             // WP-610: one-shot stdout variants (upstream print-mode parity).
             "-p" | "--print" => {
                 let m = out_mode.unwrap_or(crate::agent::OutputMode::Text);
@@ -1063,6 +1077,37 @@ pub async fn run() -> Result<i32> {
     // after that, so the picker sees them).
     let mut extra_models = models_json.core_models();
     extra_models.extend(plugins.all_models());
+    // E5S4 part 2: the startup tool selection (upstream sdk.ts) — the
+    // `defaultTools` setting + the `--tools`/`--exclude-tools`/
+    // `--no-builtin-tools`/`--no-tools` flags. A malformed `--tools` list
+    // is a startup error (upstream diagnostics → exit 1).
+    let cli_tools: Option<Vec<String>> = match tools_flag {
+        Some(list) => {
+            let entries: Vec<String> = list
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if let Some(err) = crate::tools::tool_list_error(&entries) {
+                bail!("--tools: {err}");
+            }
+            Some(entries)
+        }
+        None => None,
+    };
+    let exclude_tools: Option<Vec<String>> = exclude_tools_flag.as_deref().map(|list| {
+        list.split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
+    });
+    let tool_selection = Arc::new(crate::tools::compute_tool_selection(
+        agent_config.default_tools.clone(),
+        cli_tools,
+        exclude_tools,
+        no_tools,
+        no_builtin_tools,
+    ));
     let ctx = Arc::new(Core {
         rt: rt.clone(),
         session: session.clone(),
@@ -1090,6 +1135,7 @@ pub async fn run() -> Result<i32> {
         tools_sync_tx,
         compact_override,
         active_tools: Mutex::new(None),
+        tool_selection,
         out_mode: out_mode.unwrap_or(crate::agent::OutputMode::Ndjson),
         text_final: Arc::default(),
         json_tx: {

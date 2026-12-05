@@ -210,6 +210,12 @@ pub struct Core {
     /// `None` = no override. Names the core doesn't know are dropped
     /// from the declarations (they simply match nothing).
     pub active_tools: Mutex<Option<Vec<String>>>,
+    /// E5S4 part 2: the startup tool selection (`defaultTools` setting +
+    /// `--tools`/`--exclude-tools`/`--no-tools`/`--no-builtin-tools`,
+    /// upstream sdk.ts semantics) — the DEFAULT (no core-ext override)
+    /// model set in `merged_tool_defs`. The session-start reset keeps it
+    /// (a new session re-applies the startup selection).
+    pub tool_selection: Arc<crate::tools::ToolSelection>,
 }
 
 /// WP-610: Json mode — write one upstream-shaped event line.
@@ -2046,19 +2052,61 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // E3S3: the core's `direct`-exposure MCP tools join the model's set
     // (upstream naming/schemas); sidecar extension tools still shadow on a
     // name collision (upstream override semantics).
+    // E5S4: the full built-in registry (the eight) is the FILTER TARGET —
+    // the active-set override (core-ext `set_active_tools`) and the startup
+    // tool selection (`defaultTools`/`--tools`/`--exclude-tools`/
+    // `--no-tools`/`--no-builtin-tools`) decide what the model sees. The
+    // default (no selection) shows the upstream four built-ins; MCP and
+    // extension tools are active unless the selection filters them.
+    let sel = &*ctx.tool_selection;
     let mcp = ctx.mcp.declared_tools();
+    let mcp_names: std::collections::HashSet<String> = mcp
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
     let defs = tools::merge_with_extensions(tools::schemas(), mcp);
     // WP-1207: the model-visible extension tools — merged across ALL running
     // peers in architecture order (degraded peers' tools dropped, name
     // collisions: the later peer's tool is dropped + logged).
     let ext = ctx.rt.model_tools();
     let defs = tools::merge_with_extensions(defs, ext);
+    // E5S4 part 2: `--exclude-tools` removes tools from the registry
+    // entirely (upstream `_isAllowedTool`'s exclude check — built-ins,
+    // MCP, extension alike).
+    let defs = if sel.exclude.is_none() {
+        defs
+    } else {
+        defs.into_iter()
+            .filter(|t| {
+                t.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !sel.excluded(n))
+            })
+            .collect()
+    };
     // WP-1216: the core extension's active tool override (the
     // `set_active_tools` v1 slot) — the model's declarations are filtered
     // by the set (upstream `getActiveTools` semantics: the active set
     // decides what the model sees; unknown names match nothing).
     let Some(names) = ctx.active_tools.lock().unwrap().clone() else {
-        return defs;
+        // The startup selection: the selected built-ins + MCP/extension
+        // tools the allowlists keep (upstream `initialActiveToolNames` /
+        // `_isAllowedTool`).
+        return defs
+            .into_iter()
+            .filter(|t| {
+                let n = t.get("name").and_then(Value::as_str);
+                n.is_some_and(|n| {
+                    if tools::is_builtin(n) {
+                        sel.builtins.iter().any(|b| b == n)
+                    } else if mcp_names.contains(n) {
+                        sel.mcp_active(n)
+                    } else {
+                        sel.ext_active(n)
+                    }
+                })
+            })
+            .collect();
     };
     filter_active_tool_defs(defs, &names)
 }
@@ -2989,13 +3037,18 @@ mod wp1216_session_reset_tests {
             tools_sync_tx,
             compact_override: None,
             active_tools: Mutex::new(None),
+            // The default startup selection (no settings/flags): the
+            // upstream four built-ins, MCP + extension tools allowed.
+            tool_selection: Arc::new(tools::compute_tool_selection(
+                None, None, None, false, false,
+            )),
         });
         (ctx, dir)
     }
 
     /// WP-1216 bug fix 2 (pins a + b): session 1's core-ext
     /// `set_active_tools` override (the plan-mode pattern) must NOT leak
-    /// into session 2 — the session-start reset restores the FULL
+    /// into session 2 — the session-start reset restores the DEFAULT
     /// built-in set. The reset is the CORE's (it runs at every session
     /// start, before the extensions' `session_start` handlers), so it
     /// holds even when the extension FAULTS while its filtered set is in
@@ -3003,12 +3056,14 @@ mod wp1216_session_reset_tests {
     #[tokio::test]
     async fn session_start_reset_clears_the_previous_sessions_override() {
         let (ctx, dir) = minimal_core();
-        let full = tools::schemas()
-            .iter()
-            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect::<Vec<_>>();
+        // E5S4: the default model set is the upstream four (the full
+        // registry is reachable only through the active-set override).
+        let full: Vec<String> = tools::default_tool_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         assert!(
-            full.iter().any(|n| *n == "write"),
+            full.iter().any(|n| n == "write"),
             "the built-ins include write"
         );
         // Session 1: the core-ext (the plan-mode pattern) filters the
@@ -3032,7 +3087,7 @@ mod wp1216_session_reset_tests {
         let resumed = merged_tool_names(&ctx);
         assert_eq!(
             resumed, full,
-            "the full built-in set, in the core's built-in order"
+            "the default built-in set, in the core's built-in order"
         );
         assert!(
             resumed.iter().any(|n| n == "write" || n == "edit"),

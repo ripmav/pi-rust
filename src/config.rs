@@ -22,8 +22,11 @@ pub struct AgentConfig {
     pub default_thinking_level: Option<String>,
     /// Settings `sessionDir` (consumed by WP-304/305).
     pub session_dir: Option<String>,
-    /// Settings `defaultTools` (consumed by M5).
-    pub default_tools: Option<String>,
+    /// Settings `defaultTools` (E5S4 part 2: the `defaultTools` selection —
+    /// bare names replace the default, `+name`/`-name` modify it; upstream
+    /// is a string array, a comma-separated string is also accepted).
+    #[serde(default, deserialize_with = "de_default_tools")]
+    pub default_tools: Option<Vec<String>>,
     /// Settings `theme` (consumed by M6 WP-607): a theme name, or a
     /// `light/dark` auto pair (v0 takes the dark side).
     pub theme: Option<String>,
@@ -32,6 +35,37 @@ pub struct AgentConfig {
     /// requiring resources has no stored decision. Unknown values are an
     /// error naming the path (consistent with the other settings errors).
     pub default_project_trust: Option<String>,
+}
+
+/// `defaultTools` deserializer: upstream is a string array
+/// (`["read", "+bash"]`); a comma-separated string (`"read,bash"`) is
+/// accepted too (pi-rust's pre-E5S4 form, kept for existing settings
+/// files). Trimmed, empty entries dropped.
+fn de_default_tools<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        List(Vec<String>),
+        String(String),
+    }
+    let raw = Raw::deserialize(d)?;
+    Ok(match raw {
+        Raw::List(l) => Some(
+            l.into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        ),
+        Raw::String(s) => Some(
+            s.split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
+        ),
+    })
 }
 
 /// Loads `<agent_dir>/settings.json`; absent file → defaults, malformed
@@ -356,7 +390,25 @@ mod tests {
         assert_eq!(cfg.default_model.as_deref(), Some("gpt-4o"));
         assert_eq!(cfg.default_thinking_level.as_deref(), Some("high"));
         assert_eq!(cfg.session_dir.as_deref(), Some("/tmp/s"));
-        assert_eq!(cfg.default_tools.as_deref(), Some("read,bash"));
+        assert_eq!(
+            cfg.default_tools,
+            Some(vec!["read".to_string(), "bash".to_string()])
+        );
+    }
+
+    #[test]
+    fn default_tools_accepts_the_upstream_array_form() {
+        let d = tmpdir();
+        std::fs::write(
+            d.join("settings.json"),
+            r#"{"defaultTools":["read","+bash"]}"#,
+        )
+        .unwrap();
+        let cfg = load(&d).unwrap();
+        assert_eq!(
+            cfg.default_tools,
+            Some(vec!["read".to_string(), "+bash".to_string()])
+        );
     }
 
     #[test]
