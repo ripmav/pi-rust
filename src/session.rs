@@ -153,6 +153,7 @@ impl Inner {
     /// and re-project the transcript (upstream: the session is reloaded after
     /// compaction). `fromHook` is written only for extension-supplied
     /// summaries; `usage`/`systemMessage` are included when available.
+    #[allow(clippy::too_many_arguments)]
     fn append_compaction(
         &mut self,
         reason: &str,
@@ -1093,6 +1094,7 @@ impl Session {
 
     /// WP-704: persist a compaction (upstream CompactionEntry shape) and
     /// re-project the transcript. Returns the entry id.
+    #[allow(clippy::too_many_arguments)]
     pub fn append_compaction(
         &self,
         reason: &str,
@@ -1171,7 +1173,9 @@ pub struct SessionInfo {
 }
 
 /// Lists session files under `<agentDir>/sessions/` (recursive), most
-/// recently modified first. Unreadable/unparseable files are skipped.
+/// recently modified first. Unreadable/unparseable files are skipped
+/// (kept for the default-dir call sites without a settings `sessionDir`).
+#[allow(dead_code)]
 pub fn list(agent_dir: &Path) -> Vec<SessionInfo> {
     list_roots(&[agent_dir.join("sessions")])
 }

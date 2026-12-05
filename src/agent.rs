@@ -86,6 +86,7 @@ impl EventLog {
     }
 
     /// E5S5 slice 1: the captured TUI events (the test seam).
+    #[cfg(test)]
     pub fn tui_events(&self) -> Vec<Value> {
         self.tui_capture
             .as_ref()
@@ -2977,7 +2978,7 @@ mod provider_stream_tests {
                 "provider":"fake","model":"fake-model"
             }));
         }
-        super::compact_on_demand(&ctx, Some("focus on the numbers")).await;
+        super::compact_on_demand(ctx, Some("focus on the numbers")).await;
         let entries = ctx.session.entries();
         let last = entries.last().unwrap();
         assert_eq!(
@@ -2987,13 +2988,32 @@ mod provider_stream_tests {
         );
         assert_eq!(last.get("reason").and_then(Value::as_str), Some("manual"));
         // The transcript projects to summary + kept tail (the older
-        // messages are summarized away).
+        // messages are summarized away; the newest ones survive).
         let projected = crate::session::project_messages(&entries);
         assert!(
             projected
                 .iter()
                 .any(|m| m.get("role").and_then(Value::as_str) == Some("compactionSummary")),
             "{projected:?}"
+        );
+        assert!(
+            projected.iter().any(
+                |m| m.get("content").and_then(Value::as_array).is_some_and(|c| c
+                    .iter()
+                    .any(|b| b.get("text").and_then(Value::as_str) == Some("reply 5")))
+            ),
+            "the kept tail must survive the cut: {projected:?}"
+        );
+        // The summarized-away head must NOT be in the projection.
+        assert!(
+            !projected
+                .iter()
+                .any(
+                    |m| m.get("content").and_then(Value::as_array).is_some_and(|c| c
+                        .iter()
+                        .any(|b| b.get("text").and_then(Value::as_str) == Some("message 0")))
+                ),
+            "message 0 must be summarized away: {projected:?}"
         );
         // The TUI outcome line (success).
         assert!(
@@ -3009,7 +3029,7 @@ mod provider_stream_tests {
         );
         // A second /compact reports "already compacted" (no new entry).
         let before = ctx.session.entries().len();
-        super::compact_on_demand(&ctx, None).await;
+        super::compact_on_demand(ctx, None).await;
         assert_eq!(ctx.session.entries().len(), before);
         assert!(
             ctx.log
@@ -3019,6 +3039,41 @@ mod provider_stream_tests {
                     && e.get("text")
                         .and_then(Value::as_str)
                         .is_some_and(|t| t.contains("already compacted"))),
+            "{:?}",
+            ctx.log.tui_events()
+        );
+    }
+
+    /// E5S5 slice 1: a session smaller than the keep window is refused with
+    /// the "nothing to compact" system line (no entry, no state change).
+    #[tokio::test]
+    async fn e5s5_compact_too_small_is_refused() {
+        let (ctxr, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        let ctx: &super::Core = &ctxr;
+        // A short conversation: below the default keep window (20000
+        // tokens) — the manual path must refuse, not compact.
+        ctx.session
+            .append_message(&json!({"role":"user","content":[{"type":"text","text":"hi"}]}));
+        ctx.session.append_message(&json!({
+            "role":"assistant","content":[{"type":"text","text":"hello"}],
+            "provider":"fake","model":"fake-model"
+        }));
+        super::compact_on_demand(ctx, None).await;
+        let entries = ctx.session.entries();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.get("type").and_then(Value::as_str) == Some("compaction")),
+            "no compaction entry for a too-small session: {entries:?}"
+        );
+        assert!(
+            ctx.log
+                .tui_events()
+                .iter()
+                .any(|e| e.get("kind").and_then(Value::as_str) == Some("system")
+                    && e.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("nothing to compact"))),
             "{:?}",
             ctx.log.tui_events()
         );
