@@ -1961,9 +1961,11 @@ async fn model_call<'a>(
                     None => {
                         // E5S5 slice 1: a fake-model run (no provider) —
                         // the summary call gets an echo-mode fake, so
-                        // `/compact` works deterministically in fake runs
-                        // (scripted runs pass their own fake with the
-                        // scenario `compact_summary`).
+                        // `/compact` works deterministically in fake runs.
+                        // (The auto path's scripted runs pass their own
+                        // fake with the scenario `compact_summary` via the
+                        // fake_driver slot; the manual path always takes
+                        // this branch.)
                         let echo = FakeDriver::echo_mode(crate::model::DEFAULT_COMPACT_SUMMARY);
                         echo.complete(&convo, deltas)
                             .await
