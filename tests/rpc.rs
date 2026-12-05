@@ -524,12 +524,21 @@ fn e5s1_rpc_system_prompt_shape_and_context_walk() {
         "farther ancestor before the cwd's own file (upstream unshift order)\n{pc}"
     );
     assert!(pc.contains("<project_instructions path=\""), "{pc}");
-    // The cwd section — compared against the SPAWNED (non-canonicalized)
-    // path: on Windows, canonicalize resolves 8.3 short names
-    // (`RUNNER~1`) that the process cwd keeps as given.
+    // The cwd section — compare CANONICAL paths on both sides: the process
+    // cwd is canonicalized by the OS on some platforms (macOS: /var →
+    // /private/var) but keeps short names on others (Windows: RUNNER~1),
+    // while the spawn path is always the raw one.
+    let actual = s["cwd"].as_str().unwrap().replace('\\', "/");
+    let actual_canon = std::fs::canonicalize(&actual)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or(actual);
     assert_eq!(
-        s["cwd"].as_str().unwrap().replace('\\', "/"),
-        project.to_string_lossy().replace('\\', "/"),
+        actual_canon,
+        project
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/"),
         "{s}"
     );
     // No skills / addendum in this fixture.
