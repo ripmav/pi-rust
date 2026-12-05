@@ -838,7 +838,7 @@ pub async fn run() -> Result<i32> {
     // diagnostic lines must not corrupt the screen — both go to a log file
     // in the agent dir.
     // shortcut: the sink-setup error line itself stays on stderr (rare, pre-TUI).
-    let tui_log = tui_mode.then(|| agent_dir.join("tui-stderr.log"));
+    let tui_log = tui_mode.then(|| agent_dir.join(crate::corelog::TUI_LOG_FILE));
     let sidecar_stderr = match &tui_log {
         Some(p) => match std::fs::File::create(p) {
             Ok(f) => {
