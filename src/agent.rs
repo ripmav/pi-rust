@@ -2099,28 +2099,30 @@ async fn compact_on_demand(ctx: &Core, instructions: Option<&str>) {
     let entries_before = ctx.session.entries().len();
     let err = run_compaction(ctx, None, &system_msg, &pre, "manual").await;
     let entries_after = ctx.session.entries();
-    // The outcome is a NEW entry (not any old one: every compaction entry
-    // carries a timestamp, so "find a compaction" cannot distinguish a
-    // fresh one from the previous compaction's).
+    // The outcome is a NEW entry in the appended range — not "last": an
+    // in-process core-ext session_compact handler runs inline in the
+    // fan_out below the append and may append its own entry, dislodging
+    // the compaction entry from last() (a false "failed" line).
     let appended = entries_after.len() > entries_before
-        && entries_after
-            .last()
-            .and_then(|e| e.get("type"))
-            .and_then(Value::as_str)
-            == Some("compaction");
-    if let (Some(e), None) = (entries_after.last(), err.as_ref()) {
-        if appended {
-            let tokens_before = e.get("tokensBefore").and_then(Value::as_u64).unwrap_or(0);
-            let tokens_after = crate::session::estimate_context_tokens(
-                &crate::session::project_messages(&entries_after),
-            );
-            crate::corelog::line(&format!(
-                "[core] /compact done: entry {}",
-                e.get("id").and_then(Value::as_str).unwrap_or("?")
-            ));
-            ctx.log.emit_tui(json!({"kind":"system","text":format!("compact: done — {tokens_before} → ~{tokens_after} context tokens (kept the most recent context)")}));
-            return;
-        }
+        && entries_after[entries_before..]
+            .iter()
+            .any(|e| e.get("type").and_then(Value::as_str) == Some("compaction"));
+    if appended && err.is_none() {
+        let e = entries_after
+            .iter()
+            .rev()
+            .find(|e| e.get("type").and_then(Value::as_str) == Some("compaction"))
+            .unwrap();
+        let tokens_before = e.get("tokensBefore").and_then(Value::as_u64).unwrap_or(0);
+        let tokens_after = crate::session::estimate_context_tokens(
+            &crate::session::project_messages(&entries_after),
+        );
+        crate::corelog::line(&format!(
+            "[core] /compact done: entry {}",
+            e.get("id").and_then(Value::as_str).unwrap_or("?")
+        ));
+        ctx.log.emit_tui(json!({"kind":"system","text":format!("compact: done — {tokens_before} → ~{tokens_after} context tokens (kept the most recent context)")}));
+        return;
     }
     // No new entry: the run failed (or an extension cancelled) — run_compaction
     // already fired compaction_failed + the extension event; the transcript
@@ -3149,6 +3151,49 @@ mod provider_stream_tests {
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.starts_with("compact: done"))),
             "no false done line: {events:?}"
+        );
+    }
+
+    /// E5S5 slice 1 (bug review round 2): the outcome rule is range-based —
+    /// a compaction entry that is NOT the last entry (an in-process core-ext
+    /// session_compact handler appends its own entry inline in the fan_out)
+    /// still counts as appended, so a success never reports "failed".
+    #[tokio::test]
+    async fn e5s5_compact_outcome_range_based_with_trailing_ext_entry() {
+        let (ctxr, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        let ctx: &super::Core = &ctxr;
+        for i in 0..6 {
+            ctx.session
+                .append_message(&json!({"role":"user","content":[{"type":"text","text":format!("message {i} with length")}]}));
+            ctx.session.append_message(&json!({
+                "role":"assistant","content":[{"type":"text","text":format!("reply {i} with length")}],
+                "provider":"fake","model":"fake-model"
+            }));
+        }
+        let before = ctx.session.entries().len();
+        // Simulate the fan_out ordering: the compaction entry lands, then an
+        // inline core-ext handler appends its own entry after it.
+        ctx.session
+            .append_compaction("manual", "s", "e1", 100, None, false, None);
+        ctx.session
+            .append_custom_message("wp704-compacted", vec![json!({"summary":"s"})], true);
+        let entries_after = ctx.session.entries();
+        // The rule compact_on_demand uses (range-based, not last-based).
+        let appended = entries_after.len() > before
+            && entries_after[before..]
+                .iter()
+                .any(|e| e.get("type").and_then(Value::as_str) == Some("compaction"));
+        assert!(
+            appended,
+            "the compaction entry must be found in the appended range even with a trailing ext entry: {entries_after:?}"
+        );
+        assert_ne!(
+            entries_after
+                .last()
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str),
+            Some("compaction"),
+            "the test is only meaningful if last() is NOT the compaction entry"
         );
     }
 

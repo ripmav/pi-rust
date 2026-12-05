@@ -559,7 +559,8 @@ add this line to E5S5's acceptance.)
 (same heuristic, prompts and `CompactionEntry` semantics — the entry gains
 an additive `reason` field, `manual` vs the auto path's `threshold`),
 reports the outcome in the transcript (done / already compacted / too
-small), and is listed as wired in the README command list. Fake-model
+small / failed — a failed summary call reports `compact: failed —
+{reason}`), and is listed as wired in the README command list. Fake-model
 runs work (echo-mode fake answers the summary call). Remaining: the RPC
 `compact` command (with E5S3) and headless `--compact` (not built).
 
