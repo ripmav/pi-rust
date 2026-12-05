@@ -2045,7 +2045,9 @@ mod tests {
     /// E5S21 (upstream bash.ts resolveSpawnContext): the shell child gets
     /// the CURRENT session's PI_* vars — and only them: inherited parent
     /// values are deleted first (a nested pi must not leak the parent's
-    /// session), and absent values are absent.
+    /// session), and absent values are absent. POSIX-shell only: BSD
+    /// `printenv` (macOS) takes a single name, so the assertions read the
+    /// shell variables the env vars are visible as.
     #[tokio::test]
     async fn e5s21_bash_session_env_injection_and_parent_stripping() {
         // Parent-process pollution that must NOT reach the child:
@@ -2062,18 +2064,19 @@ mod tests {
         };
         let r = execute_env(
             "bash",
-            &json!({"command":"printenv PI_SESSION_ID PI_SESSION_FILE PI_PROVIDER PI_MODEL PI_REASONING_LEVEL | tr '\n' '|'"}),
+            &json!({"command":"echo \"$PI_SESSION_ID|$PI_SESSION_FILE|$PI_PROVIDER|$PI_MODEL|$PI_REASONING_LEVEL\""}),
             &env,
-        ).await;
+        )
+        .await;
         assert_eq!(
-            text(&r).trim_end_matches('|'),
+            text(&r).trim(),
             "child-session|/tmp/s.jsonl|openai|gpt-5|high"
         );
 
         // Default env: the inherited markers are stripped (absent).
         let r = execute_env(
             "bash",
-            &json!({"command":"printenv PI_SESSION_ID PI_MODEL || echo NONE"}),
+            &json!({"command":"if [ -z \"$PI_SESSION_ID\" ] && [ -z \"$PI_MODEL\" ]; then echo NONE; else echo SET; fi"}),
             &BashEnv::default(),
         )
         .await;
@@ -2084,12 +2087,7 @@ mod tests {
             provider: Some("p".into()),
             ..Default::default()
         };
-        let r = execute_env(
-            "bash",
-            &json!({"command":"echo [$(printenv PI_PROVIDER)]"}),
-            &env2,
-        )
-        .await;
+        let r = execute_env("bash", &json!({"command":"echo [${PI_PROVIDER:-}]"}), &env2).await;
         assert_eq!(text(&r).trim(), "[p]");
         std::env::remove_var("PI_SESSION_ID");
         std::env::remove_var("PI_MODEL");

@@ -111,7 +111,11 @@ fn unknown_settings_key_diagnosed() {
 /// the process markers (`PI_CODING_AGENT=true`, `AI_AGENT=pi`) and the
 /// per-session vars (fake model: `fake|fake`, the settings
 /// `defaultThinkingLevel` as `PI_REASONING_LEVEL`). A scripted bash tool
-/// call (scenario mode) drives it.
+/// call (scenario mode) drives it. Unix-only: the "shell" is a bash script
+/// (a `+x` shebang script); on Windows the bash tool spawns Git Bash
+/// itself, so there is no custom-shell e2e target (the `shellPath` wiring
+/// is the same `bash_prog` selection the unit tests cover).
+#[cfg(unix)]
 #[test]
 fn shell_path_and_pi_env_contract() {
     let home = home("shellpath");
