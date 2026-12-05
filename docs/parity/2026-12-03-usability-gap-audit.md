@@ -9,8 +9,9 @@
 > the shortest list of gaps between install and daily-driver usability?
 > Evidence over guessing: Part A ran the real binary, Part B spot-checked the
 > source. Where a gap is already tracked in [epics.md](../epics.md), the story
-> ID is quoted; otherwise a proposed story is written out here (proposals only —
-> epics.md was not edited).
+> ID is quoted; otherwise a proposed story is written out here (proposals
+> only — epics.md was not edited at audit time; recorded in [epics.md](../epics.md)
+> 2026-12-05, see [§5](#5-proposed-new-stories-recorded-in-epicsmd-2026-12-05)).
 
 **Audited state:** pi-rust **v1.4.2** @ `6073729` (worktree branch
 `docs/usability-gap-audit`), release build (`cargo build --release
@@ -85,7 +86,7 @@ dev `core-ext/` dirs carry no packed libraries and load nothing, by design):
    bundles `core-ext/`, a release user **without any TS extension** runs
    Node-free **and loses the three js/ts built-ins — codemode, llama,
    tool-search** (upstream ships them unconditionally). They come back as soon
-   as one TS extension is present. (UNTRACKED — §2 P1-6.)
+   as one TS extension is present. (Tracked — §2 P1-6; E5S15–E5S17.)
 2. **Startup log lines leak before the TUI takes the screen.** In TUI runs
    with core-exts loaded, six `[pi-ext] core extension ready: …` lines print
    to the terminal *before* the alt-screen is entered (TUI diagnostics go to
@@ -119,7 +120,7 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Upstream counterpart:** `U/src/modes/interactive/components/first-time-setup.ts`
   (first-run dialog), `login-dialog.ts`, `model-selector.ts`;
   `U/docs/quickstart.md`.
-- **Tracking:** **UNTRACKED — propose story** (see proposal 2.A).
+- **Tracking:** **tracked — E5S18** (proposal 2.A recorded in [epics.md](../epics.md) 2026-12-05).
 
 #### P0-2 — System prompt is a one-line placeholder; no context-file discovery
 - **Symptom:** every real session runs with the base prompt
@@ -185,10 +186,9 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Upstream counterpart:** `U/src/modes/interactive/interactive-mode.ts`
   (slash-command implementations), `U/docs/slash-commands.md`,
   `U/docs/session-format.md` (branch tree, labels).
-- **Tracking:** **tracked — E5S5** — **except `/compact`**, which E5S5's
-  acceptance does not include and no other story owns (auto-compaction exists;
-  manual trigger doesn't). **UNTRACKED delta — propose** adding `/compact` to
-  E5S5's scope or a small standalone story (proposal 2.B).
+- **Tracking:** **tracked — E5S5** — `/compact` folded into E5S5's acceptance
+  2026-12-05 (proposal 2.B; auto-compaction exists, the manual trigger ships
+  with the story).
 
 #### P1-3 — Thinking levels have no provider-side effect, and thinking is not displayed
 - **Symptom:** `/thinking <level>`, the extension API and session entries all
@@ -205,8 +205,8 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
   `thinkingLevelMap`), thinking blocks in `U/packages/ai`, collapsible
   thinking display in the interactive mode.
 - **Tracking:** **tracked — E5S2** (wire side). The **TUI display of thinking
-  content** is not in E5S2's acceptance — **UNTRACKED delta**, propose
-  folding into E5S2 (it's the user-visible half of the same feature).
+  content** was folded into E5S2's acceptance 2026-12-05 (it's the
+  user-visible half of the same feature).
 
 #### P1-4 — Model/provider CLI surface: thin
 - **Symptom:** no `--api-key`, `--models`, `--list-models`, `--thinking`,
@@ -258,7 +258,9 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
   run spawns the sidecar with the 3 built-ins.
 - **Upstream counterpart:** `U/src/extensions/{codemode,llama,tool-search}`
   (always loaded built-ins).
-- **Tracking:** **UNTRACKED — propose story** (proposal 2.C).
+- **Tracking:** **tracked — E5S15–E5S17** (D22 answered 2026-12-03, option
+  (b): the Rust-only rule stays, the three built-ins are ported core-native —
+  [ADR 0007](../adr/0007-core-native-builtins.md); proposal 2.C superseded, recorded 2026-12-05).
 
 #### P1-7 — RPC is 1 of 33 commands; no embedding SDK
 - **Symptom:** `--mode rpc` answers `Unknown command` for 32 of 33 upstream
@@ -317,7 +319,7 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
   The happy path (WP-1217) works from a checkout; the release path is the gap.
 - **Upstream counterpart:** n/a (pi-rust extra) — the standard is that the
   toolchain ships with the product.
-- **Tracking:** **UNTRACKED — propose story** (proposal 2.D).
+- **Tracking:** **tracked — E5S19** (proposal 2.D recorded in [epics.md](../epics.md) 2026-12-05).
 
 #### P2-3 — Status bar: no token stats, no context usage, no git branch
 - **Symptom:** the status line is `provider/model  cwd  session-id`
@@ -330,7 +332,7 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Upstream counterpart:** `U/src/modes/interactive/components/footer.ts` —
   "Footer component that shows pwd, token stats, and context usage" (+ git
   branch, extension statuses).
-- **Tracking:** **UNTRACKED — propose story** (proposal 2.E).
+- **Tracking:** **tracked — E5S20** (proposal 2.E recorded in [epics.md](../epics.md) 2026-12-05).
 
 #### P2-4 — Settings surface: 7 fields recognized, 2 of them inert
 - **Symptom:** `settings.json` accepts `defaultProvider`, `defaultModel`,
@@ -342,8 +344,7 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Evidence:** `R/src/config.rs:15-39` (the 7 fields); Nov audit §2 #39.
 - **Upstream counterpart:** `U/docs/settings.md` (~45 fields).
 - **Tracking:** `defaultTools` → **E5S4**; `sessionDir` and the rest →
-  **UNTRACKED — propose story** (proposal 2.F), or fold into E5S12 if the PO
-  prefers one "control surface" story.
+  **E5S21** (proposal 2.F recorded in [epics.md](../epics.md) 2026-12-05).
 
 #### P2-5 — Provider wire fidelity (compat/retry/cache)
 - **Symptom:** no `compat` flag machinery, naive single retry, no prompt
@@ -369,8 +370,9 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
   in), no `PI_OFFLINE`/`PI_PACKAGE_DIR`/telemetry/terminal overrides.
 - **Evidence:** Nov audit §2 #40 (no change in v1.4.x).
 - **Upstream counterpart:** `U/docs/environment-variables.md`.
-- **Tracking:** **UNTRACKED — propose** folding into a story (small; could
-  ride along with E5S12 or the P2-4 settings story).
+- **Tracking:** checkbox in **E5S21** (recorded 2026-12-05; the remaining
+  `PI_OFFLINE`/`PI_PACKAGE_DIR`/telemetry/terminal overrides stay with E5S12
+  as it lands).
 
 #### P2-8 — Cosmetic: `[pi-ext]` startup lines leak before the TUI alt-screen
 - **Symptom:** in TUI runs with bundled core-exts, six
@@ -400,18 +402,16 @@ unit of effort, not raw impact):
    `find`/`ls` are the highest-frequency coding-agent calls; today every
    search costs a bash round-trip with weaker results. Small surface
    (four tool schemas + the inert `defaultTools`), big daily feel.
-3. **P1-6 (new, proposed — proposal 2.C) — keep the js/ts built-ins on the
-   release-default Rust-only run.** The cheapest of the five: a one-paragraph
-   behavior decision (always load the sidecar built-ins, or make the rule
-   "skip only when there is no work at all"), plus a test. Restores
-   codemode/llama/tool-search to the out-of-box release without any provider
-   or extension work — and removes a silent v1.4.0 regression.
+3. **P1-6 — keep the js/ts built-ins on the release-default Rust-only run**
+   (resolved by D22, 2026-12-03 → **E5S15–E5S17**, [ADR 0007](../adr/0007-core-native-builtins.md):
+   the Rust-only rule stays, the three built-ins are ported core-native — the
+   port itself, not the one-paragraph decision, is the cost).
 4. **E5S5 (+`/compact`) — In-session session management + output (P1-2).**
    The daily loop is *work → next day → pick up*: CLI `--resume` covers
    pickup, but `/new`, `/name`, `/tree` and `/export` are what make sessions
-   *manageable* in the product, and `/compact` (untracked) is the manual
+   *manageable* in the product, and `/compact` (folded into E5S5, 2026-12-05) is the manual
    safety valve for long sessions.
-5. **2.A (new, proposed — P0-1) — first-run onboarding + real default model.**
+5. **E5S18 (from proposal 2.A) — first-run onboarding + real default model (P0-1).**
    Small story, outsized first-week impact: a first-run notice/flow (theme +
    "pick a provider or run `/login`"), and — critically — **don't silently
    default to `fake`**: either require/offer a real model on first run or at
@@ -462,10 +462,13 @@ mainly).
 
 ---
 
-## 5. Proposed new stories (proposals only — for the PO)
+## 5. Proposed new stories (recorded in [epics.md](../epics.md) 2026-12-05)
 
-Written out so they can be lifted into `docs/epics.md` as-is (suggested E5
-numbers continue the epic; priorities deliberately unset).
+Recorded as: 2.A → **E5S18**, 2.B → **E5S5** (folded into its acceptance),
+2.C → **E5S15–E5S17** (D22, [ADR 0007](../adr/0007-core-native-builtins.md)),
+2.D → **E5S19**, 2.E → **E5S20**, 2.F → **E5S21** (incl. the P2-7 env-var
+checkbox). The original proposal text follows (E5 numbers continue the epic;
+priorities deliberately unset).
 
 ### 2.A — First-run experience: no silent fake default, a first-run flow (P0)
 **I want:** a user who installs pi-rust for the first time is not dropped
