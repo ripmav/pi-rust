@@ -212,9 +212,22 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Upstream counterpart:** `U/docs/models.md` (7 levels, budgets,
   `thinkingLevelMap`), thinking blocks in `U/packages/ai`, collapsible
   thinking display in the interactive mode.
-- **Tracking:** **tracked — E5S2** (wire side). The **TUI display of thinking
-  content** was folded into E5S2's acceptance 2026-12-05 (it's the
+- **Tracking:** **tracked — E5S2.** Wire side **fixed** (PR #222, 2026-12-05):
+  every bundled driver now sends the upstream-equivalent thinking parameters
+  for the active level (`reasoning_effort` for the OpenAI family, budget-based
+  `thinking` + adjusted `max_tokens` for Anthropic, `thinkingConfig`
+  budget/discrete for Google, Converse `thinking`/`reasoning` fields for
+  Bedrock), honoring the catalog `thinkingLevelMap` + default budgets; a level
+  a model/driver does not support is a typed no-op (request body unchanged).
+  The level reaches the driver at startup (`defaultThinkingLevel`), on
+  `set_thinking_level` and on every model swap. The **TUI display of thinking
+  content** stays open in E5S2 (folded into its acceptance 2026-12-05 — the
   user-visible half of the same feature).
+  Divergences (v0): no per-model `compat.thinkingFormat` variants
+  (zai/qwen/deepseek/openrouter/…), no settings-level `thinkingBudgets`
+  overrides, no adaptive `block_binding` + binding-controls beta (all
+  E5S13/signature territory), plugin drivers are a typed no-op (E4S1 plugins
+  own their wire).
 
 #### P1-4 — Model/provider CLI surface: thin
 - **Symptom:** no `--api-key`, `--models`, `--list-models`, `--thinking`,

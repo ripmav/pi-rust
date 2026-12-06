@@ -14,7 +14,7 @@ pub use plugin::PluginDriver;
 
 use crate::model::{AssistantTurn, ModelDriver, StreamDelta};
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -47,6 +47,286 @@ impl ProviderDriver {
             ProviderDriver::Plugin(d) => d.complete(convo, on_delta),
         }
     }
+
+    /// E5S2: push the active thinking level into the bundled drivers (the
+    /// driver is an `Arc` — the level travels through a shared slot, set at
+    /// model-swap time and on every `set_thinking_level`). Plugin drivers are
+    /// a typed no-op: E4S1 plugins own their wire format and take the level
+    /// through their own vtable if they support one.
+    pub fn set_thinking_level(&self, level: Option<&str>) {
+        match self {
+            ProviderDriver::OpenAi(d) => d.set_thinking_level(level),
+            ProviderDriver::Anthropic(d) => d.set_thinking_level(level),
+            ProviderDriver::Google(d) => d.set_thinking_level(level),
+            ProviderDriver::Bedrock(d) => d.set_thinking_level(level),
+            ProviderDriver::Plugin(_) => {}
+        }
+    }
+}
+
+// ── E5S2: thinking-level wire parameters (upstream, pinned) ───────────────
+
+/// The model's thinking metadata, resolved from the bundled catalog entry
+/// at driver-build time (the driver is per-model, so the metadata is fixed
+/// for the driver's lifetime).
+#[derive(Debug, Clone, Default)]
+pub struct ThinkingMeta {
+    /// The catalog `reasoning` flag — models without it never get thinking
+    /// parameters (a typed no-op, not a silently wrong request).
+    pub reasoning: bool,
+    /// The catalog `thinkingLevelMap` (level → wire value | null).
+    pub level_map: Option<Value>,
+    /// The catalog `maxTokens` (response ceiling for budget clamping).
+    pub max_tokens: Option<u64>,
+}
+
+impl ThinkingMeta {
+    /// The bundled catalog entry for `provider/model` (all-`None` when the
+    /// model is not cataloged — e.g. models.json-only ids: no thinking).
+    pub fn for_model(provider: &str, model: &str) -> Self {
+        crate::registry::ModelRegistry::bundled()
+            .resolve(provider, model)
+            .map(|m| Self {
+                reasoning: m.reasoning,
+                level_map: m.thinking_level_map.clone(),
+                max_tokens: m.max_tokens,
+            })
+            .unwrap_or_default()
+    }
+
+    /// `thinkingLevelMap[level]` as a string (`None` = unmapped or null).
+    pub fn level(&self, level: &str) -> Option<String> {
+        self.level_map
+            .as_ref()
+            .and_then(|m| m.get(level))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+}
+
+/// Upstream `MIN_ANSWER_TOKENS` (simple-options.ts): the answer room kept
+/// free under a shared response ceiling when clamping a thinking budget.
+pub const MIN_ANSWER_TOKENS: u64 = 1024;
+
+/// Upstream `DEFAULT_THINKING_BUDGETS` (simple-options.ts). The v0 catalog
+/// carries no per-model `thinkingBudgets` (settings-level overrides = E5S13).
+const DEFAULT_THINKING_BUDGETS: [(&str, u64); 4] = [
+    ("minimal", 1024),
+    ("low", 2048),
+    ("medium", 8192),
+    ("high", 16384),
+];
+
+/// Upstream `clampReasoning`: `xhigh`/`max` clamp to `high` for budget and
+/// effort lookups (models map the extended levels per-model via
+/// `thinkingLevelMap` where they support them).
+pub fn clamp_reasoning(level: &str) -> &str {
+    match level {
+        "xhigh" | "max" => "high",
+        other => other,
+    }
+}
+
+/// Upstream `thinkingBudgetForLevel` with the default budgets.
+pub fn thinking_budget(level: &str) -> u64 {
+    DEFAULT_THINKING_BUDGETS
+        .iter()
+        .find(|(l, _)| *l == clamp_reasoning(level))
+        .map(|(_, b)| *b)
+        .unwrap_or(DEFAULT_THINKING_BUDGETS[3].1)
+}
+
+/// Standard OpenAI-completions thinking wire (the `openai-completions.ts`
+/// default branch: `reasoning_effort`; the compat `thinkingFormat` variants
+/// — zai/qwen/deepseek/openrouter/… — are E5S13 territory).
+/// Returns the body fields to merge (`None` = typed no-op).
+pub fn openai_thinking_fields(
+    meta: &ThinkingMeta,
+    level: Option<&str>,
+) -> Option<Vec<(String, Value)>> {
+    match level {
+        Some(l) if meta.reasoning => Some(vec![(
+            "reasoning_effort".into(),
+            json!(meta.level(l).unwrap_or_else(|| l.to_string())),
+        )]),
+        None if meta.reasoning => meta
+            .level("off")
+            .map(|off| vec![("reasoning_effort".into(), json!(off))]),
+        _ => None,
+    }
+}
+
+/// Upstream `usesGoogleThinkingLevel` (google-shared.ts) without regexes:
+/// Gemini 3(-x) Pro/Flash, Gemini 4+, the `*-latest` flash aliases and the
+/// hosted Gemma 4 naming forms take the discrete `thinkingLevel` wire; older
+/// Gemini takes `thinkingBudget`.
+pub fn uses_google_thinking_level(model_id: &str) -> bool {
+    let id = model_id.to_ascii_lowercase();
+    if id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" {
+        return true;
+    }
+    // gemini-3(.x)-(pro|flash)
+    if let Some(rest) = id.strip_prefix("gemini-3") {
+        let (ver, tail) = match rest.split_once('-') {
+            Some((v, t)) => (v, t),
+            None => (rest, ""),
+        };
+        let ver_ok = ver.is_empty()
+            || (ver.starts_with('.') && ver[1..].chars().all(|c| c.is_ascii_digit()));
+        if ver_ok
+            && (tail == "pro"
+                || tail.starts_with("pro-")
+                || tail == "flash"
+                || tail.starts_with("flash-"))
+        {
+            return true;
+        }
+    }
+    // gemini-N (N >= 4)
+    if let Some(rest) = id.strip_prefix("gemini-") {
+        if let Some(d) = rest.chars().next().and_then(|c| c.to_digit(10)) {
+            if d >= 4 {
+                return true;
+            }
+        }
+    }
+    // gemma-4-* / gemma4-*
+    id.strip_prefix("gemma-4").is_some() || id.strip_prefix("gemma4").is_some()
+}
+
+/// Bedrock (Converse) model-classification + thinking wire, ported from
+/// `bedrock-converse-stream.ts` (`buildAdditionalModelRequestFields`
+/// standard branches; adaptive `block_binding` + the binding-controls beta
+/// are E5S13/signature territory — divergence noted in docs/parity).
+pub fn bedrock_model_candidates(model_id: &str) -> Vec<String> {
+    let lower = model_id.to_ascii_lowercase();
+    vec![
+        lower.clone(),
+        lower
+            .chars()
+            .map(|c| {
+                if c.is_whitespace() || c == '.' || c == '_' || c == ':' {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect(),
+    ]
+}
+
+/// `supportsAdaptiveThinking` (bedrock-converse-stream.ts): the id list is
+/// pinned at the vendored commit.
+pub fn supports_adaptive_thinking(model_id: &str) -> bool {
+    bedrock_model_candidates(model_id).iter().any(|c| {
+        c.contains("opus-4-6")
+            || c.contains("opus-4-7")
+            || c.contains("opus-4-8")
+            || c.contains("opus-5")
+            || c.contains("sonnet-4-6")
+            || c.contains("sonnet-5")
+            || c.contains("haiku-5")
+            || c.contains("fable-5")
+    })
+}
+
+/// `mapThinkingLevelToEffort` (anthropic-messages.ts): the `thinkingLevelMap`
+/// wins, then minimal/low → low, medium → medium, everything else high.
+pub fn map_thinking_level_to_effort(meta: &ThinkingMeta, level: &str) -> String {
+    if let Some(mapped) = meta.level(level) {
+        return mapped;
+    }
+    match level {
+        "minimal" | "low" => "low".into(),
+        "medium" => "medium".into(),
+        _ => "high".into(),
+    }
+}
+
+/// `OPENAI_GPT_EFFORT` (bedrock-converse-stream.ts): GPT-5.x/6 on Bedrock
+/// take a nested `reasoning.effort` and reject `minimal`.
+const OPENAI_GPT_EFFORT: [(&str, &str); 6] = [
+    ("minimal", "low"),
+    ("low", "low"),
+    ("medium", "medium"),
+    ("high", "high"),
+    ("xhigh", "xhigh"),
+    ("max", "max"),
+];
+
+/// `OPENAI_GPT_OSS_EFFORT`: flat `reasoning_effort`, only low/medium/high.
+const OPENAI_GPT_OSS_EFFORT: [(&str, &str); 6] = [
+    ("minimal", "low"),
+    ("low", "low"),
+    ("medium", "medium"),
+    ("high", "high"),
+    ("xhigh", "high"),
+    ("max", "high"),
+];
+
+fn table<'m>(map: &'m [(&str, &str)], level: &str) -> &'m str {
+    map.iter()
+        .find(|(l, _)| *l == level)
+        .map(|(_, e)| *e)
+        .unwrap_or("high")
+}
+
+/// Bedrock thinking/reasoning body fields (the
+/// `additionalModelRequestFields` standard branches), in upstream priority
+/// order: Claude → adaptive/budget thinking; gpt-oss → flat
+/// `reasoning_effort`; other gpt-* → nested `reasoning.effort`; anything
+/// else → typed no-op.
+pub fn bedrock_thinking_fields(
+    meta: &ThinkingMeta,
+    model_id: &str,
+    level: Option<&str>,
+) -> Option<Vec<(String, Value)>> {
+    let Some(l) = level else {
+        return None;
+    };
+    if !meta.reasoning {
+        return None;
+    }
+    let cands = bedrock_model_candidates(model_id);
+    if cands.iter().any(|c| c.contains("claude")) {
+        if supports_adaptive_thinking(model_id) {
+            return Some(vec![
+                (
+                    "thinking".into(),
+                    json!({"type": "adaptive", "display": "summarized"}),
+                ),
+                (
+                    "output_config".into(),
+                    json!({"effort": map_thinking_level_to_effort(meta, l)}),
+                ),
+            ]);
+        }
+        // Budget-based Claude: xhigh/max clamp to the high budget
+        // (bedrock-converse-stream.ts `defaultBudgets`).
+        return Some(vec![
+            (
+                "thinking".into(),
+                json!({"type": "enabled", "budget_tokens": thinking_budget(l), "display": "summarized"}),
+            ),
+            (
+                "anthropic_beta".into(),
+                json!("interleaved-thinking-2025-05-14"),
+            ),
+        ]);
+    }
+    if cands.iter().any(|c| c.contains("gpt-oss")) {
+        return Some(vec![(
+            "reasoning_effort".into(),
+            json!(table(&OPENAI_GPT_OSS_EFFORT, l)),
+        )]);
+    }
+    if cands.iter().any(|c| c.contains("gpt-")) {
+        let effort = meta
+            .level(l)
+            .unwrap_or_else(|| table(&OPENAI_GPT_EFFORT, l).to_string());
+        return Some(vec![("reasoning".into(), json!({"effort": effort}))]);
+    }
+    None
 }
 
 /// Builds the driver from CLI values + resolved credentials (WP-303 order:
@@ -83,7 +363,10 @@ pub fn build_provider(
 			let model = model.context("--provider anthropic requires --model <id>")?;
 			let key = crate::auth::resolve_api_key("anthropic", agent_dir)?;
 			let base = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into());
-			Ok(Some(ProviderDriver::Anthropic(Arc::new(AnthropicDriver::new(base, key, model.to_string())))))
+			Ok(Some(ProviderDriver::Anthropic(Arc::new(
+				AnthropicDriver::new(base, key, model.to_string())
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
+			))))
 		}
 		"kimi-coding" => {
 			// E3S4/WP-1404: the core-native oauth builtin — the stored oauth
@@ -110,9 +393,12 @@ pub fn build_provider(
 			};
 			// Upstream baseUrl (https://api.kimi.com/coding/v1); KIMI_BASE_URL
 			// override for local/mock endpoints (e2e — no real provider traffic).
-			let base = std::env::var("KIMI_BASE_URL")
-				.unwrap_or_else(|_| "https://api.kimi.com/coding/v1".into());
-			Ok(Some(ProviderDriver::OpenAi(Arc::new(OpenAiDriver::new(base, key, model.to_string())))))
+				let base = std::env::var("KIMI_BASE_URL")
+					.unwrap_or_else(|_| "https://api.kimi.com/coding/v1".into());
+				Ok(Some(ProviderDriver::OpenAi(Arc::new(
+					OpenAiDriver::new(base, key, model.to_string())
+						.with_thinking(ThinkingMeta::for_model(name, model), None),
+				))))
 		}
 		p if compat_family_base(p).is_some() => {
 			let model = model.with_context(|| format!("--provider {p} requires --model <id>"))?;
@@ -120,7 +406,10 @@ pub fn build_provider(
 			let env_name = format!("{p}_BASE_URL").to_uppercase();
 			let base = std::env::var(env_name.as_str())
 				.unwrap_or_else(|_| compat_family_base(p).unwrap().to_string());
-			Ok(Some(ProviderDriver::OpenAi(Arc::new(OpenAiDriver::new(base, key, model.to_string())))))
+			Ok(Some(ProviderDriver::OpenAi(Arc::new(
+				OpenAiDriver::new(base, key, model.to_string())
+					.with_thinking(ThinkingMeta::for_model(p, model), None),
+			))))
 		}
 		"azure" | "azure-openai" => {
 			let name = "azure";
@@ -161,7 +450,8 @@ pub fn build_provider(
 				.filter(|v| !v.trim().is_empty())
 				.unwrap_or_else(|| "v1".into());
 			Ok(Some(ProviderDriver::OpenAi(Arc::new(
-				OpenAiDriver::new_azure(base, key, model.to_string(), deployment, api_version),
+				OpenAiDriver::new_azure(base, key, model.to_string(), deployment, api_version)
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
 			))))
 		}
 		"amazon-bedrock" => {
@@ -180,7 +470,8 @@ pub fn build_provider(
 				.filter(|r| !r.is_empty())
 				.unwrap_or_else(|| "us-east-1".into());
 			Ok(Some(ProviderDriver::Bedrock(Arc::new(
-				bedrock::BedrockDriver::new(region, access, secret, token, model.to_string()),
+				bedrock::BedrockDriver::new(region, access, secret, token, model.to_string())
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
 			))))
 		}
 		"cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
@@ -202,14 +493,20 @@ pub fn build_provider(
 					format!("https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/compat")
 				}
 			};
-			Ok(Some(ProviderDriver::OpenAi(Arc::new(OpenAiDriver::new(base, key, model.to_string())))))
+			Ok(Some(ProviderDriver::OpenAi(Arc::new(
+				OpenAiDriver::new(base, key, model.to_string())
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
+			))))
 		}
 		"google" => {
 			let model = model.context("--provider google requires --model <id>")?;
 			let key = crate::auth::resolve_api_key("google", agent_dir)?;
 			let base = std::env::var("GOOGLE_BASE_URL")
 				.unwrap_or_else(|_| "https://generativelanguage.googleapis.com/v1beta".into());
-			Ok(Some(ProviderDriver::Google(Arc::new(google::GoogleDriver::new(base, key, model.to_string())))))
+			Ok(Some(ProviderDriver::Google(Arc::new(
+				google::GoogleDriver::new(base, key, model.to_string())
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
+			))))
 		}
 		"google-vertex" => {
 			let model = model.context("--provider google-vertex requires --model <id>")?;
@@ -222,7 +519,10 @@ pub fn build_provider(
 				.context("--provider google-vertex requires GOOGLE_CLOUD_LOCATION (API key auth; ADC is not supported in v0)")?;
 			let base = std::env::var("GOOGLE_VERTEX_BASE_URL")
 				.unwrap_or_else(|_| format!("https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google"));
-			Ok(Some(ProviderDriver::Google(Arc::new(google::GoogleDriver::new(base, key, model.to_string())))))
+			Ok(Some(ProviderDriver::Google(Arc::new(
+				google::GoogleDriver::new(base, key, model.to_string())
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
+			))))
 		}
 		p if not_supported_v0(p).is_some() => {
 			anyhow::bail!("provider {p} is not supported in v0 (upstream wire API: {})", not_supported_v0(p).unwrap())
@@ -803,6 +1103,9 @@ pub fn not_supported_v0(provider: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod family_tests {
     use super::*;
+    use crate::provider::anthropic::AnthropicDriver;
+    use crate::provider::google::GoogleDriver;
+    use crate::provider::openai::OpenAiDriver;
 
     #[test]
     fn compat_table_matches_upstream_defaults() {
@@ -884,5 +1187,387 @@ mod family_tests {
                 .unwrap_or_else(|e| panic!("{p} complete: {e}"));
             assert_eq!(turn.text.as_deref(), Some("fam-ok"), "{p}");
         }
+    }
+
+    // ── E5S2: thinking-level wire parameters ───────────────────────────────
+
+    fn meta(
+        reasoning: bool,
+        tlm: Option<serde_json::Value>,
+        max_tokens: Option<u64>,
+    ) -> ThinkingMeta {
+        ThinkingMeta {
+            reasoning,
+            level_map: tlm,
+            max_tokens,
+        }
+    }
+
+    #[test]
+    fn e5s2_default_budgets_and_clamp() {
+        assert_eq!(thinking_budget("minimal"), 1024);
+        assert_eq!(thinking_budget("low"), 2048);
+        assert_eq!(thinking_budget("medium"), 8192);
+        assert_eq!(thinking_budget("high"), 16384);
+        // xhigh/max clamp to the high budget (upstream clampReasoning)
+        assert_eq!(thinking_budget("xhigh"), 16384);
+        assert_eq!(thinking_budget("max"), 16384);
+    }
+
+    #[test]
+    fn e5s2_openai_fields_level_off_and_noop() {
+        let tlm = json!({"off": "minimal", "high": "high"});
+        let m = meta(true, Some(tlm.clone()), None);
+        // level set: thinkingLevelMap wins, then identity
+        let f = openai_thinking_fields(&m, Some("high")).unwrap();
+        assert_eq!(f, vec![("reasoning_effort".into(), json!("high"))]);
+        let f = openai_thinking_fields(&m, Some("low")).unwrap();
+        assert_eq!(f, vec![("reasoning_effort".into(), json!("low"))]);
+        // level off: the tlm `off` mapping is sent when it is a string
+        let f = openai_thinking_fields(&m, None).unwrap();
+        assert_eq!(f, vec![("reasoning_effort".into(), json!("minimal"))]);
+        // tlm off = null: no field at all
+        let m2 = meta(true, Some(json!({"off": null})), None);
+        assert!(openai_thinking_fields(&m2, None).is_none());
+        // non-reasoning model: typed no-op
+        let m3 = meta(false, Some(tlm), None);
+        assert!(openai_thinking_fields(&m3, Some("high")).is_none());
+        assert!(openai_thinking_fields(&m3, None).is_none());
+    }
+
+    #[test]
+    fn e5s2_google_discrete_level_model_ids() {
+        // discrete thinkingLevel wire
+        for id in [
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-3.8-flash",
+            "gemini-4-argon",
+            "gemini-9-something",
+            "gemini-flash-latest",
+            "gemini-flash-lite-latest",
+            "gemma-4-12b",
+            "gemma4-27b",
+        ] {
+            assert!(uses_google_thinking_level(id), "{id}");
+        }
+        // thinkingBudget wire
+        for id in [
+            "gemini-2.5-pro",
+            "gemini-2.0-flash",
+            "gemma-3-27b",
+            "gemini-3-deep-research",
+        ] {
+            assert!(!uses_google_thinking_level(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn e5s2_bedrock_fields_by_model_family() {
+        // budget-based Claude (not on the adaptive id list)
+        let m = meta(true, None, None);
+        let f = bedrock_thinking_fields(
+            &m,
+            "anthropic.claude-sonnet-4-20250514-v2:0",
+            Some("medium"),
+        )
+        .unwrap();
+        assert_eq!(
+            f,
+            vec![
+                (
+                    "thinking".into(),
+                    json!({"type": "enabled", "budget_tokens": 8192, "display": "summarized"})
+                ),
+                (
+                    "anthropic_beta".into(),
+                    json!("interleaved-thinking-2025-05-14")
+                ),
+            ]
+        );
+        // xhigh clamps to the high budget
+        let f =
+            bedrock_thinking_fields(&m, "anthropic.claude-sonnet-4-20250514-v2:0", Some("xhigh"))
+                .unwrap();
+        assert_eq!(f[0].1["budget_tokens"], 16384);
+        // adaptive Claude (opus-4-8 on the pinned id list)
+        let f =
+            bedrock_thinking_fields(&m, "anthropic.claude-opus-4-8-v1:0", Some("medium")).unwrap();
+        assert_eq!(f[0].1["type"], "adaptive");
+        assert_eq!(f[1].1["effort"], "medium");
+        // adaptive + thinkingLevelMap: the map wins for the effort
+        let m2 = meta(true, Some(json!({"medium": "low"})), None);
+        let f =
+            bedrock_thinking_fields(&m2, "anthropic.claude-opus-4-8-v1:0", Some("medium")).unwrap();
+        assert_eq!(f[1].1["effort"], "low");
+        // gpt-5.x: nested reasoning.effort, minimal maps to low
+        let f = bedrock_thinking_fields(&m, "openai.gpt-5", Some("minimal")).unwrap();
+        assert_eq!(f, vec![("reasoning".into(), json!({"effort": "low"}))]);
+        let f = bedrock_thinking_fields(&m, "openai.gpt-5", Some("max")).unwrap();
+        assert_eq!(f[0].1["effort"], "max");
+        // gpt-oss: flat reasoning_effort, max clamps to high
+        let f = bedrock_thinking_fields(&m, "openai.gpt-oss-120b", Some("max")).unwrap();
+        assert_eq!(f, vec![("reasoning_effort".into(), json!("high"))]);
+        // gpt-oss must win over the generic gpt- branch
+        assert_eq!(f[0].0, "reasoning_effort");
+        // unknown model family: typed no-op
+        assert!(bedrock_thinking_fields(&m, "meta.llama-4", Some("high")).is_none());
+        // level off / non-reasoning: typed no-op
+        assert!(bedrock_thinking_fields(&m, "openai.gpt-5", None).is_none());
+        assert!(
+            bedrock_thinking_fields(&meta(false, None, None), "openai.gpt-5", Some("high"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn e5s2_effort_mapping_and_candidates() {
+        let m = meta(true, None, None);
+        assert_eq!(map_thinking_level_to_effort(&m, "minimal"), "low");
+        assert_eq!(map_thinking_level_to_effort(&m, "low"), "low");
+        assert_eq!(map_thinking_level_to_effort(&m, "medium"), "medium");
+        assert_eq!(map_thinking_level_to_effort(&m, "xhigh"), "high");
+        let m2 = meta(true, Some(json!({"xhigh": "native-xhigh"})), None);
+        assert_eq!(map_thinking_level_to_effort(&m2, "xhigh"), "native-xhigh");
+        // candidates: dot/underscore/colon/whitespace normalize to dash
+        let c = bedrock_model_candidates("Claude.Sonnet_4.6:preview");
+        assert!(c.iter().any(|s| s == "claude-sonnet-4-6-preview"));
+        assert!(supports_adaptive_thinking(
+            "us.anthropic.claude-sonnet-4-6-v1:0"
+        ));
+        assert!(!supports_adaptive_thinking(
+            "anthropic.claude-sonnet-4-5-v1:0"
+        ));
+    }
+
+    /// E5S2 e2e (wire): an OpenAI-family driver sends `reasoning_effort` for
+    /// the active level, honors `set_thinking_level` mid-life through the
+    /// shared slot, and sends nothing for non-reasoning models.
+    #[tokio::test]
+    async fn e5s2_openai_driver_request_body_per_level() {
+        let ok = mock::sse_response(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ));
+        let tlm = json!({"off": null, "medium": "medium", "high": "high"});
+        let m = meta(true, Some(tlm), None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(ok.clone(), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "gpt-5".into())
+            .with_thinking(m, Some("medium".into()));
+        d.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert_eq!(body["reasoning_effort"], "medium", "level medium: {body}");
+
+        // mid-life level change travels through the shared slot into a
+        // swapped-in driver (same Arc) — the set_model_apply path.
+        d.set_thinking_level(Some("high"));
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(1);
+        let base2 = mock::start_mock(ok.clone(), tx2).await;
+        let mut d2 = OpenAiDriver::new(base2, "k".into(), "gpt-5".into());
+        d2.meta = d.meta.clone();
+        d2.thinking = d.thinking.clone();
+        d2.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx2.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["reasoning_effort"], "high",
+            "after set_thinking_level: {body}"
+        );
+
+        // level off: no thinking field (tlm off = null)
+        d.set_thinking_level(None);
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(1);
+        let base3 = mock::start_mock(ok.clone(), tx3).await;
+        let mut d3 = OpenAiDriver::new(base3, "k".into(), "gpt-5".into());
+        d3.meta = d.meta.clone();
+        d3.thinking = d.thinking.clone();
+        d3.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx3.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert!(body.get("reasoning_effort").is_none(), "off: {body}");
+
+        // non-reasoning model: typed no-op even with a level
+        let (tx4, mut rx4) = tokio::sync::mpsc::channel(1);
+        let base4 = mock::start_mock(ok, tx4).await;
+        let d4 = OpenAiDriver::new(base4, "k".into(), "gpt-4o-mini".into())
+            .with_thinking(meta(false, None, None), Some("high".into()));
+        d4.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx4.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "non-reasoning: {body}"
+        );
+    }
+
+    /// E5S2 e2e (wire): the Anthropic driver sends the budget-based
+    /// `thinking` block + the adjusted `max_tokens` (upstream
+    /// `adjustMaxTokensForThinking`), and nothing when the level is off.
+    #[tokio::test]
+    async fn e5s2_anthropic_driver_thinking_block_and_max_tokens() {
+        let sse = concat!(
+            "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\ndata: {\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        );
+        // level medium: budget 8192; max_tokens = min(4096 + 8192, 65536)
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(sse), tx).await;
+        let d = AnthropicDriver::new(base, "k".into(), "claude-sonnet-4-5".into())
+            .with_thinking(meta(true, None, Some(65536)), Some("medium".into()));
+        d.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 8192}),
+            "{body}"
+        );
+        assert_eq!(body["max_tokens"], 4096 + 8192, "{body}");
+
+        // small model ceiling: the budget clamps so MIN_ANSWER_TOKENS room
+        // remains (max_tokens 4096 → budget 3072 for level high)
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(1);
+        let base2 = mock::start_mock(mock::sse_response(sse), tx2).await;
+        let d2 = AnthropicDriver::new(base2, "k".into(), "claude-sonnet-4-5".into())
+            .with_thinking(meta(true, None, Some(4096)), Some("high".into()));
+        d2.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx2.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert_eq!(body["max_tokens"], 4096, "{body}");
+        assert_eq!(body["thinking"]["budget_tokens"], 3072, "{body}");
+
+        // level off: no thinking block, plain max_tokens
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(1);
+        let base3 = mock::start_mock(mock::sse_response(sse), tx3).await;
+        let d3 = AnthropicDriver::new(base3, "k".into(), "claude-sonnet-4-5".into())
+            .with_thinking(meta(true, None, Some(65536)), None);
+        d3.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx3.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert!(body.get("thinking").is_none(), "off: {body}");
+        assert_eq!(body["max_tokens"], 4096, "{body}");
+    }
+
+    /// E5S2 e2e (wire): the Google driver sends `thinkingBudget` (older
+    /// Gemini) or the discrete `thinkingLevel` (Gemini 3+/Gemma 4), honoring
+    /// the model's `thinkingLevelMap`.
+    #[tokio::test]
+    async fn e5s2_google_driver_thinking_config() {
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        // budget wire: gemini-2.5-pro, level high → 16384
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(sse), tx).await;
+        let d = GoogleDriver::new(base, "k".into(), "gemini-2.5-pro".into())
+            .with_thinking(meta(true, None, None), Some("high".into()));
+        d.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["generationConfig"],
+            json!({"thinkingConfig": {"thinkingBudget": 16384}}),
+            "{body}"
+        );
+
+        // discrete wire: gemini-3-flash-preview, level high → "HIGH"
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(1);
+        let base2 = mock::start_mock(mock::sse_response(sse), tx2).await;
+        let d2 = GoogleDriver::new(base2, "k".into(), "gemini-3-flash-preview".into())
+            .with_thinking(meta(true, None, None), Some("high".into()));
+        d2.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx2.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["generationConfig"],
+            json!({"thinkingConfig": {"thinkingLevel": "HIGH"}}),
+            "{body}"
+        );
+
+        // discrete wire + thinkingLevelMap: the model map wins (high → medium)
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(1);
+        let base3 = mock::start_mock(mock::sse_response(sse), tx3).await;
+        let d3 = GoogleDriver::new(base3, "k".into(), "gemini-3-flash-preview".into())
+            .with_thinking(
+                meta(true, Some(json!({"high": "medium"})), None),
+                Some("high".into()),
+            );
+        d3.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx3.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["generationConfig"],
+            json!({"thinkingConfig": {"thinkingLevel": "MEDIUM"}}),
+            "{body}"
+        );
+
+        // level off: no generationConfig at all
+        let (tx4, mut rx4) = tokio::sync::mpsc::channel(1);
+        let base4 = mock::start_mock(mock::sse_response(sse), tx4).await;
+        let d4 = GoogleDriver::new(base4, "k".into(), "gemini-2.5-pro".into())
+            .with_thinking(meta(true, None, None), None);
+        d4.complete(
+            &mock::test_convo(),
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .unwrap();
+        let rec = rx4.recv().await.unwrap();
+        let body: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert!(body.get("generationConfig").is_none(), "off: {body}");
     }
 }

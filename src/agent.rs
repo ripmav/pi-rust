@@ -589,6 +589,7 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
             Ok(drv) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
+                apply_thinking_to_driver(ctx);
                 Ok(())
             }
             Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
@@ -598,6 +599,7 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
             Ok(Some(drv)) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
+                apply_thinking_to_driver(ctx);
                 Ok(())
             }
             Ok(None) => Err(format!(
@@ -610,6 +612,7 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
             Ok(drv) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
+                apply_thinking_to_driver(ctx);
                 Ok(())
             }
             Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
@@ -631,12 +634,24 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
             Ok(Some(drv)) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
+                apply_thinking_to_driver(ctx);
                 Ok(())
             }
             Ok(None) => Err(format!(
                 "provider {provider} is not buildable at runtime (v0)"
             )),
             Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
+        }
+    }
+}
+
+/// E5S2: a swapped-in driver starts at level `off` — re-apply the session's
+/// active thinking level so the next request already carries it.
+fn apply_thinking_to_driver(ctx: &Core) {
+    let level = ctx.model.lock().unwrap().1.clone();
+    if let Some(l) = level.as_deref() {
+        if let Some(d) = ctx.provider.lock().unwrap().as_ref() {
+            d.set_thinking_level(Some(l));
         }
     }
 }
@@ -657,6 +672,10 @@ pub(crate) fn set_thinking_level_apply(ctx: &Core, level: Option<&str>) -> bool 
     ctx.model.lock().unwrap().1 = level.map(str::to_string);
     if let Some(l) = level {
         ctx.session.set_thinking_level(l);
+        // E5S2: the active driver must send this level on the next request.
+        if let Some(d) = ctx.provider.lock().unwrap().as_ref() {
+            d.set_thinking_level(Some(l));
+        }
     }
     if subscribed(ctx, "thinking_level_select") {
         ctx.rt.fan_out(json!({"type":"set_thinking_level","event":{"type":"thinking_level_select","level":level,"previousLevel":prev}}));
