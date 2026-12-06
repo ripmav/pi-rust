@@ -278,7 +278,26 @@ projects only, pi-rust now also reads the two config files:
   project values win per field (the documented WP-307 precedence).
   An invalid project file is rejected with a logged message naming the
   path; the session continues with the global settings (upstream
-  semantics — load errors are never fatal).
+  semantics — load errors are never fatal). Unknown top-level keys in
+  either settings file get a one-time stderr diagnostic naming the key
+  (E5S21 — set upstream fields like `steeringMode` are seen, not
+  silently dropped).
+
+**Settings fields consumed (E5S21):** beyond `defaultProvider` /
+`defaultModel` / `defaultThinkingLevel` / `theme` / `defaultTools` /
+`defaultProjectTrust`, pi-rust now consumes: `sessionDir` (session files
+land directly under it — the upstream flat layout; the TUI `/resume`
+picker and `--list-sessions` look there too; the `--session-dir` flag
+arrives with E5S12 and shares the same path), `compaction`
+(`enabled`/`reserveTokens`/`keepRecentTokens` — the auto-compaction
+knobs; an explicit `enabled: false` disables it), `shellPath` (the shell
+the bash tool spawns, `~` expanded) and `hideThinkingBlock` (the TUI
+starts with thinking blocks collapsed). The pi process sets the upstream
+markers for child processes (`PI_CODING_AGENT=true`, `AI_AGENT=pi`), and
+the bash tool injects the per-session env into its shell child
+(`PI_SESSION_ID`/`PI_SESSION_FILE`/`PI_PROVIDER`/`PI_MODEL`/
+`PI_REASONING_LEVEL`; a parent pi's values are stripped first — upstream
+`bash.ts` semantics).
 - **`<cwd>/.pi/mcp.json`** — project MCP servers merged into the
   agent-dir `mcp.json` with upstream `loadMcpConfig` semantics:
   a full project entry replaces the same-named global server; an entry

@@ -30,6 +30,11 @@ use anyhow::Result;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // E5S21 (upstream cli/setup.ts + rpc-entry.ts, pinned): the pi process
+    // markers for child processes (the bash tool re-injects the PI_*
+    // session vars per session; these two mark the pi run itself).
+    std::env::set_var("PI_CODING_AGENT", "true");
+    std::env::set_var("AI_AGENT", "pi");
     match cli::run().await {
         Ok(code) => std::process::exit(code),
         Err(e) => {

@@ -5,11 +5,28 @@
 //! `merge_project_settings`) — untrusted projects never read the project
 //! file at all. Project MCP is merged the same way (`merge_project_mcp`).
 //!
-//! Unknown keys are ignored (forward compat). Missing file = all defaults.
+//! Unknown keys are a one-time stderr diagnostic naming the key (E5S21 —
+//! users setting upstream fields in pi must see it is seen, not silently
+//! dropped). Missing file = all defaults.
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
+
+/// Settings `compaction` (upstream CompactionSettingsSchema, pinned at the
+/// vendored commit): all fields optional, defaults are the upstream
+/// SETTINGS_DEFAULTS.compaction (also `DEFAULT_*` in session.rs).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionSettings {
+    /// `enabled` — false turns auto-compaction off (upstream default true;
+    /// only an explicit false disables).
+    pub enabled: Option<bool>,
+    /// `reserveTokens` (upstream default 16384).
+    pub reserve_tokens: Option<u64>,
+    /// `keepRecentTokens` (upstream default 20000).
+    pub keep_recent_tokens: Option<u64>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,7 +37,9 @@ pub struct AgentConfig {
     pub default_model: Option<String>,
     /// Settings `defaultThinkingLevel`.
     pub default_thinking_level: Option<String>,
-    /// Settings `sessionDir` (consumed by WP-304/305).
+    /// Settings `sessionDir` (E5S21: consumed — session files land directly
+    /// under it, the upstream `SessionManager.create(cwd, sessionDir)` flat
+    /// layout).
     pub session_dir: Option<String>,
     /// Settings `defaultTools` (E5S4 part 2: the `defaultTools` selection —
     /// bare names replace the default, `+name`/`-name` modify it; upstream
@@ -35,6 +54,55 @@ pub struct AgentConfig {
     /// requiring resources has no stored decision. Unknown values are an
     /// error naming the path (consistent with the other settings errors).
     pub default_project_trust: Option<String>,
+    /// Settings `compaction` (E5S21: wired to the auto-compaction settings).
+    pub compaction: Option<CompactionSettings>,
+    /// Settings `shellPath` (E5S21): the shell the bash tool spawns, with
+    /// leading `~` expansion. Absent: the platform default (bash / Git
+    /// Bash on Windows).
+    pub shell_path: Option<String>,
+    /// Settings `hideThinkingBlock` (E5S21: the TUI starts with thinking
+    /// blocks collapsed; upstream default false).
+    pub hide_thinking_block: Option<bool>,
+}
+
+/// The top-level settings keys pi-rust consumes (the unknown-key
+/// diagnostic names any key outside this set — E5S21).
+const KNOWN_SETTINGS_KEYS: &[&str] = &[
+    "defaultProvider",
+    "defaultModel",
+    "defaultThinkingLevel",
+    "sessionDir",
+    "defaultTools",
+    "theme",
+    "defaultProjectTrust",
+    "compaction",
+    "shellPath",
+    "hideThinkingBlock",
+];
+
+/// E5S21: leading `~` / `~/` expansion against $HOME (upstream
+/// normalizePath semantics for path settings), for `sessionDir` and
+/// `shellPath`. Absent/empty/`$HOME`-less values come back as the raw
+/// string (or None).
+pub fn expand_tilde(raw: Option<&str>) -> Option<String> {
+    let t = raw?.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t == "~" {
+        std::env::var("HOME").ok()
+    } else if let Some(rest) = t.strip_prefix("~/") {
+        std::env::var("HOME").ok().map(|h| format!("{h}/{rest}"))
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// E5S21: the `sessionDir` setting as a path (relative values stay
+/// relative to the process cwd — same semantics as the `--session-dir`
+/// flag, E5S12).
+pub fn normalized_session_dir(session_dir: Option<&str>) -> Option<std::path::PathBuf> {
+    expand_tilde(session_dir).map(std::path::PathBuf::from)
 }
 
 /// `defaultTools` deserializer: upstream is a string array
@@ -77,6 +145,28 @@ pub fn load(agent_dir: &Path) -> Result<AgentConfig> {
     }
     let raw =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    // E5S21: unknown top-level keys get a one-time stderr diagnostic naming
+    // the key (upstream fields set for the Node pi were silently ignored
+    // before; the project merge adds its own keys through the same struct,
+    // so only the GLOBAL file is diagnosed — the merged view can carry
+    // keys the project file legitimately contributed).
+    if let Ok(doc) = serde_json::from_str::<serde_json::Map<String, Value>>(&raw) {
+        let unknown: Vec<&String> = doc
+            .keys()
+            .filter(|k| !KNOWN_SETTINGS_KEYS.contains(&k.as_str()))
+            .collect();
+        if !unknown.is_empty() {
+            eprintln!(
+                "pi: settings {} has unknown key(s): {} (ignored — not yet supported by pi-rust)",
+                path.display(),
+                unknown
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
     let parsed: AgentConfig = serde_json::from_str(&raw)
         .with_context(|| format!("parsing agent settings {}", path.display()))?;
     // WP-1102 (D4): closed value set, validated here (unknown value → error
@@ -175,6 +265,25 @@ pub fn merge_project_settings(
     }
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("reading project settings {}", path.display()))?;
+    // E5S21: the unknown-key diagnostic applies to the project file too
+    // (same rule as the agent-dir file).
+    if let Ok(doc) = serde_json::from_str::<serde_json::Map<String, Value>>(&raw) {
+        let unknown: Vec<&String> = doc
+            .keys()
+            .filter(|k| !KNOWN_SETTINGS_KEYS.contains(&k.as_str()))
+            .collect();
+        if !unknown.is_empty() {
+            eprintln!(
+                "pi: settings {} has unknown key(s): {} (ignored — not yet supported by pi-rust)",
+                path.display(),
+                unknown
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
     let parsed: AgentConfig = serde_json::from_str(&raw)
         .with_context(|| format!("parsing project settings {}", path.display()))?;
     // WP-1102 (D4): the closed value set is validated in the project file
@@ -195,7 +304,28 @@ pub fn merge_project_settings(
         default_tools: parsed.default_tools.or(cfg.default_tools),
         theme: parsed.theme.or(cfg.theme),
         default_project_trust: parsed.default_project_trust.or(cfg.default_project_trust),
+        // Compaction is a nested object: a present field wins per-field
+        // (upstream object merge), absent keeps the global.
+        compaction: merge_compaction(parsed.compaction, cfg.compaction),
+        shell_path: parsed.shell_path.or(cfg.shell_path),
+        hide_thinking_block: parsed.hide_thinking_block.or(cfg.hide_thinking_block),
     })
+}
+
+/// Per-field merge for the nested `compaction` setting (None field =
+/// keep the other side's value).
+fn merge_compaction(
+    project: Option<CompactionSettings>,
+    global: Option<CompactionSettings>,
+) -> Option<CompactionSettings> {
+    match (project, global) {
+        (Some(p), Some(g)) => Some(CompactionSettings {
+            enabled: p.enabled.or(g.enabled),
+            reserve_tokens: p.reserve_tokens.or(g.reserve_tokens),
+            keep_recent_tokens: p.keep_recent_tokens.or(g.keep_recent_tokens),
+        }),
+        (p, g) => p.or(g),
+    }
 }
 
 /// Upstream `OVERRIDE_KEYS`: the only keys a project `mcp.json` entry may
@@ -394,6 +524,62 @@ mod tests {
             cfg.default_tools,
             Some(vec!["read".to_string(), "bash".to_string()])
         );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// E5S21: the new settings fields parse (nested `compaction` with
+    /// camelCase keys; `shellPath`; `hideThinkingBlock`), and an unknown
+    /// key is a DIAGNOSTIC, not an error (it is still ignored).
+    #[test]
+    fn e5s21_new_fields_parse_and_unknown_key_diagnosed() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-rust-e5s21-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{
+            "compaction": {"enabled": true, "reserveTokens": 1000, "keepRecentTokens": 2000},
+            "shellPath": "/bin/sh",
+            "hideThinkingBlock": true,
+            "defaultTools": ["read"],
+            "someUpstreamKey": "ignored"
+        }"#,
+        )
+        .unwrap();
+        let cfg = load(&dir).unwrap();
+        let c = cfg.compaction.as_ref().unwrap();
+        assert_eq!(c.enabled, Some(true));
+        assert_eq!(c.reserve_tokens, Some(1000));
+        assert_eq!(c.keep_recent_tokens, Some(2000));
+        assert_eq!(cfg.shell_path.as_deref(), Some("/bin/sh"));
+        assert_eq!(cfg.hide_thinking_block, Some(true));
+        assert_eq!(
+            cfg.default_tools.as_deref(),
+            Some(&["read".to_string()][..])
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// E5S21: `~` / `~/` expansion of path settings (and raw passthrough).
+    #[test]
+    fn e5s21_expand_tilde() {
+        assert_eq!(expand_tilde(None), None);
+        assert_eq!(expand_tilde(Some("  ")), None);
+        assert_eq!(expand_tilde(Some("rel/path")), Some("rel/path".into()));
+        std::env::set_var("HOME", "/tmp/fakehome-e5s21");
+        assert_eq!(expand_tilde(Some("~")), Some("/tmp/fakehome-e5s21".into()));
+        assert_eq!(
+            expand_tilde(Some("~/sessions")),
+            Some("/tmp/fakehome-e5s21/sessions".into())
+        );
+        assert_eq!(
+            normalized_session_dir(Some("~/sessions")).as_deref(),
+            Some(std::path::Path::new("/tmp/fakehome-e5s21/sessions"))
+        );
+        std::env::remove_var("HOME");
     }
 
     #[test]
