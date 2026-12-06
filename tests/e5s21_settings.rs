@@ -70,16 +70,15 @@ fn session_dir_is_consumed() {
                 .unwrap_or(true),
         "no session file under the default dir"
     );
-    // --list-sessions sees it in the custom dir.
+    // --list-sessions sees it in the custom dir. (The listing is JSON, so
+    // on Windows the path arrives with escaped backslashes — compare the
+    // JSON-escaped form; on Unix the replace is a no-op.)
     let out = spawn(
         &home,
         &["--list-sessions", "--agent-dir", agent.to_str().unwrap()],
     );
-    assert!(
-        combined(&out).contains(custom.to_str().unwrap()),
-        "{}",
-        combined(&out)
-    );
+    let custom_json = custom.to_str().unwrap().replace('\\', "\\\\");
+    assert!(combined(&out).contains(&custom_json), "{}", combined(&out));
     let _ = std::fs::remove_dir_all(&home);
 }
 
