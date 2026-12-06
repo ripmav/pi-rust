@@ -1,6 +1,6 @@
 [package]
 name = "hello"
-version = "1.4.2"
+version = "1.5.0"
 edition = "2021"
 description = "The `hello` core extension (WP-1209, ADR 0005): the upstream `hello.ts` ported to a cdylib — the first core extension"
 publish = false
