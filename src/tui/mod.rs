@@ -100,6 +100,90 @@ pub struct TuiApp {
     /// E5S2: collapse all thinking blocks into the "Thinking..." label
     /// (upstream `hideThinkingBlock`; toggled by `app.thinking.toggle`).
     pub hide_thinking: bool,
+    /// E5S20: the status bar's usage stats (from the core's `usage` event,
+    /// per turn).
+    pub usage: UsageStats,
+}
+
+/// E5S20: the status bar's usage line (upstream footer.ts stats parts,
+/// pinned): the session totals (`↑input ↓output RcacheRead WcacheWrite`,
+/// nonzero only), the latest cache-hit rate (`CH{rate}%`), the cost
+/// (`${cost:.3}`, nonzero only) and the context usage (`ctx 38k/200k ·
+/// 19%`; zeros — `ctx 0/0` — for window-less models like the fake).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsageStats {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost: f64,
+    /// The latest turn's cache-hit rate in percent (None: no cache usage).
+    pub cache_hit: Option<f64>,
+    /// The compaction-aware context estimate + the model's window (None:
+    /// window unknown, e.g. the fake model — renders `ctx 0/0`).
+    pub ctx_tokens: u64,
+    pub ctx_window: Option<u64>,
+    /// No event yet: the stats segment renders nothing.
+    pub seen: bool,
+}
+
+impl UsageStats {
+    /// The status-bar segment; None until the first `usage` event.
+    pub fn render(&self) -> Option<String> {
+        if !self.seen {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.input > 0 {
+            parts.push(format!("↑{}", format_tokens(self.input)));
+        }
+        if self.output > 0 {
+            parts.push(format!("↓{}", format_tokens(self.output)));
+        }
+        if self.cache_read > 0 {
+            parts.push(format!("R{}", format_tokens(self.cache_read)));
+        }
+        if self.cache_write > 0 {
+            parts.push(format!("W{}", format_tokens(self.cache_write)));
+        }
+        if self.cache_hit.is_some() {
+            parts.push(format!("CH{:.1}%", self.cache_hit.unwrap_or(0.0)));
+        }
+        if self.cost > 0.0 {
+            parts.push(format!("${:.3}", self.cost));
+        }
+        match self.ctx_window {
+            Some(window) if window > 0 => {
+                let pct = (self.ctx_tokens as f64 / window as f64 * 100.0).round();
+                parts.push(format!(
+                    "ctx {}/{} · {}%",
+                    format_tokens(self.ctx_tokens),
+                    format_tokens(window),
+                    pct
+                ));
+            }
+            // Window unknown (fake model / uncataloged): zeros
+            // (acceptance), not a bogus percentage.
+            _ => parts.push("ctx 0/0".to_string()),
+        }
+        Some(parts.join(" "))
+    }
+}
+
+/// Upstream footer.ts formatTokens (pinned): 123 → "123", 1234 → "1.2k",
+/// 38000 → "38k", 1230000 → "1.2M".
+fn format_tokens(count: u64) -> String {
+    if count < 1000 {
+        count.to_string()
+    } else if count < 10_000 {
+        format!("{:.1}k", count as f64 / 1000.0)
+    } else if count < 1_000_000 {
+        format!("{}k", count / 1000)
+    } else if count < 10_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else {
+        format!("{}M", count / 1_000_000)
+    }
 }
 
 /// An `editor` dialog rendered through the editor pane (WP-605).
@@ -504,6 +588,7 @@ impl TuiApp {
             last_error: None,
             // E5S2: upstream default — thinking blocks visible.
             hide_thinking: false,
+            usage: UsageStats::default(),
         }
     }
 
@@ -1330,6 +1415,23 @@ impl TuiApp {
                 self.scroll = 0;
             }
             Some("agent_start") => self.pending = true,
+            // E5S20: per-turn usage + context usage for the status bar.
+            Some("usage") => {
+                self.usage = UsageStats {
+                    input: ev.get("input").and_then(Value::as_u64).unwrap_or(0),
+                    output: ev.get("output").and_then(Value::as_u64).unwrap_or(0),
+                    cache_read: ev.get("cacheRead").and_then(Value::as_u64).unwrap_or(0),
+                    cache_write: ev.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0),
+                    cost: ev.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+                    cache_hit: ev.get("cacheHit").and_then(Value::as_f64),
+                    ctx_tokens: ev.get("ctxTokens").and_then(Value::as_u64).unwrap_or(0),
+                    ctx_window: ev
+                        .get("ctxWindow")
+                        .and_then(Value::as_u64)
+                        .filter(|w| *w > 0),
+                    seen: true,
+                };
+            }
             Some("agent_end") => {
                 self.pending = false;
                 self.last_error = ev.get("error").and_then(Value::as_str).map(str::to_string);
@@ -1563,6 +1665,10 @@ impl TuiApp {
             }
             if let Some(e) = &self.last_error {
                 segs.push(format!("✗ {e}"));
+            }
+            // E5S20: the usage stats tail (upstream footer stats parts).
+            if let Some(stats) = self.usage.render() {
+                segs.push(stats);
             }
             let mut s = segs.join("  ");
             if s.chars().count() > w {
@@ -2591,6 +2697,42 @@ mod tests {
 
         app.handle_key(ctrl_d());
         assert!(app.exit);
+    }
+
+    /// E5S20: the per-turn `usage` event fills the status bar (upstream
+    /// footer.ts stats parts): nonzero totals only, cache-hit rate, cost
+    /// and the context usage; fake-style zero events show `ctx 0/0`.
+    #[test]
+    fn e5s20_usage_event_renders_status_bar_stats() {
+        let mut app = TuiApp::new("m", "/w", "s");
+        // No usage event yet: no stats segment.
+        let screen = app.render_string();
+        assert!(!screen.contains("ctx "), "{screen}");
+        app.apply_event(&json!({
+            "kind":"usage",
+            "input":12345, "output":234,
+            "cacheRead":1000, "cacheWrite":0,
+            "cost":0.0123, "cacheHit":7.5,
+            "ctxTokens":38000, "ctxWindow":200000
+        }));
+        let line = app.usage.render().unwrap();
+        assert_eq!(line, "↑12k ↓234 R1.0k CH7.5% $0.012 ctx 38k/200k · 19%");
+        assert!(
+            app.render_string().contains("ctx 38k/200k · 19%"),
+            "{}",
+            app.render_string()
+        );
+        // Fake-style zero event (no window): zeros, no parts.
+        app.apply_event(&json!({"kind":"usage","input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":0.0,"cacheHit":null,"ctxTokens":0,"ctxWindow":null}));
+        assert_eq!(app.usage.render().as_deref(), Some("ctx 0/0"));
+
+        // formatTokens (upstream footer.ts, pinned).
+        assert_eq!(format_tokens(123), "123");
+        assert_eq!(format_tokens(1234), "1.2k");
+        assert_eq!(format_tokens(12345), "12k");
+        assert_eq!(format_tokens(38000), "38k");
+        assert_eq!(format_tokens(1230000), "1.2M");
+        assert_eq!(format_tokens(12_300_000), "12M");
     }
 
     /// E5S2: thinking chunks stream into a collapsible thinking block —

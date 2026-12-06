@@ -401,7 +401,10 @@ Run `pi-rust` without `--scenario`/`--prompt`/`--list-sessions` on a TTY to
 get the interactive terminal UI (ratatui + crossterm): a transcript pane,
 a multi-line editor pane (bracketed paste, history with up/down, word-wise
 deleting, cursor movement), and a status bar (model, cwd, session, titles
-set by extensions). Type a message and press Enter to send it (shift+Enter
+set by extensions, and — per turn — the upstream footer usage stats:
+`↑input ↓output RcacheRead WcacheWrite`, `CH%`, `$cost` and the context
+usage `ctx 38k/200k · 19%`, compaction-aware; the fake model shows `ctx
+0/0`, E5S20). Type a message and press Enter to send it (shift+Enter
 or ctrl+j inserts a newline; `ctrl+w`/`alt+Backspace` delete a word
 backward, `alt+d` forward, `ctrl+u`/`ctrl+k` to line start/end — upstream
 default bindings, rebindable in WP-606). `ctrl+d` (empty editor) or
