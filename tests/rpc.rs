@@ -466,6 +466,239 @@ fn assert_tool_call_transcript(lines: &[Value], what: &str) {
     );
 }
 
+/// A plain-body SSE response for the non-OpenAI wire mocks (anthropic
+/// `event:`/`data:` lines, google `data:` lines) — no `data: [DONE]`
+/// trailer (both drivers ignore unparseable payloads, the terminal
+/// events are the wire's own).
+fn sse_raw(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}")
+}
+
+/// E5S6 slice b: every (provider, supported api) pair of the six new
+/// providers streams a mocked tool-call run e2e — minimax(±cn) on the
+/// Anthropic-compatible driver, the four multi-API gateways dispatched per
+/// the model's catalog `api` (openai-completions / anthropic-messages /
+/// google-generative-ai, model ids from the committed catalog snapshot).
+/// Sequential loop: each family's shared two-response mock serves
+/// connections in order, each run takes conn 2i (tool turn) then 2i+1
+/// (final turn) of its family mock.
+#[test]
+fn e5s6b_tool_call_run_per_provider_api() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // (provider, catalog model id, mock family).
+    const E5S6B: [(&str, &str, &str); 11] = [
+        // Pure anthropic-messages providers.
+        ("minimax", "MiniMax-M2.7", "anthropic"),
+        ("minimax-cn", "MiniMax-M2.7", "anthropic"),
+        // Gateways × their supported wire APIs (one model per api, all
+        // from the committed catalog snapshot).
+        ("fireworks", "accounts/fireworks/models/glm-5p3", "openai"),
+        (
+            "fireworks",
+            "accounts/fireworks/models/deepseek-v4p1-flash",
+            "anthropic",
+        ),
+        ("opencode", "beam-free", "openai"),
+        ("opencode", "claude-fable-5", "anthropic"),
+        ("opencode", "gemini-3-flash", "google"),
+        ("opencode-go", "beam-free", "openai"),
+        ("opencode-go", "claude-haiku-5-5", "anthropic"),
+        ("opencode-go", "gemini-4-argon", "google"),
+        ("vercel-ai-gateway", "alibaba/qwen-3-14b", "anthropic"),
+    ];
+
+    // openai-completions wire (chat/completions SSE).
+    let openai_turn1 = sse_body(&[
+        r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tc_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo e5s6b-ok\"}"}}]}}]}"#,
+    ]);
+    let openai_turn2 =
+        sse_body(&[r#"{"choices":[{"delta":{"role":"assistant","content":"done"}}]}"#]);
+    // anthropic-messages wire (messages SSE, event: lines).
+    let anthropic_turn1 = sse_raw(concat!(
+        "event: message_start\n",
+        r#"data: {"message":{"id":"m1","usage":{"input_tokens":5}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"bash"}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo e5s6b-ok\"}"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {}"#,
+        "\n\n",
+    ));
+    let anthropic_turn2 = sse_raw(concat!(
+        "event: message_start\n",
+        r#"data: {"message":{"id":"m2","usage":{"input_tokens":9}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"index":0,"content_block":{"type":"text"}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"index":0,"delta":{"type":"text_delta","text":"done"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {}"#,
+        "\n\n",
+    ));
+    // google-generative-ai wire (streamGenerateContent SSE) — proves the
+    // Google driver works generically with a gateway base URL.
+    let google_turn1 = sse_raw(concat!(
+        r#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"echo e5s6b-ok"}}}]},"finishReason":"TOOL_USE"}]}"#,
+        "\n\n",
+    ));
+    let google_turn2 = sse_raw(concat!(
+        r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP","usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}]}"#,
+        "\n\n",
+    ));
+
+    // Per-family shared mocks: responses[i % 2] per connection, sequential
+    // runs (openai: 3 runs, anthropic: 6, google: 2).
+    let openai_mock = sse_mock(vec![openai_turn1, openai_turn2], 3 * 2 + 2);
+    let anthropic_mock = sse_mock(vec![anthropic_turn1, anthropic_turn2], 6 * 2 + 2);
+    let google_mock = sse_mock(vec![google_turn1, google_turn2], 2 * 2 + 2);
+    let mock_for = |family: &str| match family {
+        "openai" => openai_mock.0.clone(),
+        "anthropic" => anthropic_mock.0.clone(),
+        _ => google_mock.0.clone(),
+    };
+
+    for (i, (p, model, family)) in E5S6B.into_iter().enumerate() {
+        let agent = tmp.join(p);
+        std::fs::create_dir_all(&agent).unwrap();
+        // Stored api_key credential (the WP-303 path the families use).
+        std::fs::write(
+            agent.join("auth.json"),
+            serde_json::json!({p: {"type": "api_key", "key": format!("key-{p}")}}).to_string(),
+        )
+        .unwrap();
+        // The gateway/minimax base override points the wire at the mock
+        // (the catalog base URLs are the driver's in production).
+        let env_name = format!("{p}_BASE_URL").to_uppercase();
+        let base = mock_for(family);
+        let mut child = spawn_rpc(
+            &tmp,
+            &[
+                "--provider",
+                p,
+                "--model",
+                model,
+                "--agent-dir",
+                &agent.to_string_lossy(),
+                "--session-file",
+                &tmp.join(format!("s-{i}.jsonl")).to_string_lossy(),
+            ],
+            &[(env_name.as_str(), &base)],
+        );
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let _pump = pump(&mut child, sink.clone());
+        let err_sink = Arc::new(Mutex::new(Vec::new()));
+        let err_pump = {
+            let mut se = child.stderr.take().unwrap();
+            let es = err_sink.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match se.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => es.lock().unwrap().extend_from_slice(&buf[..n]),
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":"req_1","type":"prompt","message":"run it"}}"#
+        )
+        .unwrap();
+        wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+        drop(stdin);
+        let status = child.wait().expect("wait");
+        let err = String::from_utf8_lossy(&err_sink.lock().unwrap().clone()).to_string();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "{p}/{model} exited non-zero:\n{err}"
+        );
+        let _ = err_pump.join();
+        assert_tool_call_transcript(&lines_json(&sink), &format!("{p}/{model}"));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S6 slice b typed rejection: a gateway model whose catalog wire API has
+/// no core driver yet (WP3) fails the run with the typed, actionable error
+/// naming the wire API — no panic, no generic "unknown provider".
+#[test]
+fn e5s6b_unsupported_model_api_is_a_typed_rejection() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6b-typed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("auth.json"),
+        serde_json::json!({"opencode": {"type": "api_key", "key": "key-opencode"}}).to_string(),
+    )
+    .unwrap();
+    // opencode/gpt-5 is an openai-responses model in the committed catalog
+    // (WP3 wire — typed rejection in this slice).
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "opencode",
+            "--model",
+            "gpt-5",
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[],
+    );
+    let status = child.wait().expect("wait");
+    let stderr = {
+        use std::io::Read;
+        let mut s = child.stderr.take().unwrap();
+        let mut b = Vec::new();
+        s.read_to_end(&mut b).expect("reading child stderr");
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "typed rejection exits 1, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("openai-responses"),
+        "error must name the wire API: {stderr}"
+    );
+    assert!(
+        !stderr.contains("unknown provider"),
+        "no generic unknown-provider: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// (3) The UPSTREAM RpcClient (pinned dist) drives pi-rust: promptAndWait
 /// returns the event stream (incl. agent_settled), stop() SIGTERMs -> 143.
 /// WP-1008: unix only — on windows the stop kill is a TerminateProcess

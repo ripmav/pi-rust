@@ -43,6 +43,13 @@ impl AnthropicDriver {
         self
     }
 
+    /// The driver's base URL (E5S6 slice b: read by the in-crate dispatch
+    /// table test, which pins it against the catalog snapshot).
+    #[allow(dead_code)]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     /// E5S2: set the active thinking level (shared slot; `None` = off).
     pub fn set_thinking_level(&self, level: Option<&str>) {
         *self.thinking.write().unwrap() = level.map(str::to_string);
