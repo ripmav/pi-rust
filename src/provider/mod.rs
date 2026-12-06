@@ -1293,8 +1293,9 @@ mod family_tests {
 
     /// E5S6 slice a key-missing path: the typed error names the provider
     /// (the new family resolves like the existing one — stored credential
-    /// first, then ambient env; none of the new fifteen has a mapped env
-    /// var, so a bare run is a credential error, not a keyless request).
+    /// first, then ambient env; zai/zai-coding-cn alone among the new
+    /// fifteen has a mapped env var (ZAI_API_KEY), so a bare moonshotai
+    /// run is a credential error, not a keyless request).
     #[test]
     fn e5s6a_missing_key_names_provider() {
         let agent_dir =
