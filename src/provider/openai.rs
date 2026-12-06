@@ -238,6 +238,7 @@ impl OpenAiDriver {
         .map_err(|f| anyhow::anyhow!("{}", f.message("openai")))?;
         let mut text = String::new();
         let mut text_started = false;
+        let mut thinking = String::new(); // E5S2
         let mut usage = crate::model::Usage::default();
         // index -> (id, name, accumulated argument JSON string)
         let mut calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
@@ -287,6 +288,18 @@ impl OpenAiDriver {
                         index: 0,
                         delta: t.to_string(),
                     }); // WP-603: TUI renders tokens as they arrive
+                }
+                // E5S2: reasoning content streams (OpenAI: `reasoning` or
+                // `reasoning_content`, depending on the model family).
+                if let Some(t) = delta
+                    .get("reasoning")
+                    .or_else(|| delta.get("reasoning_content"))
+                    .and_then(Value::as_str)
+                {
+                    thinking.push_str(t);
+                    on_delta(StreamDelta::ThinkingDelta {
+                        delta: t.to_string(),
+                    });
                 }
                 if let Some(items) = delta.get("tool_calls").and_then(Value::as_array) {
                     for c in items {
@@ -371,10 +384,19 @@ impl OpenAiDriver {
                 },
             })
             .collect();
+        // E5S2: close the thinking run (no signature on this wire).
+        if !thinking.is_empty() {
+            on_delta(StreamDelta::ThinkingEnd {
+                content: thinking.clone(),
+                signature: None,
+            });
+        }
         Ok(AssistantTurn {
             text: if text.is_empty() { None } else { Some(text) },
             tool_calls,
             usage,
+            thinking: (!thinking.is_empty()).then(|| thinking.clone()),
+            thinking_signature: None,
         })
     }
 }
@@ -573,5 +595,32 @@ mod tests {
             !lower.contains("authorization"),
             "azure must not send bearer: {recorded}"
         );
+    }
+
+    /// E5S2: `reasoning_content` deltas stream to the thinking block, not
+    /// the answer text.
+    #[tokio::test]
+    async fn e5s2_reasoning_content_streams_to_thinking() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm \"}}]}\n\n",
+            "data: [DONE]\\n\\n",
+        );
+        let base = mock::start_mock(mock::sse_response(sse), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "gpt-5".into());
+        let mut events: Vec<String> = Vec::new();
+        let turn = d
+            .complete(
+                &mock::test_convo(),
+                Box::new(|ev: crate::model::StreamDelta| {
+                    events.push(format!("{ev:?}"));
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.thinking.as_deref(), Some("hmm "));
+        assert_eq!(turn.text, None);
+        assert!(events.iter().any(|e| e.contains("ThinkingDelta")));
+        assert!(events.iter().any(|e| e.contains("ThinkingEnd")));
     }
 }

@@ -33,7 +33,9 @@ pub enum PickerKind {
     Trust,
 }
 
-/// One transcript line. Roles: `user`, `assistant`, `tool`, `system`.
+/// One transcript line. Roles: `user`, `assistant`, `tool`, `system`,
+/// `thinking` (E5S2 — the model's thinking block; rendered per
+/// `TuiApp::hide_thinking`).
 #[derive(Debug, Clone)]
 pub struct Msg {
     pub role: &'static str,
@@ -95,6 +97,9 @@ pub struct TuiApp {
     pub size: (u16, u16),
     pub exit: bool,
     pub last_error: Option<String>,
+    /// E5S2: collapse all thinking blocks into the "Thinking..." label
+    /// (upstream `hideThinkingBlock`; toggled by `app.thinking.toggle`).
+    pub hide_thinking: bool,
 }
 
 /// An `editor` dialog rendered through the editor pane (WP-605).
@@ -497,6 +502,8 @@ impl TuiApp {
             size: (80, 24),
             exit: false,
             last_error: None,
+            // E5S2: upstream default — thinking blocks visible.
+            hide_thinking: false,
         }
     }
 
@@ -1100,6 +1107,20 @@ impl TuiApp {
                     return None;
                 }
             }
+            // ctrl+t: app.thinking.toggle (E5S2, upstream
+            // toggleThinkingBlockVisibility — the status line reports it).
+            if kb.matches(&k, "app.thinking.toggle") {
+                self.hide_thinking = !self.hide_thinking;
+                self.push_command_output(format!(
+                    "Thinking blocks: {}",
+                    if self.hide_thinking {
+                        "hidden"
+                    } else {
+                        "visible"
+                    }
+                ));
+                return None;
+            }
             // ctrl+c: app.clear (dialogs consume their keys earlier).
             if kb.matches(&k, "app.clear") {
                 if let Some(id) = self.editor_session.as_ref().map(|e| e.id.clone()) {
@@ -1242,6 +1263,20 @@ impl TuiApp {
                     Some(m) if m.role == "assistant" => m.text.push_str(text),
                     _ => self.transcript.push(Msg {
                         role: "assistant",
+                        text: text.to_string(),
+                    }),
+                }
+                self.scroll = 0;
+            }
+            Some("thinking_delta") => {
+                // E5S2: append the chunk to the in-flight thinking block
+                // (new block if the turn has not started one — the text
+                // message follows as its own line).
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or_default();
+                match self.transcript.last_mut() {
+                    Some(m) if m.role == "thinking" => m.text.push_str(text),
+                    _ => self.transcript.push(Msg {
+                        role: "thinking",
                         text: text.to_string(),
                     }),
                 }
@@ -1405,10 +1440,19 @@ impl TuiApp {
                     "user" => ("▸ ", self.theme.fg_bold("userMessageText")),
                     "assistant" => ("", Style::default()),
                     "tool" => ("⚙ ", self.theme.fg("toolOutput")),
+                    // E5S2: the thinking block — dimmed theme color;
+                    // hidden mode collapses the run to the label (upstream
+                    // `hiddenThinkingLabel`).
+                    "thinking" => ("⏤ ", self.theme.fg("thinkingText")),
                     _ => ("· ", self.theme.fg("muted")),
                 };
                 let body: Vec<Line> = if matches!(m.role, "user" | "assistant") {
                     markdown::md_lines(&m.text, &self.theme)
+                } else if m.role == "thinking" && self.hide_thinking {
+                    vec![Line::from(Span::styled(
+                        "Thinking...".to_string(),
+                        self.theme.fg("thinkingText"),
+                    ))]
                 } else {
                     m.text.split('\n').map(markdown::plain_line).collect()
                 };
@@ -2319,6 +2363,9 @@ mod tests {
     fn enter() -> TermEvent {
         TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
     }
+    fn ctrl_t() -> TermEvent {
+        key_mod('t', KeyModifiers::CONTROL)
+    }
     fn ctrl_c() -> TermEvent {
         TermEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
     }
@@ -2544,6 +2591,53 @@ mod tests {
 
         app.handle_key(ctrl_d());
         assert!(app.exit);
+    }
+
+    /// E5S2: thinking chunks stream into a collapsible thinking block —
+    /// separate from the answer line, visible by default, collapsed to the
+    /// label by `app.thinking.toggle` (default ctrl+t, upstream
+    /// toggleThinkingBlockVisibility semantics).
+    #[test]
+    fn e5s2_thinking_block_streams_renders_and_collapses() {
+        let mut app = TuiApp::new("m", "/w", "s");
+        app.apply_event(&json!({"kind":"user_input","text":"hi"}));
+        app.apply_event(&json!({"kind":"thinking_delta","turnIndex":0,"text":"Let me "}));
+        app.apply_event(&json!({"kind":"thinking_delta","turnIndex":0,"text":"think."}));
+        app.apply_event(&json!({"kind":"model_delta","turnIndex":0,"text":"answer"}));
+        assert!(
+            app.transcript
+                .iter()
+                .any(|m| m.role == "thinking" && m.text == "Let me think."),
+            "{:?}",
+            app.transcript
+        );
+        assert!(
+            app.transcript
+                .iter()
+                .any(|m| m.role == "assistant" && m.text == "answer"),
+            "{:?}",
+            app.transcript
+        );
+        // visible by default (upstream default)
+        let screen = app.render_string();
+        assert!(screen.contains("Let me think."), "{screen}");
+        assert!(screen.contains("answer"), "{screen}");
+        // ctrl+t (app.thinking.toggle): collapse + status line
+        assert_eq!(app.handle_key(ctrl_t()), None);
+        assert!(app.hide_thinking);
+        let screen = app.render_string();
+        assert!(screen.contains("Thinking..."), "{screen}");
+        assert!(
+            !screen.contains("Let me think."),
+            "hidden thinking leaks: {screen}"
+        );
+        assert!(screen.contains("Thinking blocks: hidden"), "{screen}");
+        // and back
+        assert_eq!(app.handle_key(ctrl_t()), None);
+        assert!(!app.hide_thinking);
+        let screen = app.render_string();
+        assert!(screen.contains("Let me think."), "{screen}");
+        assert!(screen.contains("Thinking blocks: visible"), "{screen}");
     }
 
     #[test]

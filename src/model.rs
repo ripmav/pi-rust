@@ -22,6 +22,12 @@ pub struct AssistantTurn {
     pub tool_calls: Vec<ToolCallSpec>,
     /// Token usage reported by the provider (zero for the fake driver).
     pub usage: Usage,
+    /// E5S2: the streamed thinking/reasoning text (concatenated across
+    /// thinking blocks; `None` when the model did not think).
+    pub thinking: Option<String>,
+    /// E5S2: the signed-thinking signature (Anthropic) — replayed on the
+    /// next request so multi-turn thinking stays valid.
+    pub thinking_signature: Option<String>,
 }
 
 /// Token usage for one model response (provider-reported).
@@ -78,6 +84,16 @@ pub enum StreamDelta {
     /// A tool call finished; `tool_call` is the upstream ToolCall shape
     /// `{id, name, arguments}`.
     ToolCallEnd { index: u32, tool_call: Value },
+    /// E5S2: an increment of the model's thinking/reasoning content
+    /// (streams into the TUI's thinking block; never into the answer text).
+    ThinkingDelta { delta: String },
+    /// E5S2: the thinking run finished; `content` is the full text and
+    /// `signature` the Anthropic signed-thinking signature (when the
+    /// driver carries one).
+    ThinkingEnd {
+        content: String,
+        signature: Option<String>,
+    },
 }
 
 pub trait ModelDriver: Send + Sync {
@@ -135,12 +151,16 @@ impl FakeDriver {
                         text: None,
                         tool_calls: std::mem::take(&mut cur),
                         usage: Usage::default(),
+                        thinking: None,
+                        thinking_signature: None,
                     });
                 }
                 turns.push(AssistantTurn {
                     text: Some(text.to_string()),
                     tool_calls: Vec::new(),
                     usage: Usage::default(),
+                    thinking: None,
+                    thinking_signature: None,
                 });
             } else {
                 bail!("model_script step must be {{\"text\": \"...\"}} or {{\"tool_call\": {{\"name\", \"input\"}}}}");
@@ -151,6 +171,8 @@ impl FakeDriver {
                 text: None,
                 tool_calls: cur,
                 usage: Usage::default(),
+                thinking: None,
+                thinking_signature: None,
             });
         }
         Ok(Self {
@@ -200,6 +222,8 @@ impl ModelDriver for FakeDriver {
                     text: Some(text),
                     tool_calls: Vec::new(),
                     usage: Usage::default(),
+                    thinking: None,
+                    thinking_signature: None,
                 });
             }
             if let Some(t) = self.turns.lock().unwrap().pop_front() {
@@ -228,6 +252,8 @@ impl ModelDriver for FakeDriver {
                     text: Some(reply),
                     tool_calls: Vec::new(),
                     usage: Usage::default(),
+                    thinking: None,
+                    thinking_signature: None,
                 });
             }
             anyhow::bail!("model script exhausted before the run could finish")

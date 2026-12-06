@@ -149,13 +149,42 @@ where
                                                 app.session = id;
                                                 let mut transcript = Vec::new();
                                                 for m in msgs {
-                                                    let text = crate::session::extract_text(&m);
                                                     let role: &'static str =
                                                         match m.get("role").and_then(Value::as_str) {
                                                             Some("assistant") => "assistant",
                                                             _ => "user",
                                                         };
-                                                    transcript.push(super::Msg { role, text });
+                                                    // E5S2: the assistant's
+                                                    // thinking block renders
+                                                    // as its own (collapsible)
+                                                    // line before the answer.
+                                                    if role == "assistant" {
+                                                        if let Some(blocks) =
+                                                            m.get("content").and_then(Value::as_array)
+                                                        {
+                                                            for b in blocks {
+                                                                if b
+                                                                    .get("type")
+                                                                    .and_then(Value::as_str)
+                                                                    == Some("thinking")
+                                                                {
+                                                                    if let Some(t) =
+                                                                        b.get("thinking")
+                                                                            .and_then(Value::as_str)
+                                                                    {
+                                                                        transcript.push(super::Msg {
+                                                                            role: "thinking",
+                                                                            text: t.to_string(),
+                                                                        });
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    transcript.push(super::Msg {
+                                                        role,
+                                                        text: crate::session::extract_text(&m),
+                                                    });
                                                 }
                                                 app.transcript = transcript;
                                                 app.scroll = 0;

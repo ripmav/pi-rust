@@ -302,6 +302,7 @@ impl BedrockDriver {
         .map_err(|f| anyhow::anyhow!("{}", f.message("bedrock")))?;
         let mut text = String::new();
         let mut text_started = false;
+        let mut thinking = String::new(); // E5S2: REASONING content
         let mut usage = Usage::default();
         let mut stop_reason: Option<String> = None;
         // toolUseId -> (name, accumulated input JSON string)
@@ -362,6 +363,17 @@ impl BedrockDriver {
                     }
                     "contentBlockDelta" => {
                         let delta = v.pointer("/contentBlockDelta/delta");
+                        // E5S2: Bedrock reasoning deltas (Claude thinking
+                        // summaries, gpt-* reasoning content).
+                        if let Some(t) = delta
+                            .and_then(|d| d.get("reasoningContent"))
+                            .and_then(Value::as_str)
+                        {
+                            thinking.push_str(t);
+                            on_delta(StreamDelta::ThinkingDelta {
+                                delta: t.to_string(),
+                            });
+                        }
                         if let Some(t) = delta.and_then(|d| d.get("text")).and_then(Value::as_str) {
                             if !text_started {
                                 text_started = true;
@@ -458,10 +470,19 @@ impl BedrockDriver {
                 tool_call: json!({"id":tc.id,"name":tc.name,"arguments":tc.input.clone()}),
             });
         }
+        // E5S2: close the thinking run (no signature on this wire in v0).
+        if !thinking.is_empty() {
+            on_delta(StreamDelta::ThinkingEnd {
+                content: thinking.clone(),
+                signature: None,
+            });
+        }
         Ok(AssistantTurn {
             text: if text.is_empty() { None } else { Some(text) },
             tool_calls,
             usage,
+            thinking: (!thinking.is_empty()).then(|| thinking.clone()),
+            thinking_signature: None,
         })
     }
 }
