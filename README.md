@@ -496,8 +496,12 @@ Wired in v0: `/theme <name>` (WP-607), `/thinking <level>` (E5S2 — the
 level reaches the provider wire), `/model <provider/model>` (argument)
 and `/model` (picker, WP-609), `/resume` (session picker, WP-609),
 `/compact [instructions]` (E5S5 slice 1 — runs the existing compaction
-path on demand, outcome in the transcript),
-`/session` and `/hotkeys` (local info), `/quit`, and every prompt template + extension
+path on demand, outcome in the transcript), the in-session lifecycle
+(E5S5 slice 2: `/new`, `/name <name>` — rename, `/fork` — fork from a
+user message, `/clone`, `/tree` — branch navigation, also double-Esc
+with an empty editor — and `/session` — the upstream
+`get_session_stats` info block), `/hotkeys` (local info), `/quit`, and
+every prompt template + extension
 command (the bridge `command` path, M1). The remaining built-ins report
 `not supported in v0`. Thinking/reasoning content streams into the TUI as
 a dimmed thinking block (E5S2); `ctrl+t` (`app.thinking.toggle`) collapses
@@ -573,8 +577,10 @@ deviations from upstream: `odd/tasks/m8-ecosystem.md` L2.
 (the pinned upstream `modes/rpc` wire contract, verified line-for-line by a
 live protocol diff against the upstream CLI,
 `tests/fixtures/rpc-diff.mjs`). v0 commands: `prompt` (with
-`streamingBehavior: steer|followUp` queueing while a run is active); every
-other command type answers
+`streamingBehavior: steer|followUp` queueing while a run is active) and
+the session lifecycle (E5S5 slice 2: `new_session`, `set_session_name`,
+`fork`, `clone`, `get_tree`, `get_fork_messages`, `get_session_stats` —
+upstream request/response shapes); every other command type answers
 `{success:false, error:"Unknown command: <type>"}` until a later WP adds it.
 The event stream carries the full upstream `AgentEvent` set: `agent_start`,
 `turn_start/end`, `message_start/end` for system/user/assistant/toolResult

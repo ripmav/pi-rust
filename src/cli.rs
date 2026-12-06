@@ -1718,7 +1718,11 @@ pub async fn run() -> Result<i32> {
             {
                 let resume_session = session.clone();
                 let resume_ctx = ctx.clone();
-                move |path: &str| -> Result<(String, Vec<serde_json::Value>), String> {
+                move |path: &str| -> Result<(
+                    String,
+                    Option<String>,
+                    Vec<serde_json::Value>,
+                ), String> {
                     // WP-609: resume the selected file in place (the core
                     // keeps the same Arc<Session>; the identity/file
                     // swap is inside Session::resume_from) and snapshot
@@ -1732,18 +1736,16 @@ pub async fn run() -> Result<i32> {
                     // filter, or a faulted extension's set left in
                     // flight) does not leak into the resumed session.
                     crate::agent::reset_active_tools(&resume_ctx);
+                    // E5S5 slice 2: reset the cumulative usage/cost (the
+                    // bar + final usage event are per-session) and emit
+                    // the zeroed bar update.
+                    *resume_ctx.usage_total.lock().unwrap() = crate::model::Usage::default();
+                    *resume_ctx.cost_total.lock().unwrap() = 0.0;
+                    crate::agent::emit_usage_event(&resume_ctx);
                     let id = resume_session.id.lock().unwrap().clone();
-                    let msgs = resume_session
-                        .transcript()
-                        .into_iter()
-                        .filter(|m| {
-                            matches!(
-                                m.get("role").and_then(serde_json::Value::as_str),
-                                Some("user") | Some("assistant")
-                            )
-                        })
-                        .collect();
-                    Ok((id, msgs))
+                    let name = resume_session.name();
+                    let msgs = crate::agent::session_display_msgs(&resume_session);
+                    Ok((id, name, msgs))
                 }
             },
             move || {
@@ -1760,6 +1762,77 @@ pub async fn run() -> Result<i32> {
             },
             move |instructions: Option<String>| {
                 let _ = compact_tx.send(crate::agent::Item::Compact(instructions));
+            },
+            {
+                // E5S5 slice 2: the session lifecycle bundle (upstream
+                // runtime-host operations on the core's session handle).
+                let c_new = ctx.clone();
+                let c_name = ctx.clone();
+                let c_clone = ctx.clone();
+                let c_forkm = ctx.clone();
+                let c_fork = ctx.clone();
+                let c_tree = ctx.clone();
+                let c_nav = ctx.clone();
+                let c_info = ctx.clone();
+                crate::tui::SessionCmds {
+                    new: Box::new(move || crate::agent::session_new_apply(&c_new)),
+                    name: Box::new(move |args: &str| -> (String, Option<String>) {
+                        if args.trim().is_empty() {
+                            // Upstream: bare /name shows the current name
+                            // (or the usage line when none is set).
+                            match c_name.session.name().filter(|n| !n.is_empty()) {
+                                Some(n) => (format!("Session name: {n}"), c_name.session.name()),
+                                None => ("Usage: /name <name>".to_string(), None),
+                            }
+                        } else {
+                            match crate::agent::session_set_name_apply(&c_name, args) {
+                                Ok(stored) => {
+                                    let line = if stored == args.trim() {
+                                        format!("Session name set: {stored}")
+                                    } else {
+                                        // Upstream warns about the
+                                        // appendSessionInfo normalization.
+                                        format!(
+                                            "Session name set: {stored} (normalized from \"{args}\")"
+                                        )
+                                    };
+                                    (line, Some(stored))
+                                }
+                                Err(e) => (format!("✗ {e}"), c_name.session.name()),
+                            }
+                        }
+                    }),
+                    clone: Box::new(move || {
+                        let id = crate::agent::session_clone_apply(&c_clone)?;
+                        Ok((id, crate::agent::session_display_msgs(&c_clone.session)))
+                    }),
+                    fork_messages: Box::new(move || {
+                        crate::agent::session_fork_messages(&c_forkm)
+                            .into_iter()
+                            .map(|m| {
+                                let id = m["entryId"].as_str().unwrap_or_default().to_string();
+                                let text = m["text"].as_str().unwrap_or_default();
+                                let mut short: String = text.chars().take(80).collect();
+                                if text.chars().count() > 80 {
+                                    short.push('…');
+                                }
+                                (id, short)
+                            })
+                            .collect()
+                    }),
+                    fork: Box::new(move |entry_id: String| {
+                        crate::agent::session_fork_apply(&c_fork, &entry_id)
+                    }),
+                    tree: Box::new(move || {
+                        let tree = c_tree.session.tree();
+                        let leaf = c_tree.session.leaf_id();
+                        crate::session::tree_rows_marked(&tree, leaf.as_deref())
+                    }),
+                    navigate: Box::new(move |entry_id: String| {
+                        crate::agent::session_navigate_apply(&c_nav, &entry_id)
+                    }),
+                    session_info: Box::new(move || crate::agent::session_info_text(&c_info)),
+                }
             },
         )
         .await;
@@ -2011,6 +2084,61 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                     }));
             }
         }
+        // E5S5 slice 2: the session commands (upstream RPC names/shape;
+        // v0: the extension cancellation events (session_before_switch /
+        // session_before_fork) are not wired — cancelled is always false).
+        "new_session" => {
+            if v.get("parentSession").is_some() {
+                crate::corelog::line(
+                    "[core] rpc: `new_session.parentSession` is accepted but ignored in v0",
+                );
+            }
+            match crate::agent::session_new_apply(ctx) {
+                Ok(id) => {
+                    crate::corelog::line(&format!("[core] rpc: new session {id}"));
+                    respond(true, Some(json!({"cancelled": false})), None)
+                }
+                Err(e) => respond(false, None, Some(e)),
+            }
+        }
+        "set_session_name" => match v.get("name").and_then(Value::as_str) {
+            Some(name) => match crate::agent::session_set_name_apply(ctx, name) {
+                Ok(stored) => {
+                    crate::corelog::line(&format!("[core] rpc: session name {stored:?}"));
+                    respond(true, None, None)
+                }
+                Err(e) => respond(false, None, Some(e)),
+            },
+            None => respond(false, None, Some("Session name cannot be empty".into())),
+        },
+        "fork" => match v.get("entryId").and_then(Value::as_str) {
+            Some(entry_id) => match crate::agent::session_fork_apply(ctx, entry_id) {
+                Ok((id, text, _msgs)) => {
+                    crate::corelog::line(&format!("[core] rpc: forked into session {id}"));
+                    respond(true, Some(json!({"text": text, "cancelled": false})), None)
+                }
+                Err(e) => respond(false, None, Some(e)),
+            },
+            None => respond(false, None, Some("Invalid entry ID for forking".into())),
+        },
+        "clone" => match crate::agent::session_clone_apply(ctx) {
+            Ok(id) => {
+                crate::corelog::line(&format!("[core] rpc: cloned into session {id}"));
+                respond(true, Some(json!({"cancelled": false})), None)
+            }
+            Err(e) => respond(false, None, Some(e)),
+        },
+        "get_tree" => respond(
+            true,
+            Some(json!({"tree": ctx.session.tree(), "leafId": ctx.session.leaf_id()})),
+            None,
+        ),
+        "get_fork_messages" => respond(
+            true,
+            Some(json!({"messages": crate::agent::session_fork_messages(ctx)})),
+            None,
+        ),
+        "get_session_stats" => respond(true, Some(crate::agent::session_stats_json(ctx)), None),
         _ => respond(false, None, Some(format!("Unknown command: {command}"))),
     }
 }

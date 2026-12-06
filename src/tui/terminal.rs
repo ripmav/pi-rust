@@ -41,8 +41,9 @@ use tokio::sync::mpsc;
 /// - `on_compact`: E5S5 slice 1 — `/compact [instructions]` sends the
 ///   `Item::Compact` to the core's agent loop (the outcome arrives as a
 ///   TUI `system` event).
-// Nine wire/callback parameters: each maps to one TUI responsibility
-// (events, ui, submit, dialog, theme dir, request, resume, exit).
+// Ten wire/callback parameters: each maps to one TUI responsibility
+// (events, ui, submit, dialog, theme dir, request, resume, exit, pane,
+// compact) plus the E5S5 session-lifecycle bundle (`cmds`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run<F, G, H, I, J, K, L>(
     app: &mut super::TuiApp,
@@ -57,13 +58,14 @@ pub async fn run<F, G, H, I, J, K, L>(
     mut on_exit: G,
     mut on_pane_key: K,
     mut on_compact: L,
+    mut cmds: super::SessionCmds,
 ) -> anyhow::Result<()>
 where
     F: FnMut(&str) + Send,
     G: FnMut() + Send,
     H: FnMut(super::dialog::DialogOutcome) + Send,
     I: FnMut(String, Value, &str, Value) + Send,
-    J: FnMut(&str) -> Result<(String, Vec<Value>), String> + Send,
+    J: FnMut(&str) -> Result<(String, Option<String>, Vec<Value>), String> + Send,
     // WP-1006: a key for the open custom pane — fire-and-forget over the
     // bridge (the sidecar's component decides when the pane closes).
     K: FnMut(Value) + Send,
@@ -154,48 +156,15 @@ where
                                     }
                                     (super::PickerKind::Session, super::picker::PickerOutcome::Selected { value, .. }) => {
                                         match on_resume(&value) {
-                                            Ok((id, msgs)) => {
+                                            Ok((id, name, msgs)) => {
                                                 app.session = id;
-                                                let mut transcript = Vec::new();
-                                                for m in msgs {
-                                                    let role: &'static str =
-                                                        match m.get("role").and_then(Value::as_str) {
-                                                            Some("assistant") => "assistant",
-                                                            _ => "user",
-                                                        };
-                                                    // E5S2: the assistant's
-                                                    // thinking block renders
-                                                    // as its own (collapsible)
-                                                    // line before the answer.
-                                                    if role == "assistant" {
-                                                        if let Some(blocks) =
-                                                            m.get("content").and_then(Value::as_array)
-                                                        {
-                                                            for b in blocks {
-                                                                if b
-                                                                    .get("type")
-                                                                    .and_then(Value::as_str)
-                                                                    == Some("thinking")
-                                                                {
-                                                                    if let Some(t) =
-                                                                        b.get("thinking")
-                                                                            .and_then(Value::as_str)
-                                                                    {
-                                                                        transcript.push(super::Msg {
-                                                                            role: "thinking",
-                                                                            text: t.to_string(),
-                                                                        });
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    transcript.push(super::Msg {
-                                                        role,
-                                                        text: crate::session::extract_text(&m),
-                                                    });
-                                                }
-                                                app.transcript = transcript;
+                                                // E5S5 slice 2: the resumed
+                                                // session's own name (or none)
+                                                // replaces the old one in the
+                                                // status bar.
+                                                app.session_name = name;
+                                                app.transcript =
+                                                    transcript_from_msgs(&msgs);
                                                 app.scroll = 0;
                                                 // WP-706: upstream
                                                 // resetExtensionUI on session
@@ -206,6 +175,68 @@ where
                                             Err(e) => {
                                                 crate::corelog::line(&format!("[core] resume: {e}"));
                                                 app.last_error = Some(format!("resume: {e}"));
+                                            }
+                                        }
+                                    }
+                                    (super::PickerKind::Fork, super::picker::PickerOutcome::Selected { value, .. }) => {
+                                        // E5S5 slice 2: the fork landed in a
+                                        // sibling session; the forked message's
+                                        // text re-arms the editor (upstream
+                                        // selectedText) for the re-prompt.
+                                        match (cmds.fork)(value.clone()) {
+                                            Ok((id, text, msgs)) => {
+                                                app.session = id;
+                                                app.session_name = None;
+                                                // The fork keeps the path
+                                                // up to the fork point —
+                                                // re-render it (empty for a
+                                                // fork before the first
+                                                // user message).
+                                                app.transcript =
+                                                    transcript_from_msgs(&msgs);
+                                                app.scroll = 0;
+                                                app.usage = super::UsageStats::default();
+                                                app.clear_extension_chrome();
+                                                app.input = text.clone();
+                                                app.cursor = (
+                                                    text.matches('\n').count(),
+                                                    text.rsplit('\n')
+                                                        .next()
+                                                        .map(|l| l.chars().count())
+                                                        .unwrap_or(0),
+                                                );
+                                                app.push_command_output("Forked to new session".into());
+                                            }
+                                            Err(e) => {
+                                                crate::corelog::line(&format!("[core] /fork: {e}"));
+                                                app.last_error = Some(format!("fork: {e}"));
+                                            }
+                                        }
+                                    }
+                                    (super::PickerKind::Tree, super::picker::PickerOutcome::Selected { value, display, .. }) => {
+                                        // E5S5 slice 2: navigation — the leaf
+                                        // moves to the entry (the next append
+                                        // branches from it); the transcript
+                                        // re-renders to the new path.
+                                        // Selecting the current leaf is the
+                                        // upstream no-op ("Already at this
+                                        // point"; the row carries the `●`
+                                        // marker).
+                                        if display.starts_with("●") {
+                                            app.push_command_output("Already at this point".into());
+                                        } else {
+                                            match (cmds.navigate)(value.clone()) {
+                                                Ok((id, msgs)) => {
+                                                    app.session = id;
+                                                    app.transcript =
+                                                        transcript_from_msgs(&msgs);
+                                                    app.scroll = 0;
+                                                    app.push_command_output("Navigated to selected point".into());
+                                                }
+                                                Err(e) => {
+                                                    crate::corelog::line(&format!("[core] tree: {e}"));
+                                                    app.last_error = Some(format!("navigate: {e}"));
+                                                }
                                             }
                                         }
                                     }
@@ -283,6 +314,112 @@ where
                                 // system line, no bridge round trip).
                                 super::TuiAction::Compact(instructions) => {
                                     on_compact(instructions);
+                                }
+                                // E5S5 slice 2: /new — a sibling session file;
+                                // the core identity + transcript reset in place
+                                // (upstream "✓ New session started").
+                                super::TuiAction::NewSession => match (cmds.new)() {
+                                    Ok(id) => {
+                                        app.session = id;
+                                        app.session_name = None;
+                                        app.transcript.clear();
+                                        app.scroll = 0;
+                                        // The core re-emits zeroed usage on
+                                        // the event channel; the local reset
+                                        // avoids the old session's bar for a frame.
+                                        app.usage = super::UsageStats::default();
+                                        app.clear_extension_chrome();
+                                        app.push_command_output("✓ New session started".into());
+                                    }
+                                    Err(e) => {
+                                        crate::corelog::line(&format!("[core] /new: {e}"));
+                                        app.last_error = Some(format!("new session: {e}"));
+                                    }
+                                },
+                                // E5S5 slice 2: /name — the transcript line comes
+                                // back from the core (set / show current / usage).
+                                super::TuiAction::SetName(args) => {
+                                    let (line, name) = (cmds.name)(&args);
+                                    app.session_name = name;
+                                    if line.starts_with('✗') {
+                                        app.last_error = Some(line);
+                                    } else {
+                                        app.push_command_output(line);
+                                    }
+                                }
+                                // E5S5 slice 2: /clone — whole-copy sibling session
+                                // at the current position (upstream status line).
+                                super::TuiAction::CloneSession => match (cmds.clone)() {
+                                    Ok((id, msgs)) => {
+                                        app.session = id;
+                                        app.transcript =
+                                            transcript_from_msgs(&msgs);
+                                        app.scroll = 0;
+                                        app.usage = super::UsageStats::default();
+                                        app.push_command_output("Cloned to new session".into());
+                                    }
+                                    Err(e) => {
+                                        crate::corelog::line(&format!("[core] /clone: {e}"));
+                                        app.last_error = Some(format!("clone: {e}"));
+                                    }
+                                }
+                                // E5S5 slice 2: /fork — the user-message selector
+                                // (upstream showUserMessageSelector).
+                                super::TuiAction::ForkSession => {
+                                    let rows = (cmds.fork_messages)();
+                                    if rows.is_empty() {
+                                        app.last_error =
+                                            Some("no user messages to fork yet".into());
+                                    } else {
+                                        app.picker_kind = super::PickerKind::Fork;
+                                        app.picker = Some(super::picker::Picker::new(
+                                            "Fork from user message",
+                                            rows
+                                                .into_iter()
+                                                .map(|(value, display)| {
+                                                    super::picker::PickerItem {
+                                                        display,
+                                                        value,
+                                                    }
+                                                })
+                                                .collect(),
+                                        ));
+                                    }
+                                }
+                                // E5S5 slice 2: /tree + double-Esc — the tree
+                                // view (upstream TreeSelectorComponent; v0:
+                                // selection navigates, no summarization/labels).
+                                super::TuiAction::OpenTree => {
+                                    if app.pending {
+                                        // Upstream: navigation waits for the
+                                        // response to finish.
+                                        app.last_error = Some(
+                                            "wait for the current response to finish before navigating the session tree".into(),
+                                        );
+                                    } else {
+                                        let rows = (cmds.tree)();
+                                        if rows.is_empty() {
+                                            app.push_command_output("No entries in session".into());
+                                        } else {
+                                            app.picker_kind = super::PickerKind::Tree;
+                                            app.picker = Some(super::picker::Picker::new(
+                                                "Session tree (enter navigates)",
+                                                rows
+                                                    .into_iter()
+                                                    .map(|(value, display)| {
+                                                        super::picker::PickerItem {
+                                                            display,
+                                                            value,
+                                                        }
+                                                    })
+                                                    .collect(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                // E5S5 slice 2: /session — the info + stats block.
+                                super::TuiAction::SessionInfo => {
+                                    app.push_command_output((cmds.session_info)());
                                 }
                                 super::TuiAction::OpenSessionsPicker => {
                                     // WP-609: the session list (shared with
@@ -559,6 +696,41 @@ pub fn run_trust_prompt(
     let _ = terminal::disable_raw_mode();
     let _ = reader.join();
     result
+}
+
+/// E5S5 slice 2: build the TUI transcript from display messages (the
+/// WP-609 resume render, shared by the resume/fork/clone/tree flows):
+/// user + assistant lines, the assistant's thinking block as its own
+/// (collapsible) line before the answer.
+fn transcript_from_msgs(msgs: &[Value]) -> Vec<super::Msg> {
+    let mut transcript = Vec::new();
+    for m in msgs {
+        let role: &'static str = match m.get("role").and_then(Value::as_str) {
+            Some("assistant") => "assistant",
+            _ => "user",
+        };
+        // E5S2: the assistant's thinking block renders as its own
+        // (collapsible) line before the answer.
+        if role == "assistant" {
+            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("thinking") {
+                        if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                            transcript.push(super::Msg {
+                                role: "thinking",
+                                text: t.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        transcript.push(super::Msg {
+            role,
+            text: crate::session::extract_text(m),
+        });
+    }
+    transcript
 }
 
 #[cfg(test)]

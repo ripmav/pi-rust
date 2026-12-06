@@ -2159,6 +2159,251 @@ fn apply_compact_instructions(
     p
 }
 
+// =====================================================================
+// E5S5 slice 2 (navigation): the session commands shared by the TUI and
+// the `--mode rpc` loop — the upstream runtime-host operations
+// (newSession / fork / clone / branch / setSessionName / getSessionStats)
+// on pi-rust's v3 tree. Each swaps the core's session in place
+// (`Session::resume_from`, the WP-609 seam) and reports the new identity
+// so the TUI can re-render.
+// =====================================================================
+
+/// The transcript the TUI re-renders after an in-process session swap:
+/// user + assistant messages of the projected transcript (the WP-609
+/// resume filter).
+pub(crate) fn session_display_msgs(session: &crate::session::Session) -> Vec<Value> {
+    session
+        .transcript()
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("user") | Some("assistant")
+            )
+        })
+        .collect()
+}
+
+/// The E5S20 status-bar usage event (per-turn shape). Re-emitted after a
+/// session swap so the bar reflects the NEW session's totals.
+pub(crate) fn emit_usage_event(ctx: &Core) {
+    let u = *ctx.usage_total.lock().unwrap();
+    let (tokens, window) = context_usage(ctx);
+    ctx.log.emit_tui(json!({
+        "kind": "usage",
+        "input": u.input,
+        "output": u.output,
+        "cacheRead": u.cache_read,
+        "cacheWrite": u.cache_write,
+        "cost": *ctx.cost_total.lock().unwrap(),
+        "cacheHit": Value::Null,
+        "ctxTokens": tokens,
+        "ctxWindow": window,
+    }));
+}
+
+/// After a session swap: the previous session's tool override must not
+/// leak in, and the cumulative usage/cost belongs to the old session
+/// (the status bar + final usage event are per-session, upstream
+/// getSessionStats semantics).
+fn post_session_swap(ctx: &Core) {
+    reset_active_tools(ctx);
+    *ctx.usage_total.lock().unwrap() = crate::model::Usage::default();
+    *ctx.cost_total.lock().unwrap() = 0.0;
+    emit_usage_event(ctx);
+}
+
+/// Upstream `newSession` (the `/new` + RPC `new_session` half): a NEW
+/// session file next to the current one (same dir, same cwd — v0: the
+/// sessionDir IS the current file's directory; an explicit
+/// `--session-file` path lands its sibling there). The model, thinking
+/// level and settings are live runtime state and carry over (upstream
+/// newSession re-creates the runtime against the same settings). The
+/// `parentSession` header field stays unset (upstream: only explicit
+/// `newSession({parentSession})` sets it — the RPC field is accepted and
+/// ignored in v0). Returns the new session id.
+pub(crate) fn session_new_apply(ctx: &Core) -> Result<String, String> {
+    let cwd = ctx.session.cwd.lock().unwrap().clone();
+    let path = ctx.session.path();
+    let dir = path
+        .parent()
+        .ok_or_else(|| "session file has no parent dir".to_string())?;
+    let ts = crate::session::now_iso().replace(':', "-");
+    let new_path = dir.join(format!("{ts}_{}.jsonl", uuid::Uuid::new_v4()));
+    crate::session::Session::create(new_path.clone(), &cwd).map_err(|e| e.to_string())?;
+    ctx.session
+        .resume_from(&new_path)
+        .map_err(|e| e.to_string())?;
+    post_session_swap(ctx);
+    Ok(ctx.session.id())
+}
+
+/// Upstream `runtimeHost.fork(entryId)` (the `/fork` + RPC `fork` half):
+/// the entry must be a USER message; the new session file holds the
+/// active path up to the entry's PARENT (forking BEFORE the message),
+/// and the entry's text is returned so the UI can re-arm it in the
+/// editor (upstream `selectedText`). Returns (new session id, text,
+/// display messages of the forked path).
+pub(crate) fn session_fork_apply(
+    ctx: &Core,
+    entry_id: &str,
+) -> Result<(String, String, Vec<Value>), String> {
+    let entries = ctx.session.entries();
+    let entry = entries
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some(entry_id))
+        .ok_or_else(|| "Invalid entry ID for forking".to_string())?;
+    if entry.get("type").and_then(Value::as_str) != Some("message")
+        || entry["message"].get("role").and_then(Value::as_str) != Some("user")
+    {
+        return Err("Invalid entry ID for forking".into());
+    }
+    let text = crate::session::extract_text(&entry["message"]);
+    let parent = entry
+        .get("parentId")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty());
+    let new_path = ctx
+        .session
+        .branched_session(parent)
+        .map_err(|e| e.to_string())?;
+    ctx.session
+        .resume_from(&new_path)
+        .map_err(|e| e.to_string())?;
+    post_session_swap(ctx);
+    Ok((ctx.session.id(), text, session_display_msgs(&ctx.session)))
+}
+
+/// Upstream `runtimeHost.fork(leafId, {position: "at"})` (the `/clone` +
+/// RPC `clone` half): a whole-copy sibling session at the current
+/// position. Returns the new session id.
+pub(crate) fn session_clone_apply(ctx: &Core) -> Result<String, String> {
+    // Upstream: no leaf yet → the typed error, not an empty clone.
+    if ctx.session.leaf_id().is_none() {
+        return Err("Cannot clone session: no current entry selected".into());
+    }
+    let new_path = ctx.session.cloned_session().map_err(|e| e.to_string())?;
+    ctx.session
+        .resume_from(&new_path)
+        .map_err(|e| e.to_string())?;
+    post_session_swap(ctx);
+    Ok(ctx.session.id())
+}
+
+/// Upstream `navigateTree(entryId, {summarize: false})` (the `/tree`
+/// navigation half — v0: no branch summarization, no labels): move the
+/// leaf to the entry (the next append branches from it) and re-project
+/// the transcript. Returns (new session id, display messages).
+pub(crate) fn session_navigate_apply(
+    ctx: &Core,
+    entry_id: &str,
+) -> Result<(String, Vec<Value>), String> {
+    ctx.session.branch_to(entry_id).map_err(|e| e.to_string())?;
+    Ok((ctx.session.id(), session_display_msgs(&ctx.session)))
+}
+
+/// Upstream `setSessionName` (the `/name` + RPC `set_session_name`
+/// half): sanitized + persisted as a `session_info` entry (upstream
+/// `appendSessionInfo`: newline runs → single space, trim); the
+/// `session_info_changed` fan-out keeps the extension contract (the
+/// sidecar/core-ext paths emit the same event). Returns the stored name.
+pub(crate) fn session_set_name_apply(ctx: &Core, name: &str) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("Session name cannot be empty".into());
+    }
+    ctx.session.set_name(Some(name.to_string()));
+    let stored = ctx.session.name().unwrap_or_default();
+    if ctx.rt.any_subscribed("session_info_changed") {
+        ctx.rt
+            .fan_out(json!({"type":"session_info_changed","event":{"type":"session_info_changed","name":stored}}));
+    }
+    Ok(stored)
+}
+
+/// The user messages available for forking (upstream
+/// `getUserMessagesForForking` / RPC `get_fork_messages`): every user
+/// message entry with non-empty text, in append order.
+pub(crate) fn session_fork_messages(ctx: &Core) -> Vec<Value> {
+    ctx.session
+        .entries()
+        .iter()
+        .filter(|e| {
+            e.get("type").and_then(Value::as_str) == Some("message")
+                && e["message"].get("role").and_then(Value::as_str) == Some("user")
+        })
+        .filter_map(|e| {
+            let text = crate::session::extract_text(&e["message"]);
+            (!text.is_empty()).then(
+                || json!({"entryId": e.get("id").cloned().unwrap_or(Value::Null), "text": text}),
+            )
+        })
+        .collect()
+}
+
+/// The upstream `get_session_stats` shape (RPC `get_session_stats` + the
+/// `/session` info block): identity + the full-entry counts/tokens/cost
+/// (session.rs scan) + the current contextUsage (omitted without a
+/// context window — upstream omits it for window-less models).
+pub(crate) fn session_stats_json(ctx: &Core) -> Value {
+    let s = crate::session::entry_stats(&ctx.session.entries());
+    let total = s.input + s.output + s.cache_read + s.cache_write;
+    let mut v = json!({
+        "sessionFile": ctx.session.path().to_string_lossy(),
+        "sessionId": ctx.session.id(),
+        "userMessages": s.user_messages,
+        "assistantMessages": s.assistant_messages,
+        "toolCalls": s.tool_calls,
+        "toolResults": s.tool_results,
+        "totalMessages": s.total_messages,
+        "tokens": {"input": s.input, "output": s.output, "cacheRead": s.cache_read, "cacheWrite": s.cache_write, "total": total},
+        "cost": s.cost,
+    });
+    let (tokens, window) = context_usage(ctx);
+    if let Some(w) = window {
+        let pct = (tokens as f64 / w as f64 * 100.0).round();
+        v["contextUsage"] = json!({"tokens": tokens, "contextWindow": w, "percent": pct});
+    }
+    v
+}
+
+/// The `/session` transcript text (upstream `handleSessionCommand` layout,
+/// v0: no per-model cost breakdown / cache-waste extras).
+pub(crate) fn session_info_text(ctx: &Core) -> String {
+    let stats = session_stats_json(ctx);
+    let t = &stats["tokens"];
+    let mut out = String::from("Session Info\n\n");
+    if let Some(n) = ctx.session.name().filter(|n| !n.is_empty()) {
+        out.push_str(&format!("Name: {n}\n"));
+    }
+    out.push_str(&format!(
+        "File: {}\nID: {}\n\nMessages\n",
+        stats["sessionFile"], stats["sessionId"]
+    ));
+    out.push_str(&format!(
+        "Total: {}\nUser: {}\nAssistant: {}\nTools: {} calls, {} results\n\nTokens\n",
+        stats["totalMessages"],
+        stats["userMessages"],
+        stats["assistantMessages"],
+        stats["toolCalls"],
+        stats["toolResults"],
+    ));
+    out.push_str(&format!(
+        "Input: {}\nOutput: {}\nCacheRead: {}\nCacheWrite: {}\nTotal: {}\n\n",
+        t["input"], t["output"], t["cacheRead"], t["cacheWrite"], t["total"],
+    ));
+    out.push_str(&format!(
+        "Cost: ${:.4}\n",
+        stats["cost"].as_f64().unwrap_or(0.0)
+    ));
+    if let Some(cu) = stats.get("contextUsage") {
+        out.push_str(&format!(
+            "Context: {}/{} ({}%)\n",
+            cu["tokens"], cu["contextWindow"], cu["percent"]
+        ));
+    }
+    out
+}
+
 async fn run_compaction(
     ctx: &Core,
     fake_driver: Option<&dyn ModelDriver>,

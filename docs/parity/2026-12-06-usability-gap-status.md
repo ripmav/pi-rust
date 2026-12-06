@@ -18,7 +18,7 @@
 | P0-2 System-Prompt + Kontext-Discovery | E5S1 | ✅ done (Audit-Zeile veraltet, s. Anhang) | #219 |
 | P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | ✅ **done** (24/24 — alle 43/43 Catalog-Provider erreichbar; E5S6-Stack PRs #229, #231, #232) | #229, #231, #232 |
 | P1-1 Tools 4/8 + Tool-Selection | E5S4 | ✅ done | #220 |
-| P1-2 In-Session-Verwaltung + Output | E5S5 | 🟡 **partial** (nur `/compact`-Slice) | #226 |
+| P1-2 In-Session-Verwaltung + Output | E5S5 | 🟡 **partial** (`/compact` + Navigation/Slices: `/new`, `/tree`+double-Esc, `/fork`, `/clone`, `/name`, `/session`-Stats, RPC-Session-Commands; `/import`/`/export`/`/share`/`/bug` offen) | #226 |
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
 | P1-4 CLI-Fläche dünn | E5S12 | ❌ nicht angefangen | — |
 | P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ❌ nicht angefangen | — |
@@ -45,30 +45,64 @@ angebrochen.
 
 ### P1-2 — In-Session-Session-Management + Session-Output (E5S5) — **partial**
 
-**Fertig (Slice, PR #226):** `/compact [instructions]` im TUI führt die
+**Fertig (Slice 1, PR #226):** `/compact [instructions]` im TUI führt die
 bestehende Compaction-Pfad on-demand aus (`compact_on_demand`,
 `src/agent.rs:2071`; `reason`-Feld auf dem `CompactionEntry`; Outcome im
 Transcript inkl. Fehlerbericht `compact: failed — {reason}`); im `/`-Menü wired
 (`src/tui/commands.rs:107`, Dispatch `src/tui/mod.rs:538-549`).
+
+**Fertig (Slice 2, 2026-12-06):** die in-session Lifecycle-Commands nach
+Upstream-Semantik (pin 64a15f4):
+
+- `/new` — neue Schwestern-Session (gleiche Datei, neue Session-Datei neben
+  der aktuellen; Identität + Transcript + Usage im Prozess neu; Upstream-`
+  ✓ New session started`-Zeile im Transcript).
+- `/name [name]` — `session_info`-Entry (Upstream-`appendSessionInfo`-
+  Sanitizing: Newline-Runs → ein Leerzeichen, trim; leer = Titel weg);
+  bare `/name` zeigt den aktuellen Namen bzw. Usage-Hinweis; Name im
+  Statusbar-Segment (`cwd • name`, Upstream-Footer).
+- `/fork` — User-Nachrichten-Selektor (Upstream `showUserMessageSelector`),
+  Fork VOR der gewählten Nachricht (neue Datei, `parentSession` = alte id),
+  gewählter Text wird im Editor neu eingegeben (Upstream `selectedText`).
+- `/clone` — Kopie der Session an der aktuellen Position (Upstream
+  `fork(leafId, {position: "at"})`; leere Session: Upstream-Tippfehler
+  `Cannot clone session: no current entry selected`).
+- `/tree` + double-Esc (leerer Editor, 500 ms — Upstream
+  `doubleEscapeAction`-Default `tree`) — Baum-Ansicht mit `●`-Leaf-Marker;
+  Auswahl = In-Datei-Navigation (`SessionManager.branch()`, nächste
+  Ergänzung wird Kind des Eintrags); Upstream-Lücken v0: keine
+  Branch-Zusammenfassung/Labels, `doubleEscapeAction`-Setting fehlt
+  (E5S10).
+- `/session` — Upstream-`get_session_stats`-Form: Nachrichten-/Tool-Zählungen
+  über alle Entries, Tokens aus Assistant/ToolResult/Compaction-
+  `usage`, Cost aus den `usage`-Entries (`costUsd`), `contextUsage` wenn
+  Kontextfenster bekannt.
+- RPC: `new_session`, `set_session_name`, `fork`, `clone`, `get_tree`,
+  `get_fork_messages`, `get_session_stats` (Upstream-Response-Formen;
+  `parentSession` bei `new_session` wird akzeptiert und ignoriert —
+  dokumentierte v0-Abweichung; Extension-Cancel-Events
+  `session_before_switch`/`session_before_fork` nicht verdrahtet,
+  `cancelled` ist immer `false`).
+- E2E: `tests/rpc.rs` (`e5s5_rpc_session_lifecycle`,
+  `e5s5_rpc_fork_rejects_non_user_entries`) + Unit-Tests (`session::wp4a_tests`,
+  `tui::tests::wp4a_*`); TUI-Dispatch-Tests für alle sechs Commands und den
+  double-Esc.
 
 **Offen — die restlichen E5S5-Acceptance-Commands antworten noch
 "not supported in v0"** (Fall-through `src/tui/mod.rs:556`):
 
 | Offener Teil | Status |
 |---|---|
-| `/new` (frische Session im TUI) | nicht angefangen |
-| `/tree` (+ double-Esc, Branch-Navigation) | nicht angefangen |
-| `/fork` / `/clone` (in-session) | nicht angefangen |
-| `/name` (Session umbenennen) | nicht angefangen |
-| `/import` / `/export` (HTML/JSONL) | nicht angefangen |
+| `/import` (JSONL importieren) | nicht angefangen |
+| `/export` (HTML/JSONL) | nicht angefangen |
 | `/share` / `/bug` | nicht angefangen |
-| Session-Stats (`/session` zeigt nur id/model/cwd — keine Token-/Eintrag-Stats) | nicht angefangen |
 | RPC-`compact`-Command (landet mit E5S3) | nicht angefangen |
 | headless `--compact` | nicht angefangen |
 
 (Von den 16 unverbundene Menü-Einträgen — `new, tree, fork, clone, name,
 import, export, share, bug, settings, scoped-models, copy, changelog, login,
-logout, reload` — stehen 9 in der P1-2-Acceptance; die übrigen 7
+logout, reload` — stehen 9 in der P1-2-Acceptance; 5 davon sind Slice 2
+erledigt. Die übrigen 7
 (`settings, scoped-models, copy, changelog, login, logout, reload`) sind
 Upstream-Parity ohne eigene Audit-Lücke.)
 

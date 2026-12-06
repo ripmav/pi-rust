@@ -1674,3 +1674,317 @@ fn e5s4_rpc_exclude_tools() {
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+// ============================================================================
+// E5S5 slice 2: the in-session lifecycle commands (upstream RPC names).
+// The sequence mirrors the interactive handlers: a prompt builds entries,
+// then /name, /fork (get_fork_messages + fork), /clone, /tree (get_tree)
+// and /session (get_session_stats) run against the live session, and
+// new_session resets the identity.
+// ============================================================================
+
+/// Send one RPC command and return its response (the upstream wire shape
+/// `{id, type: "response", command, success, data?/error?}`). `params` is
+/// the raw JSON tail after the command name (`","name":"x"` style).
+fn rpc_cmd(
+    stdin: &mut impl Write,
+    sink: &Arc<Mutex<Vec<String>>>,
+    id: &str,
+    cmd: &str,
+    params: &str,
+) -> Value {
+    writeln!(stdin, r#"{{"id":"{id}","type":"{cmd}"{params}}}"#).expect("sending {id}");
+    wait_for(sink, "id", |v| {
+        v.get("id").and_then(Value::as_str) == Some(id) && v["type"] == "response"
+    })
+}
+
+fn header_of(path: &std::path::Path) -> Value {
+    serde_json::from_str(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// E5S5: the session lifecycle over the RPC surface — /name (the upstream
+/// sanitization lands in the file), /fork (get_fork_messages + fork,
+/// before-message semantics + selectedText), /clone (the no-leaf error,
+/// then the whole-copy), /tree (get_tree shape + leafId), /session
+/// (get_session_stats shape + counts), and new_session (identity reset,
+/// original file untouched).
+#[test]
+fn e5s5_rpc_session_lifecycle() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    // One echo turn: user "hello" + the assistant echo.
+    writeln!(stdin, r#"{{"id":"p1","type":"prompt","message":"hello"}}"#).unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+
+    let orig_header = header_of(&session_file);
+    let orig_id = orig_header["id"].as_str().unwrap().to_string();
+
+    // ---- /name: the upstream appendSessionInfo sanitization in the file.
+    // Newline runs become a single space ("My" + " " + "  Session" keeps
+    // the inner gap), then trim.
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "n0",
+        "set_session_name",
+        ", \"name\":\"   \"",
+    );
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(r["error"], "Session name cannot be empty", "{r}");
+
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "n1",
+        "set_session_name",
+        r#", "name":"My\n\n  Session""#,
+    );
+    assert_eq!(r["success"], true, "{r}");
+    let file_raw = std::fs::read_to_string(&session_file).unwrap();
+    assert!(
+        file_raw.contains(r#""name":"My   Session""#),
+        "sanitized name persisted: {file_raw}"
+    );
+
+    // ---- /session (stats): shape + the echo turn's counts. The fake
+    // driver reports no usage, so tokens/cost are zero (the scan itself
+    // is pinned in the session::wp4a_tests unit test).
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", "");
+    assert_eq!(r["success"], true, "{r}");
+    let d = &r["data"];
+    assert_eq!(d["sessionId"], orig_id, "{d}");
+    assert_eq!(
+        d["sessionFile"],
+        session_file.to_string_lossy().into_owned(),
+        "{d}"
+    );
+    assert_eq!(d["userMessages"], 1, "{d}");
+    assert_eq!(d["assistantMessages"], 1, "{d}");
+    assert_eq!(d["totalMessages"], 2, "{d}");
+    assert_eq!(d["toolCalls"], 0);
+    assert_eq!(d["toolResults"], 0);
+    for k in ["input", "output", "cacheRead", "cacheWrite", "total"] {
+        assert_eq!(d["tokens"][k], 0, "{d}");
+    }
+    assert_eq!(d["cost"], 0.0, "{d}");
+
+    // ---- /tree (get_tree): the v3 entry tree + the current leaf.
+    // All entries after the header: user, assistant, and the session_info
+    // from /name above (the leaf is the LAST entry, whatever its type).
+    let entry_ids: Vec<String> = file_raw
+        .lines()
+        .skip(1)
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|e| e["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(entry_ids.len(), 3, "{file_raw}");
+    let r = rpc_cmd(&mut stdin, &sink, "t1", "get_tree", "");
+    assert_eq!(r["success"], true, "{r}");
+    let leaf = r["data"]["leafId"].as_str().unwrap();
+    assert_eq!(leaf, entry_ids[2].as_str(), "leaf is the last entry: {r}");
+    let mut seen: Vec<String> = Vec::new();
+    fn walk_tree(node: &Value, seen: &mut Vec<String>) {
+        if let Some(id) = node["entry"]["id"].as_str() {
+            seen.push(id.to_string());
+        }
+        if let Some(children) = node["children"].as_array() {
+            for c in children {
+                walk_tree(c, seen);
+            }
+        }
+    }
+    for root in r["data"]["tree"].as_array().unwrap() {
+        walk_tree(root, &mut seen);
+    }
+    assert_eq!(seen, entry_ids, "tree covers the chain in order: {r}");
+
+    // ---- /fork (get_fork_messages + fork): before-message semantics,
+    // the selected text comes back for the editor pre-fill.
+    let orig_raw = std::fs::read_to_string(&session_file).unwrap();
+    let r = rpc_cmd(&mut stdin, &sink, "fm1", "get_fork_messages", "");
+    assert_eq!(r["success"], true, "{r}");
+    let msgs = &r["data"]["messages"];
+    assert_eq!(msgs.as_array().unwrap().len(), 1, "{msgs}");
+    assert_eq!(msgs[0]["text"], "hello", "{msgs}");
+    let fork_at = msgs[0]["entryId"].as_str().unwrap().to_string();
+
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "f1",
+        "fork",
+        &format!(r#", "entryId":"{fork_at}""#),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["data"]["text"], "hello", "selectedText: {r}");
+    assert_eq!(r["data"]["cancelled"], false, "{r}");
+
+    // The fork landed in a NEW file (fork-before-first-message = a fresh
+    // session under the parent); the original is untouched.
+    let r = rpc_cmd(&mut stdin, &sink, "st2", "get_session_stats", "");
+    let d = &r["data"];
+    let fork_file = d["sessionFile"].as_str().unwrap().to_string();
+    assert_ne!(fork_file, session_file.to_string_lossy(), "{d}");
+    assert_eq!(
+        d["sessionId"],
+        header_of(std::path::Path::new(&fork_file))["id"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(
+        d["userMessages"], 0,
+        "forked before the first user message: {d}"
+    );
+    assert_eq!(
+        header_of(std::path::Path::new(&fork_file))["parentSession"],
+        orig_id,
+        "the fork records its parent"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&session_file).unwrap(),
+        orig_raw,
+        "fork leaves the original alone"
+    );
+
+    // ---- /clone on an empty session: the upstream typed error.
+    let r = rpc_cmd(&mut stdin, &sink, "c0", "clone", "");
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(
+        r["error"], "Cannot clone session: no current entry selected",
+        "{r}"
+    );
+
+    // A turn in the fork, then the clone. (The sink accumulates: wait on
+    // this turn's echo text, not another agent_settled.)
+    writeln!(stdin, r#"{{"id":"p2","type":"prompt","message":"again"}}"#).unwrap();
+    wait_for(&sink, "type", |v| {
+        v["type"] == "message_end" && v.to_string().contains("echo: again")
+    });
+    let r = rpc_cmd(&mut stdin, &sink, "c1", "clone", "");
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["data"]["cancelled"], false, "{r}");
+    let r = rpc_cmd(&mut stdin, &sink, "st3", "get_session_stats", "");
+    let d = &r["data"];
+    let clone_file = d["sessionFile"].as_str().unwrap().to_string();
+    assert_ne!(clone_file, fork_file, "{d}");
+    assert_eq!(d["userMessages"], 1, "the clone keeps the fork's turn: {d}");
+    assert_eq!(d["assistantMessages"], 1, "{d}");
+
+    // ---- new_session: a fresh sibling, identity reset, files intact.
+    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", "");
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["data"]["cancelled"], false, "{r}");
+    let r = rpc_cmd(&mut stdin, &sink, "st4", "get_session_stats", "");
+    let d = &r["data"];
+    let new_file = d["sessionFile"].as_str().unwrap().to_string();
+    assert_ne!(new_file, clone_file, "{d}");
+    assert_ne!(
+        d["sessionId"],
+        header_of(std::path::Path::new(&clone_file))["id"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(d["userMessages"], 0, "{d}");
+    assert_eq!(
+        std::fs::read_to_string(&session_file).unwrap(),
+        orig_raw,
+        "the original stays intact"
+    );
+
+    // quit = stdin EOF: clean shutdown, exit 0.
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S5: fork validates the entry — a non-user entry (or an unknown id)
+/// is the upstream typed error, not a silent no-op.
+#[test]
+fn e5s5_rpc_fork_rejects_non_user_entries() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    writeln!(stdin, r#"{{"id":"p1","type":"prompt","message":"hello"}}"#).unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+
+    // The assistant entry id (the second message entry in the file).
+    let entry_ids: Vec<String> = std::fs::read_to_string(&session_file)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "message")
+        .filter_map(|e| e["id"].as_str().map(str::to_string))
+        .collect();
+    let assistant_id = entry_ids[1].clone();
+
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "f1",
+        "fork",
+        &format!(r#", "entryId":"{assistant_id}""#),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(r["error"], "Invalid entry ID for forking", "{r}");
+
+    let r = rpc_cmd(&mut stdin, &sink, "f2", "fork", r#", "entryId":"nope""#);
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(r["error"], "Invalid entry ID for forking", "{r}");
+
+    // The session is unchanged: still the original file with the turn.
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", "");
+    assert_eq!(
+        r["data"]["sessionFile"],
+        session_file.to_string_lossy().into_owned(),
+        "{r}"
+    );
+    assert_eq!(r["data"]["userMessages"], 1, "{r}");
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
