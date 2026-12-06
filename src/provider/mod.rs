@@ -5,8 +5,11 @@
 pub mod anthropic;
 pub mod bedrock;
 pub mod google;
+pub mod mistral;
 pub mod openai;
 pub mod plugin;
+pub mod responses;
+pub mod system_one;
 
 pub use anthropic::AnthropicDriver;
 pub use openai::OpenAiDriver;
@@ -26,6 +29,16 @@ pub enum ProviderDriver {
     Anthropic(Arc<AnthropicDriver>),
     Google(Arc<google::GoogleDriver>),
     Bedrock(Arc<bedrock::BedrockDriver>),
+    /// E5S6 slice c: the Mistral `conversations` wire.
+    Mistral(Arc<mistral::MistralDriver>),
+    /// E5S6 slice c: the OpenAI Responses wire — the standard `openai-responses`
+    /// (opencode/opencode-go gateway models) and the `openai-codex-responses`
+    /// codex-backend variant (the `openai-codex` provider; the driver carries
+    /// the ChatGPT account id).
+    Responses(Arc<responses::ResponsesDriver>),
+    /// E5S6 slice c: the TypeSafe System One classifier wire (typesafe
+    /// provider + the gateway `typesafe-system-one` models).
+    SystemOne(Arc<system_one::SystemOneDriver>),
     /// E4S1: a provider plugin (C ABI vtable cdylib; streams through the
     /// vtable, never the bridge).
     Plugin(Arc<PluginDriver>),
@@ -44,6 +57,9 @@ impl ProviderDriver {
             ProviderDriver::Anthropic(d) => d.complete(convo, on_delta),
             ProviderDriver::Google(d) => d.complete(convo, on_delta),
             ProviderDriver::Bedrock(d) => d.complete(convo, on_delta),
+            ProviderDriver::Mistral(d) => d.complete(convo, on_delta),
+            ProviderDriver::Responses(d) => d.complete(convo, on_delta),
+            ProviderDriver::SystemOne(d) => d.complete(convo, on_delta),
             ProviderDriver::Plugin(d) => d.complete(convo, on_delta),
         }
     }
@@ -59,6 +75,10 @@ impl ProviderDriver {
             ProviderDriver::Anthropic(d) => d.set_thinking_level(level),
             ProviderDriver::Google(d) => d.set_thinking_level(level),
             ProviderDriver::Bedrock(d) => d.set_thinking_level(level),
+            ProviderDriver::Mistral(d) => d.set_thinking_level(level),
+            ProviderDriver::Responses(d) => d.set_thinking_level(level),
+            // System One is a classifier wire: no thinking parameters.
+            ProviderDriver::SystemOne(_) => {}
             ProviderDriver::Plugin(_) => {}
         }
     }
@@ -153,6 +173,38 @@ pub fn openai_thinking_fields(
             .level("off")
             .map(|off| vec![("reasoning_effort".into(), json!(off))]),
         _ => None,
+    }
+}
+
+/// E5S6 slice c: the Mistral thinking wire (upstream `mistral-conversations`
+/// `streamSimple` standard path: models WITH a thinkingLevelMap send
+/// `reasoning_effort` (level map, else identity; level off → the map's
+/// `off`); other reasoning models send `prompt_mode: "reasoning"`).
+/// Returns the body fields to merge (`None` = typed no-op).
+pub fn mistral_thinking_fields(
+    meta: &ThinkingMeta,
+    level: Option<&str>,
+) -> Option<Vec<(String, Value)>> {
+    if !meta.reasoning {
+        return None;
+    }
+    let map = meta.level_map.as_ref().filter(|m| !m.is_null());
+    match level {
+        Some(l) => {
+            if let Some(m) = map {
+                Some(vec![(
+                    "reasoning_effort".into(),
+                    json!(m.get(l).and_then(Value::as_str).unwrap_or(l)),
+                )])
+            } else {
+                Some(vec![("prompt_mode".into(), json!("reasoning"))])
+            }
+        }
+        None => map.and_then(|m| {
+            m.get("off")
+                .and_then(Value::as_str)
+                .map(|off| vec![("reasoning_effort".into(), json!(off))])
+        }),
     }
 }
 
@@ -348,6 +400,8 @@ pub fn is_builtin_provider(name: &str) -> bool {
             | "kimi-coding"
             | "minimax"
             | "minimax-cn"
+            | "mistral"
+            | "openai-codex"
     ) || compat_family_base(name).is_some()
         || is_gateway_provider(name)
         || not_supported_v0(name).is_some()
@@ -543,10 +597,52 @@ pub fn build_provider(
 			))))
 		}
 		p if is_gateway_provider(p) => build_gateway_provider(p, model, agent_dir),
+		"openai-codex" => {
+			// E5S6 slice c: the codex-backend (openai-codex-responses shape
+			// against chatgpt.com/backend-api). Auth seam: the stored
+			// ChatGPT oauth credential first (refreshed core-side; the
+			// account id comes from the token's chatgpt_account_id claim,
+			// as upstream does), then the api-key seam (OPENAI_API_KEY /
+			// auth.json api_key credential) carrying a pasted ChatGPT
+			// sign-in token — a non-ChatGPT credential is a typed
+			// rejection naming the missing piece.
+			let model = model.context("--provider openai-codex requires --model <id>")?;
+			let (token, account_id) = match crate::oauth::resolve_openai_codex(agent_dir)? {
+				Some(pair) => pair,
+				None => {
+					let key = crate::auth::resolve_api_key("openai-codex", agent_dir)?;
+					let account_id = crate::oauth::jwt_chatgpt_account(&key).ok_or_else(|| {
+						anyhow::anyhow!(
+							"the openai-codex credential must be a ChatGPT sign-in token (a JWT carrying the chatgpt_account_id claim), not an OpenAI API key — run `pi-rust auth login openai-codex` (ChatGPT subscription sign-in) or set OPENAI_API_KEY to the ChatGPT sign-in token"
+						)
+					})?;
+					(key, account_id)
+				}
+			};
+			let base = std::env::var("OPENAI_CODEX_BASE_URL")
+				.unwrap_or_else(|_| "https://chatgpt.com/backend-api".into());
+			Ok(Some(ProviderDriver::Responses(Arc::new(
+				responses::ResponsesDriver::new(base, token, model.to_string())
+					.with_codex(account_id)
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
+			))))
+		}
+		"mistral" => {
+			// E5S6 slice c: the Mistral `conversations` wire — the committed
+			// catalog base URL (D14; the driver appends /v1/chat/completions).
+			let model = model.context("--provider mistral requires --model <id>")?;
+			let key = crate::auth::resolve_api_key("mistral", agent_dir)?;
+			let base = std::env::var("MISTRAL_BASE_URL")
+				.unwrap_or_else(|_| "https://api.mistral.ai".into());
+			Ok(Some(ProviderDriver::Mistral(Arc::new(
+				mistral::MistralDriver::new(base, key, model.to_string())
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
+			))))
+		}
 		p if not_supported_v0(p).is_some() => {
 			anyhow::bail!("provider {p} is not supported in v0 (upstream wire API: {})", not_supported_v0(p).unwrap())
 		}
-		other => anyhow::bail!("unknown provider {other} (supported: fake, anthropic, google, google-vertex, azure, cloudflare-workers-ai, cloudflare-ai-gateway, amazon-bedrock, kimi-coding, openai, groq, cerebras, deepseek, together, huggingface, openrouter, ant-ling, baseten, moonshotai, moonshotai-cn, nvidia, qwen-token-plan, qwen-token-plan-cn, qwen-token-plan-individual, qwen-token-plan-individual-cn, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zai-coding-cn, minimax, minimax-cn, fireworks, opencode, opencode-go, vercel-ai-gateway)"),
+		other => anyhow::bail!("unknown provider {other} (supported: fake, anthropic, google, google-vertex, azure, cloudflare-workers-ai, cloudflare-ai-gateway, amazon-bedrock, kimi-coding, openai, groq, cerebras, deepseek, together, huggingface, openrouter, ant-ling, baseten, moonshotai, moonshotai-cn, nvidia, qwen-token-plan, qwen-token-plan-cn, qwen-token-plan-individual, qwen-token-plan-individual-cn, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zai-coding-cn, minimax, minimax-cn, fireworks, opencode, opencode-go, vercel-ai-gateway, mistral, typesafe, openai-codex)"),
 	}
 }
 
@@ -1127,11 +1223,13 @@ pub fn compat_family_base(provider: &str) -> Option<&'static str> {
 
 /// Providers whose upstream wire API is NOT chat/completions: typed v0
 /// rejection (name + wire API), not a silent wrong-family call.
+/// E5S6 slice c removed `mistral` (conversations driver) and `openai-codex`
+/// (codex-backend driver); `xai`/`meta`/`github-copilot` are the
+/// sidecar-routed provider plugins (E4S2) — the core build path still
+/// rejects them by name.
 pub fn not_supported_v0(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "xai" => "responses",
-        "mistral" => "conversations",
-        "openai-codex" => "codex-backend",
         "meta" => "custom",
         "github-copilot" => "copilot",
         _ => return None,
@@ -1142,7 +1240,15 @@ pub fn not_supported_v0(provider: &str) -> Option<&'static str> {
 /// property of the MODEL, not the provider (one provider serves
 /// openai-completions, anthropic-messages and google-generative-ai models
 /// side by side; the committed catalog snapshot, D14, is the dispatch data).
-const GATEWAY_PROVIDERS: [&str; 4] = ["fireworks", "opencode", "opencode-go", "vercel-ai-gateway"];
+/// E5S6 slice c: `typesafe` joins the table — its single model family is
+/// the System One classifier wire, routed by the same per-model dispatch.
+const GATEWAY_PROVIDERS: [&str; 5] = [
+    "fireworks",
+    "opencode",
+    "opencode-go",
+    "typesafe",
+    "vercel-ai-gateway",
+];
 
 /// True for the E5S6 slice-b gateways (per-model wire-API dispatch);
 /// single-API providers keep the provider-name dispatch.
@@ -1182,8 +1288,19 @@ fn build_gateway_provider(
         "google-generative-ai" => ProviderDriver::Google(Arc::new(
             google::GoogleDriver::new(base, key, model).with_thinking(meta, None),
         )),
-        // WP3 (later in the E5S6 stack) lands these wires — the typed
-        // rejection naming the wire API is the contract, not a gap.
+        // E5S6 slice c: the OpenAI Responses wire (the slice-b typed
+        // remainders of opencode/opencode-go, now live).
+        "openai-responses" => ProviderDriver::Responses(Arc::new(
+            responses::ResponsesDriver::new(base, key, model).with_thinking(meta, None),
+        )),
+        // E5S6 slice c: the TypeSafe System One classifier wire (the
+        // typesafe provider + the vercel-ai-gateway/opencode classifier
+        // models).
+        "typesafe-system-one" => ProviderDriver::SystemOne(Arc::new(
+            system_one::SystemOneDriver::new(base, key, model),
+        )),
+        // Generic typed bail for any future unknown api value (no catalog
+        // model of the 43-set hits it after slice c).
         other => anyhow::bail!(
             "provider {provider} model {model} uses wire API {other:?}, which has no core driver yet (it lands in a later E5S6 slice)"
         ),
@@ -1250,13 +1367,131 @@ mod family_tests {
     #[test]
     fn non_completions_families_are_typed_rejections() {
         assert_eq!(not_supported_v0("xai"), Some("responses"));
-        assert_eq!(not_supported_v0("mistral"), Some("conversations"));
-        assert_eq!(not_supported_v0("openai-codex"), Some("codex-backend"));
+        // E5S6 slice c: mistral (conversations) and openai-codex
+        // (codex-backend) are reachable now — out of the rejection table.
+        assert_eq!(not_supported_v0("mistral"), None);
+        assert_eq!(not_supported_v0("openai-codex"), None);
         // E5S6 slice b: minimax(±cn) and the gateways are reachable now —
         // no longer in the typed-rejection table.
         assert_eq!(not_supported_v0("minimax"), None);
         assert_eq!(not_supported_v0("fireworks"), None);
         assert_eq!(not_supported_v0("nope"), None);
+    }
+
+    /// Base64url (no padding) of a JWT segment, test-local.
+    fn b64url(data: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(A[((n >> 18) & 63) as usize] as char);
+            out.push(A[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(A[((n >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(A[(n & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    /// E5S6 slice c table test: the special wires — mistral
+    /// (mistral-conversations) and typesafe (typesafe-system-one) build for
+    /// EVERY committed-catalog model with the catalog base URL; the
+    /// openai-codex provider builds the codex-backend Responses variant
+    /// from a pasted ChatGPT sign-in token (JWT, api-key seam) at the
+    /// default chatgpt.com/backend-api base.
+    #[test]
+    fn e5s6c_special_wire_dispatch_table_matches_catalog_snapshot() {
+        let agent_dir =
+            std::env::temp_dir().join(format!("pi-rust-e5s6c-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        for p in ["mistral", "typesafe"] {
+            std::env::remove_var(format!("{p}_BASE_URL").to_uppercase());
+        }
+        std::env::remove_var("OPENAI_CODEX_BASE_URL");
+        std::env::remove_var("OPENAI_API_KEY");
+        std::fs::write(
+            agent_dir.join("auth.json"),
+            serde_json::json!({
+                "mistral": {"type": "api_key", "key": "key-mistral"},
+                "typesafe": {"type": "api_key", "key": "key-typesafe"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // mistral: EVERY catalog model → Mistral driver, catalog base URL.
+        let cat: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!(
+                "{}/catalog/data/mistral.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        for m in cat["mistral-conversations"].as_object().unwrap().values() {
+            let id = m["id"].as_str().unwrap();
+            let d = match build_provider("mistral", Some(id), &agent_dir)
+                .unwrap_or_else(|e| panic!("mistral/{id}: {e}"))
+            {
+                Some(ProviderDriver::Mistral(d)) => d,
+                other => panic!("mistral/{id}: expected Mistral, got {other:?}"),
+            };
+            assert_eq!(d.base_url(), m["baseUrl"].as_str().unwrap(), "mistral/{id}");
+        }
+        // typesafe: EVERY catalog model → SystemOne driver, catalog base URL.
+        let cat: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!(
+                "{}/catalog/data/typesafe.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        for m in cat["typesafe-system-one"].as_object().unwrap().values() {
+            let id = m["id"].as_str().unwrap();
+            let d = match build_provider("typesafe", Some(id), &agent_dir)
+                .unwrap_or_else(|e| panic!("typesafe/{id}: {e}"))
+            {
+                Some(ProviderDriver::SystemOne(d)) => d,
+                other => panic!("typesafe/{id}: expected SystemOne, got {other:?}"),
+            };
+            assert_eq!(
+                d.base_url(),
+                m["baseUrl"].as_str().unwrap(),
+                "typesafe/{id}"
+            );
+        }
+        // openai-codex: the api-key seam credential must be a ChatGPT
+        // sign-in JWT (chatgpt_account_id claim) — a plain API key is a
+        // typed rejection naming the missing credential. (Env-var seam:
+        // auth.json shadows env, so no auth.json entry for the provider.)
+        std::env::set_var("OPENAI_API_KEY", "sk-not-a-chatgpt-token");
+        let err = build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("chatgpt_account_id"), "{err}");
+        assert!(err.contains("openai-codex"), "{err}");
+        // The ChatGPT sign-in token: a 3-part JWT whose payload carries
+        // the account claim → codex-backend Responses variant at the
+        // default base.
+        let payload =
+            b64url(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-e5s6c"}}"#);
+        let token = format!("{}.{}.sig", b64url(b"{}"), payload);
+        std::env::set_var("OPENAI_API_KEY", &token);
+        let d = match build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir)
+            .unwrap_or_else(|e| panic!("openai-codex: {e}"))
+        {
+            Some(ProviderDriver::Responses(d)) => d,
+            other => panic!("openai-codex: expected Responses, got {other:?}"),
+        };
+        assert_eq!(d.base_url(), "https://chatgpt.com/backend-api");
+        std::env::remove_var("OPENAI_API_KEY");
+        let _ = std::fs::remove_dir_all(&agent_dir);
     }
 
     /// One shared mock per family (sequential: env is process global).
@@ -1404,11 +1639,13 @@ mod family_tests {
 
     // ── E5S6 slice b: the anthropic-messages family + per-model dispatch ──
 
-    /// E5S6 slice b table test: EVERY gateway model in the committed catalog
-    /// snapshot dispatches by its model `api` — openai-completions → OpenAi,
-    /// anthropic-messages → Anthropic, google-generative-ai → Google — with
-    /// the model's catalog base URL; an api without a core driver (the WP3
-    /// wires) is a typed rejection naming the wire API.
+    /// E5S6 slice b table test (updated for slice c): EVERY gateway model
+    /// in the committed catalog snapshot dispatches by its model `api` —
+    /// openai-completions → OpenAi, anthropic-messages → Anthropic,
+    /// google-generative-ai → Google, openai-responses → Responses (slice
+    /// c), typesafe-system-one → SystemOne (slice c) — with the model's
+    /// catalog base URL; an api without a core driver is a typed rejection
+    /// naming the wire API (no catalog model hits it after slice c).
     #[test]
     fn e5s6b_gateway_dispatch_table_matches_catalog_snapshot() {
         let agent_dir =
@@ -1423,6 +1660,7 @@ mod family_tests {
                 "fireworks": {"type": "api_key", "key": "key-fireworks"},
                 "opencode": {"type": "api_key", "key": "key-opencode"},
                 "opencode-go": {"type": "api_key", "key": "key-opencode-go"},
+                "typesafe": {"type": "api_key", "key": "key-typesafe"},
                 "vercel-ai-gateway": {"type": "api_key", "key": "key-vercel-ai-gateway"},
             })
             .to_string(),
@@ -1464,9 +1702,32 @@ mod family_tests {
                             };
                             assert_eq!(d.base_url(), expect_base, "{p}/{id}");
                         }
-                        // WP3 wires (openai-responses, typesafe-system-one, …):
-                        // typed rejection naming the wire API — no panic, no
-                        // "unknown provider".
+                        // E5S6 slice c: the OpenAI Responses wire (the
+                        // slice-b typed remainders of opencode/opencode-go).
+                        "openai-responses" => {
+                            let d = match build_provider(p, Some(id), &agent_dir)
+                                .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
+                            {
+                                Some(ProviderDriver::Responses(d)) => d,
+                                other => panic!("{p}/{id}: expected Responses, got {other:?}"),
+                            };
+                            assert_eq!(d.base_url(), expect_base, "{p}/{id}");
+                        }
+                        // E5S6 slice c: the TypeSafe System One classifier
+                        // wire (typesafe provider + the gateway classifier
+                        // models).
+                        "typesafe-system-one" => {
+                            let d = match build_provider(p, Some(id), &agent_dir)
+                                .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
+                            {
+                                Some(ProviderDriver::SystemOne(d)) => d,
+                                other => panic!("{p}/{id}: expected SystemOne, got {other:?}"),
+                            };
+                            assert_eq!(d.base_url(), expect_base, "{p}/{id}");
+                        }
+                        // Generic typed bail for any future unknown api
+                        // value — no catalog model of the 43-set reaches
+                        // it after slice c (kept for the contract).
                         _ => {
                             let err = build_provider(p, Some(id), &agent_dir)
                                 .unwrap_err()
