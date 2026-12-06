@@ -5,6 +5,22 @@ since the first staging release is listed. Dates are tag dates.
 Entries from the first release-please release onward are generated from
 conventional commits (see `README.md` → Releases).
 
+## [1.5.0](https://github.com/ripmav/pi-rust/compare/v1.4.2...v1.5.0) (2026-12-06)
+
+
+### Features
+
+* **e5s5:** manual /compact — on-demand compaction with transcript outcome (audit 2.B) ([#226](https://github.com/ripmav/pi-rust/issues/226)) ([534c3ec](https://github.com/ripmav/pi-rust/commit/534c3ec5d0a5a8e06efb72ec1e252cb9fc72d8b7))
+* first-run experience — no silent fake default (E5S18, audit P0-1) ([#221](https://github.com/ripmav/pi-rust/issues/221)) ([3876283](https://github.com/ripmav/pi-rust/commit/38762831c454eb7c19d3d175a530585ccc6e827d))
+* status bar shows per-turn usage + context usage (E5S20) ([#224](https://github.com/ripmav/pi-rust/issues/224)) ([d944717](https://github.com/ripmav/pi-rust/commit/d9447173ed7c1488ecbab0bfc0708d7c6700742f))
+* thinking content streams into the TUI as a collapsible block (E5S2, display side) ([#223](https://github.com/ripmav/pi-rust/issues/223)) ([6751555](https://github.com/ripmav/pi-rust/commit/675155594e2be5672c20b80f3675854cbbc85902))
+* thinking levels with provider-side effect (E5S2, wire side) ([#222](https://github.com/ripmav/pi-rust/issues/222)) ([559b697](https://github.com/ripmav/pi-rust/commit/559b6971408225bfbb4f0916f8aa85309722086b))
+
+
+### Bug Fixes
+
+* route core-ext init lines to the TUI log file (audit P2-8) ([#217](https://github.com/ripmav/pi-rust/issues/217)) ([3e3b071](https://github.com/ripmav/pi-rust/commit/3e3b0715bda592f0491303c1293c62be06c8044a))
+
 ## [1.4.2](https://github.com/ripmav/pi-rust/compare/v1.4.1...v1.4.2) (2026-12-03)
 
 
