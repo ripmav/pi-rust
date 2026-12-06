@@ -346,7 +346,10 @@ pub fn is_builtin_provider(name: &str) -> bool {
             | "google"
             | "google-vertex"
             | "kimi-coding"
+            | "minimax"
+            | "minimax-cn"
     ) || compat_family_base(name).is_some()
+        || is_gateway_provider(name)
         || not_supported_v0(name).is_some()
 }
 
@@ -522,10 +525,28 @@ pub fn build_provider(
 					.with_thinking(ThinkingMeta::for_model(name, model), None),
 			))))
 		}
+		"minimax" | "minimax-cn" => {
+			// E5S6 slice b: the Anthropic-compatible endpoints — the committed
+			// catalog base URL (D14; one base per provider, every model shares
+			// it, pinned by the e5s6b table test), the driver appends
+			// /v1/messages.
+			let model = model.with_context(|| format!("--provider {name} requires --model <id>"))?;
+			let key = crate::auth::resolve_api_key(name, agent_dir)?;
+			let env_name = format!("{name}_BASE_URL").to_uppercase();
+			let base = std::env::var(env_name.as_str()).unwrap_or_else(|_| match name {
+				"minimax" => "https://api.minimax.io/anthropic",
+				_ => "https://api.minimaxi.com/anthropic",
+				}.to_string());
+			Ok(Some(ProviderDriver::Anthropic(Arc::new(
+				AnthropicDriver::new(base, key, model.to_string())
+					.with_thinking(ThinkingMeta::for_model(name, model), None),
+			))))
+		}
+		p if is_gateway_provider(p) => build_gateway_provider(p, model, agent_dir),
 		p if not_supported_v0(p).is_some() => {
 			anyhow::bail!("provider {p} is not supported in v0 (upstream wire API: {})", not_supported_v0(p).unwrap())
 		}
-		other => anyhow::bail!("unknown provider {other} (supported: fake, anthropic, google, google-vertex, azure, cloudflare-workers-ai, cloudflare-ai-gateway, amazon-bedrock, kimi-coding, openai, groq, cerebras, deepseek, together, huggingface, openrouter, ant-ling, baseten, moonshotai, moonshotai-cn, nvidia, qwen-token-plan, qwen-token-plan-cn, qwen-token-plan-individual, qwen-token-plan-individual-cn, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zai-coding-cn)"),
+		other => anyhow::bail!("unknown provider {other} (supported: fake, anthropic, google, google-vertex, azure, cloudflare-workers-ai, cloudflare-ai-gateway, amazon-bedrock, kimi-coding, openai, groq, cerebras, deepseek, together, huggingface, openrouter, ant-ling, baseten, moonshotai, moonshotai-cn, nvidia, qwen-token-plan, qwen-token-plan-cn, qwen-token-plan-individual, qwen-token-plan-individual-cn, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zai-coding-cn, minimax, minimax-cn, fireworks, opencode, opencode-go, vercel-ai-gateway)"),
 	}
 }
 
@@ -1109,14 +1130,80 @@ pub fn compat_family_base(provider: &str) -> Option<&'static str> {
 pub fn not_supported_v0(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "xai" => "responses",
-        "minimax" | "minimax-cn" => "anthropic-messages",
         "mistral" => "conversations",
-        "fireworks" => "custom",
         "openai-codex" => "codex-backend",
         "meta" => "custom",
         "github-copilot" => "copilot",
         _ => return None,
     })
+}
+
+/// E5S6 slice b: the multi-API gateway providers — the wire API is a
+/// property of the MODEL, not the provider (one provider serves
+/// openai-completions, anthropic-messages and google-generative-ai models
+/// side by side; the committed catalog snapshot, D14, is the dispatch data).
+const GATEWAY_PROVIDERS: [&str; 4] = ["fireworks", "opencode", "opencode-go", "vercel-ai-gateway"];
+
+/// True for the E5S6 slice-b gateways (per-model wire-API dispatch);
+/// single-API providers keep the provider-name dispatch.
+pub fn is_gateway_provider(name: &str) -> bool {
+    GATEWAY_PROVIDERS.contains(&name)
+}
+
+/// E5S6 slice b: per-model API dispatch for a gateway provider. The model's
+/// bundled-catalog entry selects the wire API and carries its base URL;
+/// the model's `baseUrl` wins over the provider's per-api base (catalog
+/// fact, not policy — `gateway_base`).
+fn build_gateway_provider(
+    provider: &str,
+    model: Option<&str>,
+    agent_dir: &std::path::Path,
+) -> Result<Option<ProviderDriver>> {
+    let model = model.with_context(|| format!("--provider {provider} requires --model <id>"))?;
+    let entry = crate::registry::ModelRegistry::bundled()
+        .resolve(provider, model)
+        .with_context(|| {
+            format!(
+                "model {provider}/{model} is not in the bundled catalog — the gateway's per-model wire API is unknown"
+            )
+        })?;
+    let key = crate::auth::resolve_api_key(provider, agent_dir)?;
+    let env_name = format!("{provider}_BASE_URL").to_uppercase();
+    let base = std::env::var(env_name).unwrap_or_else(|_| gateway_base(provider, entry));
+    let meta = ThinkingMeta::for_model(provider, model);
+    let model = model.to_string();
+    Ok(Some(match entry.api.as_str() {
+        "openai-completions" => ProviderDriver::OpenAi(Arc::new(
+            OpenAiDriver::new(base, key, model).with_thinking(meta, None),
+        )),
+        "anthropic-messages" => ProviderDriver::Anthropic(Arc::new(
+            AnthropicDriver::new(base, key, model).with_thinking(meta, None),
+        )),
+        "google-generative-ai" => ProviderDriver::Google(Arc::new(
+            google::GoogleDriver::new(base, key, model).with_thinking(meta, None),
+        )),
+        // WP3 (later in the E5S6 stack) lands these wires — the typed
+        // rejection naming the wire API is the contract, not a gap.
+        other => anyhow::bail!(
+            "provider {provider} model {model} uses wire API {other:?}, which has no core driver yet (it lands in a later E5S6 slice)"
+        ),
+    }))
+}
+
+/// The gateway base for the model's api: the model's catalog `baseUrl` when
+/// present, else the provider's base for that api from the bundled catalog
+/// (the first bundled model of the same api — the snapshot carries one base
+/// per (provider, api) pair, so no second copy of the URL to drift).
+fn gateway_base(provider: &str, entry: &crate::registry::Model) -> String {
+    if let Some(b) = entry.base_url.as_deref().filter(|b| !b.trim().is_empty()) {
+        return b.to_string();
+    }
+    crate::registry::ModelRegistry::bundled()
+        .models_of(provider)
+        .iter()
+        .find(|m| m.api == entry.api && m.base_url.as_deref().is_some_and(|b| !b.trim().is_empty()))
+        .and_then(|m| m.base_url.clone())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1163,8 +1250,12 @@ mod family_tests {
     #[test]
     fn non_completions_families_are_typed_rejections() {
         assert_eq!(not_supported_v0("xai"), Some("responses"));
-        assert_eq!(not_supported_v0("minimax"), Some("anthropic-messages"));
         assert_eq!(not_supported_v0("mistral"), Some("conversations"));
+        assert_eq!(not_supported_v0("openai-codex"), Some("codex-backend"));
+        // E5S6 slice b: minimax(±cn) and the gateways are reachable now —
+        // no longer in the typed-rejection table.
+        assert_eq!(not_supported_v0("minimax"), None);
+        assert_eq!(not_supported_v0("fireworks"), None);
         assert_eq!(not_supported_v0("nope"), None);
     }
 
@@ -1306,6 +1397,151 @@ mod family_tests {
             .to_string();
         assert!(
             err.contains("moonshotai"),
+            "error must name the provider: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&agent_dir);
+    }
+
+    // ── E5S6 slice b: the anthropic-messages family + per-model dispatch ──
+
+    /// E5S6 slice b table test: EVERY gateway model in the committed catalog
+    /// snapshot dispatches by its model `api` — openai-completions → OpenAi,
+    /// anthropic-messages → Anthropic, google-generative-ai → Google — with
+    /// the model's catalog base URL; an api without a core driver (the WP3
+    /// wires) is a typed rejection naming the wire API.
+    #[test]
+    fn e5s6b_gateway_dispatch_table_matches_catalog_snapshot() {
+        let agent_dir =
+            std::env::temp_dir().join(format!("pi-rust-e5s6b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        for p in GATEWAY_PROVIDERS {
+            std::env::remove_var(format!("{p}_BASE_URL").to_uppercase());
+        }
+        std::fs::write(
+            agent_dir.join("auth.json"),
+            serde_json::json!({
+                "fireworks": {"type": "api_key", "key": "key-fireworks"},
+                "opencode": {"type": "api_key", "key": "key-opencode"},
+                "opencode-go": {"type": "api_key", "key": "key-opencode-go"},
+                "vercel-ai-gateway": {"type": "api_key", "key": "key-vercel-ai-gateway"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for p in GATEWAY_PROVIDERS {
+            let path = format!("{}/catalog/data/{p}.json", env!("CARGO_MANIFEST_DIR"));
+            let cat: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for (api, models) in cat.as_object().unwrap() {
+                for m in models.as_object().unwrap().values() {
+                    let id = m["id"].as_str().unwrap();
+                    let expect_base = m["baseUrl"].as_str().unwrap_or("");
+                    match api.as_str() {
+                        "openai-completions" => {
+                            let d = match build_provider(p, Some(id), &agent_dir)
+                                .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
+                            {
+                                Some(ProviderDriver::OpenAi(d)) => d,
+                                other => panic!("{p}/{id}: expected OpenAi, got {other:?}"),
+                            };
+                            assert_eq!(d.base_url(), expect_base, "{p}/{id}");
+                        }
+                        "anthropic-messages" => {
+                            let d = match build_provider(p, Some(id), &agent_dir)
+                                .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
+                            {
+                                Some(ProviderDriver::Anthropic(d)) => d,
+                                other => panic!("{p}/{id}: expected Anthropic, got {other:?}"),
+                            };
+                            assert_eq!(d.base_url(), expect_base, "{p}/{id}");
+                        }
+                        "google-generative-ai" => {
+                            let d = match build_provider(p, Some(id), &agent_dir)
+                                .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
+                            {
+                                Some(ProviderDriver::Google(d)) => d,
+                                other => panic!("{p}/{id}: expected Google, got {other:?}"),
+                            };
+                            assert_eq!(d.base_url(), expect_base, "{p}/{id}");
+                        }
+                        // WP3 wires (openai-responses, typesafe-system-one, …):
+                        // typed rejection naming the wire API — no panic, no
+                        // "unknown provider".
+                        _ => {
+                            let err = build_provider(p, Some(id), &agent_dir)
+                                .unwrap_err()
+                                .to_string();
+                            assert!(err.contains(api), "{p}/{id}: names the wire: {err}");
+                            assert!(err.contains(p) && err.contains(id), "{p}/{id}: {err}");
+                            assert!(!err.contains("unknown provider"), "{p}/{id}: {err}");
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&agent_dir);
+    }
+
+    /// E5S6 slice b table test: minimax / minimax-cn build through the
+    /// Anthropic-compatible driver for EVERY committed-catalog model, the
+    /// provider's catalog base URL, and the catalog's reasoning flag.
+    #[test]
+    fn e5s6b_minimax_family_table_matches_catalog_snapshot() {
+        let agent_dir =
+            std::env::temp_dir().join(format!("pi-rust-e5s6b-mm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        for p in ["minimax", "minimax-cn"] {
+            std::env::remove_var(format!("{p}_BASE_URL").to_uppercase());
+        }
+        std::fs::write(
+            agent_dir.join("auth.json"),
+            serde_json::json!({
+                "minimax": {"type": "api_key", "key": "key-minimax"},
+                "minimax-cn": {"type": "api_key", "key": "key-minimax-cn"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for p in ["minimax", "minimax-cn"] {
+            let path = format!("{}/catalog/data/{p}.json", env!("CARGO_MANIFEST_DIR"));
+            let cat: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let models = &cat["anthropic-messages"];
+            assert!(models.is_object(), "{p}: not an anthropic-messages group");
+            for m in models.as_object().unwrap().values() {
+                let id = m["id"].as_str().unwrap();
+                assert_eq!(m["api"], "anthropic-messages", "{p}/{id}");
+                let drv = build_provider(p, Some(id), &agent_dir)
+                    .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
+                    .expect("driver built");
+                let d = match drv {
+                    ProviderDriver::Anthropic(d) => d,
+                    other => panic!("{p}/{id}: expected Anthropic, got {other:?}"),
+                };
+                assert_eq!(d.base_url(), m["baseUrl"].as_str().unwrap(), "{p}/{id}");
+                assert_eq!(
+                    d.meta.reasoning,
+                    m["reasoning"].as_bool().unwrap_or(false),
+                    "{p}/{id}: reasoning flag",
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&agent_dir);
+    }
+
+    /// E5S6 slice b key-missing path: the typed error names the provider
+    /// (minimax has a mapped env var, so remove it for the hermetic case).
+    #[test]
+    fn e5s6b_missing_key_names_provider() {
+        let agent_dir =
+            std::env::temp_dir().join(format!("pi-rust-e5s6b-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::env::remove_var("MINIMAX_API_KEY");
+        let err = build_provider("minimax", Some("MiniMax-M2.7"), &agent_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("minimax"),
             "error must name the provider: {err}"
         );
         let _ = std::fs::remove_dir_all(&agent_dir);

@@ -16,9 +16,12 @@
 //! listed in the provider's `models`, the provider `api` is
 //! `openai-completions` (the core's built-in OpenAI driver), and the
 //! documented v0 limit holds (E2S1): for a core-builtin provider name, the
-//! bundled catalog entry wins per model id. Other api types (e.g.
-//! `anthropic-messages`) are a typed "not core-native yet" rejection —
-//! never a crash.
+//! bundled catalog entry wins per model id — except the multi-API gateways
+//! (E5S6 slice b), where the models.json entry defines the wire (user
+//! baseUrl + apiKey) and keeps precedence over a colliding bundled id
+//! (upstream parity; the E5S6 bug round 1 regression guard). Other api
+//! types (e.g. `anthropic-messages`) are a typed "not core-native yet"
+//! rejection — never a crash.
 //!
 //! Credential: the provider's `apiKey` (literal or `$ENV_VAR` /
 //! `${ENV_VAR}` interpolation, upstream `resolveConfigValue` template
@@ -296,7 +299,10 @@ impl ModelsJson {
     /// provider definition when the core must serve the model itself —
     /// `Some` when the model is listed, the provider `api` is
     /// `openai-completions`, and (documented v0 limit, E2S1) the model id is
-    /// not a bundled-catalog entry of a core-builtin provider.
+    /// not a bundled-catalog entry of a core-builtin provider — except the
+    /// multi-API gateways, where the models.json entry defines the wire
+    /// (user baseUrl + apiKey) and keeps precedence over a colliding
+    /// bundled id (E5S6 bug round 1).
     pub fn owner(&self, provider: &str, model: &str) -> Option<&Provider> {
         let prov = self.provider(provider)?;
         if !prov.models.iter().any(|m| m.id == model) {
@@ -306,9 +312,13 @@ impl ModelsJson {
             return None; // not core-native yet (other api types)
         }
         if crate::provider::is_builtin_provider(provider)
+            && !crate::provider::is_gateway_provider(provider)
             && ModelRegistry::bundled().resolve(provider, model).is_some()
         {
-            return None; // bundled catalog wins for that id (E2S1 limit)
+            // Bundled catalog wins for that id (E2S1 limit). The gateways
+            // are excluded: a models.json entry defines the wire (user
+            // baseUrl + apiKey) and keeps precedence (E5S6 bug round 1).
+            return None;
         }
         Some(prov)
     }
@@ -563,7 +573,9 @@ mod tests {
     "anthro": { "baseUrl": "http://y", "api": "anthropic-messages",
       "models": [{ "id": "m1" }] },
     "openai": { "baseUrl": "http://proxy", "api": "openai-completions",
-      "models": [{ "id": "gpt-4o" }, { "id": "proxy-only" }] }
+      "models": [{ "id": "gpt-4o" }, { "id": "proxy-only" }] },
+    "opencode": { "baseUrl": "http://gw", "api": "openai-completions",
+      "models": [{ "id": "beam-free" }, { "id": "my-custom-id" }] }
   }
 }"#,
         )
@@ -582,13 +594,32 @@ mod tests {
         assert!(mj.owner("openai", "gpt-4o").is_none());
         // …but a models.json-only id on a builtin name is core-native.
         assert!(mj.owner("openai", "proxy-only").is_some());
+        // Multi-API gateway: the models.json entry keeps precedence even
+        // for a bundled-catalog id (the entry defines the wire — the E5S6
+        // bug-round-1 regression guard). The collision is real (a catalog
+        // change would make the case vacuous):
+        assert!(ModelRegistry::bundled()
+            .resolve("opencode", "beam-free")
+            .is_some());
+        assert!(mj.owner("opencode", "beam-free").is_some());
+        // …and a non-colliding id on a gateway name is core-native too.
+        assert!(mj.owner("opencode", "my-custom-id").is_some());
         // core_models carries exactly the owned entries.
         let cm = mj.core_models();
         let keys: Vec<String> = cm
             .iter()
             .map(|m| format!("{}/{}", m.provider, m.id))
             .collect();
-        assert_eq!(keys, vec!["newprov/m1", "newprov/m2", "openai/proxy-only"]);
+        assert_eq!(
+            keys,
+            vec![
+                "newprov/m1",
+                "newprov/m2",
+                "openai/proxy-only",
+                "opencode/beam-free",
+                "opencode/my-custom-id"
+            ]
+        );
     }
 
     #[test]
