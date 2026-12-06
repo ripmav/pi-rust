@@ -554,6 +554,15 @@ prompts and `CompactionEntry` semantics), reports the outcome in the
 transcript, and is listed as wired in the `/` menu instead of "not supported
 in v0". (Scope note: if the PO would rather grow **E5S5** than add a story,
 add this line to E5S5's acceptance.)
+- **Status: fixed (the TUI slice)** (E5S5 slice 1, 2026-12-05): `/compact
+[instructions]` in the TUI runs the existing compaction path on demand
+(same heuristic, prompts and `CompactionEntry` semantics — the entry gains
+an additive `reason` field, `manual` vs the auto path's `threshold`),
+reports the outcome in the transcript (done / already compacted / too
+small / failed — a failed summary call reports `compact: failed —
+{reason}`), and is listed as wired in the README command list. Fake-model
+runs work (echo-mode fake answers the summary call). Remaining: the RPC
+`compact` command (with E5S3) and headless `--compact` (not built).
 
 ### 2.C — Release-default built-ins: codemode/llama/tool-search must survive the Rust-only sidecar-skip (P1)
 **I want:** a release user without any TS extension still gets the built-in

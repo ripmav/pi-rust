@@ -495,6 +495,8 @@ semantics).
 Wired in v0: `/theme <name>` (WP-607), `/thinking <level>` (E5S2 — the
 level reaches the provider wire), `/model <provider/model>` (argument)
 and `/model` (picker, WP-609), `/resume` (session picker, WP-609),
+`/compact [instructions]` (E5S5 slice 1 — runs the existing compaction
+path on demand, outcome in the transcript),
 `/session` and `/hotkeys` (local info), `/quit`, and every prompt template + extension
 command (the bridge `command` path, M1). The remaining built-ins report
 `not supported in v0`. Thinking/reasoning content streams into the TUI as

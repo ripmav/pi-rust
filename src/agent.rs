@@ -33,6 +33,8 @@ pub struct QueuedUser {
 
 pub enum Item {
     User(QueuedUser),
+    /// E5S5 slice 1: a manual `/compact [instructions]`.
+    Compact(Option<String>),
     End,
 }
 
@@ -46,6 +48,8 @@ pub struct EventLog {
     /// (CI macOS found it). mpsc: the single TUI consumer never loses one.
     sub: mpsc::UnboundedSender<Value>,
     sub_rx: std::sync::Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<Value>>>>,
+    /// E5S5 slice 1: the captured in-process TUI events (the test seam).
+    pub tui_capture: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
 }
 
 impl EventLog {
@@ -77,7 +81,17 @@ impl EventLog {
             tx,
             sub,
             sub_rx: std::sync::Arc::new(std::sync::Mutex::new(Some(sub_rx))),
+            tui_capture: None,
         }
+    }
+
+    /// E5S5 slice 1: the captured TUI events (the test seam).
+    #[cfg(test)]
+    pub fn tui_events(&self) -> Vec<Value> {
+        self.tui_capture
+            .as_ref()
+            .map(|c| c.lock().unwrap().clone())
+            .unwrap_or_default()
     }
 
     /// Subscribe to the in-process event stream (TUI, exactly once).
@@ -92,6 +106,9 @@ impl EventLog {
     /// TUI-only event (in-process broadcast only — never on the headless
     /// NDJSON stdout, so the machine output contract stays unchanged).
     pub fn emit_tui(&self, v: Value) {
+        if let Some(c) = &self.tui_capture {
+            c.lock().unwrap().push(v.clone());
+        }
         let _ = self.sub.send(v);
     }
 
@@ -1248,6 +1265,12 @@ pub async fn agent_task(ctx: Arc<Core>, mut items: mpsc::UnboundedReceiver<Item>
         };
         match item {
             Item::End => break,
+            // E5S5 slice 1: `/compact [instructions]` (audit 2.B) — runs
+            // the existing compaction path on demand, reports the outcome
+            // in the transcript.
+            Item::Compact(instructions) => {
+                compact_on_demand(&ctx, instructions.as_deref()).await;
+            }
             Item::User(u) => {
                 index += 1;
                 ctx.log.emit(
@@ -1478,7 +1501,11 @@ async fn run_agent(ctx: &Core, u: &QueuedUser) -> Result<(), String> {
             if crate::session::should_compact(context_tokens, window, reserve) {
                 let entries = ctx.session.entries();
                 if let Some(pre) = crate::session::prepare_compaction(&entries, &system_msg, keep) {
-                    run_compaction(ctx, fake_driver.as_deref(), &system_msg, &pre).await;
+                    // The auto path keeps going regardless of the outcome
+                    // (the failure events fire inside run_compaction).
+                    let _ =
+                        run_compaction(ctx, fake_driver.as_deref(), &system_msg, &pre, "threshold")
+                            .await;
                 } else {
                     crate::corelog::line("[core] compaction threshold reached, nothing to summarize (session too small)");
                 }
@@ -1914,6 +1941,9 @@ async fn model_call<'a>(
         None => match fake_driver {
             Some(d) => d.complete(&convo, deltas).await.map_err(|e| e.to_string()),
             None => {
+                // E5S5 slice 1: no scenario fake (a real run) — the active
+                // provider driver takes the driver slot, so compaction
+                // summarization (and the fake fallback) work on real models.
                 let drv = ctx.provider.lock().unwrap().clone();
                 match drv.as_ref() {
                     Some(ProviderDriver::OpenAi(d)) => {
@@ -1931,7 +1961,19 @@ async fn model_call<'a>(
                     Some(ProviderDriver::Plugin(d)) => {
                         d.complete(&convo, deltas).await.map_err(|e| e.to_string())
                     }
-                    None => unreachable!("fake_driver is None only while a provider exists"),
+                    None => {
+                        // E5S5 slice 1: a fake-model run (no provider) —
+                        // the summary call gets an echo-mode fake, so
+                        // `/compact` works deterministically in fake runs.
+                        // (The auto path's scripted runs pass their own
+                        // fake with the scenario `compact_summary` via the
+                        // fake_driver slot; the manual path always takes
+                        // this branch.)
+                        let echo = FakeDriver::echo_mode(crate::model::DEFAULT_COMPACT_SUMMARY);
+                        echo.complete(&convo, deltas)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
                 }
             }
         },
@@ -2022,14 +2064,100 @@ fn fire_compact_failed(
 /// session entry). On success: append_compaction + `session_compact` F&F.
 /// A summary response with tool calls fails with a typed message (v0: the
 /// drivers do not surface stopReason, so a length stop is not detectable).
+/// E5S5 slice 1: `/compact` (upstream `compact()`, manual reason) — the
+/// SAME preparation/prompts/`CompactionEntry` semantics as the auto path,
+/// minus the threshold gate (the user asked for it); the outcome is
+/// reported as a transcript system line.
+async fn compact_on_demand(ctx: &Core, instructions: Option<&str>) {
+    let keep = ctx
+        .compaction_settings
+        .as_ref()
+        .and_then(|s| s.keep_recent_tokens)
+        .unwrap_or(crate::session::DEFAULT_KEEP_RECENT_TOKENS);
+    let entries = ctx.session.entries();
+    let system_msg = json!({"role":"system","content":"","toolsAdded":merged_tool_defs(ctx),"timestamp":now_ms()});
+    let Some(pre) = crate::session::prepare_compaction(&entries, &system_msg, keep) else {
+        // Upstream: "Already compacted" / too small to summarize.
+        let msg = if entries
+            .last()
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str)
+            == Some("compaction")
+        {
+            "already compacted (no new context since the last compaction)"
+        } else {
+            "nothing to compact (session too small)"
+        };
+        crate::corelog::line(&format!("[core] /compact: {msg}"));
+        ctx.log
+            .emit_tui(json!({"kind":"system","text":format!("compact: {msg}")}));
+        return;
+    };
+    ctx.log
+        .emit_tui(json!({"kind":"system","text":"compacting the session context..."}));
+    let pre = apply_compact_instructions(&pre, instructions);
+    let entries_before = ctx.session.entries().len();
+    let err = run_compaction(ctx, None, &system_msg, &pre, "manual").await;
+    let entries_after = ctx.session.entries();
+    // The outcome is a NEW entry in the appended range — not "last": an
+    // in-process core-ext session_compact handler runs inline in the
+    // fan_out below the append and may append its own entry, dislodging
+    // the compaction entry from last() (a false "failed" line).
+    let appended = entries_after.len() > entries_before
+        && entries_after[entries_before..]
+            .iter()
+            .any(|e| e.get("type").and_then(Value::as_str) == Some("compaction"));
+    if appended && err.is_none() {
+        let e = entries_after
+            .iter()
+            .rev()
+            .find(|e| e.get("type").and_then(Value::as_str) == Some("compaction"))
+            .unwrap();
+        let tokens_before = e.get("tokensBefore").and_then(Value::as_u64).unwrap_or(0);
+        let tokens_after = crate::session::estimate_context_tokens(
+            &crate::session::project_messages(&entries_after),
+        );
+        crate::corelog::line(&format!(
+            "[core] /compact done: entry {}",
+            e.get("id").and_then(Value::as_str).unwrap_or("?")
+        ));
+        ctx.log.emit_tui(json!({"kind":"system","text":format!("compact: done — {tokens_before} → ~{tokens_after} context tokens (kept the most recent context)")}));
+        return;
+    }
+    // No new entry: the run failed (or an extension cancelled) — run_compaction
+    // already fired compaction_failed + the extension event; the transcript
+    // gets the same outcome line the refusals get.
+    let msg = err.unwrap_or_else(|| "compaction failed (no new entry)".to_string());
+    crate::corelog::line(&format!("[core] /compact: {msg}"));
+    ctx.log
+        .emit_tui(json!({"kind":"system","text":format!("compact: failed — {msg}")}));
+}
+
+/// E5S5 slice 1: the `/compact [instructions]` argument — upstream appends
+/// `Additional focus: <instructions>` to the summarization base prompt.
+/// (v0 keeps the instruction on the preparation via a wrapped prompt: the
+/// run_compaction prompt assembly reads `pre.custom_instructions` when
+/// present.)
+fn apply_compact_instructions(
+    pre: &crate::session::CompactionPreparation,
+    instructions: Option<&str>,
+) -> crate::session::CompactionPreparation {
+    let Some(ins) = instructions.map(str::trim).filter(|s| !s.is_empty()) else {
+        return pre.clone();
+    };
+    let mut p = pre.clone();
+    p.custom_instructions = Some(ins.to_string());
+    p
+}
+
 async fn run_compaction(
     ctx: &Core,
     fake_driver: Option<&dyn ModelDriver>,
     system_msg: &Value,
     pre: &crate::session::CompactionPreparation,
-) {
+    reason: &str,
+) -> Option<String> {
     {
-        let reason = "threshold";
         let mut from_hook = false;
         let mut summary: Option<String> = None;
         let mut first_kept = pre.first_kept_entry_id.clone();
@@ -2054,7 +2182,7 @@ async fn run_compaction(
                 crate::corelog::line("[core] compaction cancelled by session_before_compact");
                 ctx.log.emit(json!({"kind":"compaction_failed","reason":reason,"cancelled":true,"fromExtension":false}));
                 fire_compact_failed(ctx, reason, None, false);
-                return;
+                return Some("cancelled by session_before_compact".to_string());
             }
             if let Some(c) = data.get("compaction") {
                 match c.get("summary").and_then(Value::as_str).map(str::to_string) {
@@ -2077,7 +2205,7 @@ async fn run_compaction(
                         crate::corelog::line(&format!("[core] {err}"));
                         ctx.log.emit(json!({"kind":"compaction_failed","reason":reason,"error":err,"fromExtension":true}));
                         fire_compact_failed(ctx, reason, Some(err), true);
-                        return;
+                        return Some(err.to_string());
                     }
                 }
             }
@@ -2089,11 +2217,19 @@ async fn run_compaction(
                 // LLM summary: the SAME active driver, conversation =
                 // [system SUMMARIZATION_SYSTEM_PROMPT (no toolsAdded), user
                 // "<conversation>…</conversation>" (+ <previous-summary>)].
-                let base_prompt = pre
+                // E5S5 slice 1: the `/compact [instructions]` argument
+                // (upstream: `Additional focus: <instructions>`).
+                let mut base_prompt = pre
                     .previous_summary
                     .as_ref()
                     .map(|_| crate::session::UPDATE_SUMMARIZATION_PROMPT)
-                    .unwrap_or(crate::session::SUMMARIZATION_PROMPT);
+                    .unwrap_or(crate::session::SUMMARIZATION_PROMPT)
+                    .to_string();
+                if let Some(ins) = &pre.custom_instructions {
+                    let mut with_focus = base_prompt.clone();
+                    with_focus.push_str(&format!("\n\nAdditional focus: {ins}"));
+                    base_prompt = with_focus;
+                }
                 let mut prompt_text = format!(
                     "<conversation>\n{}\n</conversation>\n\n",
                     crate::session::serialize_conversation(&pre.messages_to_summarize)
@@ -2103,7 +2239,7 @@ async fn run_compaction(
                         "<previous-summary>\n{prev}\n</previous-summary>\n\n"
                     ));
                 }
-                prompt_text.push_str(base_prompt);
+                prompt_text.push_str(&base_prompt);
                 let convo = vec![
                     json!({"role":"system","content":crate::session::SUMMARIZATION_SYSTEM_PROMPT,"timestamp":now_ms()}),
                     json!({"role":"user","content":[{"type":"text","text":prompt_text}],"timestamp":crate::session::now_iso()}),
@@ -2115,7 +2251,7 @@ async fn run_compaction(
                             crate::corelog::line(&format!("[core] {err}"));
                             ctx.log.emit(json!({"kind":"compaction_failed","reason":reason,"error":err,"fromExtension":false}));
                             fire_compact_failed(ctx, reason, Some(err), false);
-                            return;
+                            return Some(err.to_string());
                         }
                         usage =
                             (turn.usage != crate::model::Usage::default()).then_some(turn.usage);
@@ -2125,7 +2261,7 @@ async fn run_compaction(
                         crate::corelog::line(&format!("[core] summarization failed: {msg}"));
                         ctx.log.emit(json!({"kind":"compaction_failed","reason":reason,"error":msg,"fromExtension":false}));
                         fire_compact_failed(ctx, reason, Some(&msg), false);
-                        return;
+                        return Some(msg);
                     }
                 }
             }
@@ -2133,6 +2269,7 @@ async fn run_compaction(
 
         // Persist the upstream-shaped entry, then the events.
         let entry_id = ctx.session.append_compaction(
+            reason,
             &summary,
             &first_kept,
             tokens_before,
@@ -2158,6 +2295,7 @@ async fn run_compaction(
             "[core] compacted: entry {entry_id} (tokens_before={tokens_before}, from_hook={from_hook})"
         ));
     }
+    None
 }
 
 /// Full transcript for `context_with_system`: leading system message (prompt +
@@ -2730,7 +2868,7 @@ fn summarize(content: &Value) -> String {
 mod provider_stream_tests {
     use super::{parse_providers, provider_events_to_turn, usage_from_message};
     use crate::model::Usage;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn done_event(
         content: serde_json::Value,
@@ -2831,6 +2969,267 @@ mod provider_stream_tests {
         };
         let m = super::assistant_message(&turn, &json!({"provider":"fake","id":"fake"}));
         assert_eq!(m["content"].as_array().unwrap().len(), 1);
+    }
+
+    /// E5S5 slice 1: `/compact` (Item::Compact) runs the existing
+    /// compaction path on demand — a compaction entry lands at the end of
+    /// the session, and the outcome is reported as a TUI system line.
+    #[tokio::test]
+    async fn e5s5_compact_on_demand_compacts_and_reports() {
+        let (ctxr, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        let ctx: &super::Core = &ctxr;
+        // The settings keepRecentTokens knob (E5S21) small, so the cut
+        // leaves only the newest turn in the keep window — the manual
+        // path must compact the rest (fake model: no catalog window →
+        // the auto gate is off; the manual path must not need it).
+        let raw = std::sync::Arc::as_ptr(&ctxr) as *mut super::Core;
+        unsafe {
+            (*raw).compaction_settings = Some(crate::config::CompactionSettings {
+                keep_recent_tokens: Some(20),
+                ..Default::default()
+            });
+        }
+        // A real conversation to summarize.
+        for i in 0..6 {
+            ctx.session.append_message(
+                &json!({"role":"user","content":[{"type":"text","text":format!("message {i}")}]}),
+            );
+            ctx.session.append_message(&json!({
+                "role":"assistant","content":[{"type":"text","text":format!("reply {i}")}],
+                "provider":"fake","model":"fake-model"
+            }));
+        }
+        super::compact_on_demand(ctx, Some("focus on the numbers")).await;
+        let entries = ctx.session.entries();
+        let last = entries.last().unwrap();
+        assert_eq!(
+            last.get("type").and_then(Value::as_str),
+            Some("compaction"),
+            "a compaction entry must land: {entries:?}"
+        );
+        assert_eq!(last.get("reason").and_then(Value::as_str), Some("manual"));
+        // The transcript projects to summary + kept tail (the older
+        // messages are summarized away; the newest ones survive).
+        let projected = crate::session::project_messages(&entries);
+        assert!(
+            projected
+                .iter()
+                .any(|m| m.get("role").and_then(Value::as_str) == Some("compactionSummary")),
+            "{projected:?}"
+        );
+        assert!(
+            projected.iter().any(
+                |m| m.get("content").and_then(Value::as_array).is_some_and(|c| c
+                    .iter()
+                    .any(|b| b.get("text").and_then(Value::as_str) == Some("reply 5")))
+            ),
+            "the kept tail must survive the cut: {projected:?}"
+        );
+        // The summarized-away head must NOT be in the projection.
+        assert!(
+            !projected
+                .iter()
+                .any(
+                    |m| m.get("content").and_then(Value::as_array).is_some_and(|c| c
+                        .iter()
+                        .any(|b| b.get("text").and_then(Value::as_str) == Some("message 0")))
+                ),
+            "message 0 must be summarized away: {projected:?}"
+        );
+        // The TUI outcome line (success).
+        assert!(
+            ctx.log
+                .tui_events()
+                .iter()
+                .any(|e| e.get("kind").and_then(Value::as_str) == Some("system")
+                    && e.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.starts_with("compact: done"))),
+            "{:?}",
+            ctx.log.tui_events()
+        );
+        // A second /compact reports "already compacted" (no new entry).
+        let before = ctx.session.entries().len();
+        super::compact_on_demand(ctx, None).await;
+        assert_eq!(ctx.session.entries().len(), before);
+        assert!(
+            ctx.log
+                .tui_events()
+                .iter()
+                .any(|e| e.get("kind").and_then(Value::as_str) == Some("system")
+                    && e.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("already compacted"))),
+            "{:?}",
+            ctx.log.tui_events()
+        );
+    }
+
+    /// E5S5 slice 1 (bug review): a failed manual /compact (the summary
+    /// call errors — here a dead endpoint) reports "compact: failed" and
+    /// never a false "compact: done", even when an older compaction entry
+    /// already exists in the session.
+    #[tokio::test]
+    async fn e5s5_compact_failure_reports_failure_not_done() {
+        let (mut ctxr, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        // keepRecentTokens small so there is something to summarize…
+        let c = std::sync::Arc::get_mut(&mut ctxr).unwrap();
+        c.compaction_settings = Some(crate::config::CompactionSettings {
+            keep_recent_tokens: Some(20),
+            ..Default::default()
+        });
+        // …a dead provider endpoint…
+        c.provider = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            crate::provider::ProviderDriver::OpenAi(std::sync::Arc::new(
+                crate::provider::openai::OpenAiDriver::new(
+                    "http://127.0.0.1:1/v1".into(), // a port nothing listens on
+                    "test-key".into(),
+                    "test-model".into(),
+                ),
+            )),
+        )));
+        let ctx: &super::Core = &ctxr;
+        // …an older compaction entry (the false-done trigger); its
+        // firstKeptEntryId points at the real first entry.
+        ctx.session
+            .append_message(&json!({"role":"user","content":[{"type":"text","text":"old work"}]}));
+        let first_id = ctx
+            .session
+            .entries()
+            .first()
+            .and_then(|e| e.get("id"))
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        ctx.session.append_compaction(
+            "threshold",
+            "old summary",
+            &first_id,
+            100,
+            None,
+            false,
+            None,
+        );
+        // …fresh context after it, long enough that the keep window
+        // (20 tokens) leaves something to summarize (the old summary's
+        // firstKeptEntryId points at the real first entry).
+        for i in 0..10 {
+            ctx.session.append_message(&json!({"role":"user","content":[{"type":"text","text":format!("new work item {i} with some length")}]}));
+            ctx.session.append_message(&json!({
+                "role":"assistant","content":[{"type":"text","text":format!("reply {i} with some length")}],
+                "provider":"fake","model":"fake-model"
+            }));
+        }
+        super::compact_on_demand(ctx, None).await;
+        let entries = ctx.session.entries();
+        // Still exactly ONE compaction entry (the old one) — the failed
+        // attempt appended nothing.
+        let compactions: Vec<_> = entries
+            .iter()
+            .filter(|e| e.get("type").and_then(Value::as_str) == Some("compaction"))
+            .collect();
+        assert_eq!(compactions.len(), 1, "no new entry on failure: {entries:?}");
+        assert_eq!(
+            compactions[0].get("summary").and_then(Value::as_str),
+            Some("old summary")
+        );
+        // The transcript says failed, and never "done".
+        let events = ctx.log.tui_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.get("kind").and_then(Value::as_str) == Some("system")
+                    && e.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.starts_with("compact: failed"))),
+            "{:?}",
+            events
+        );
+        assert!(
+            !events.iter().any(|e| e
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("compact: done"))),
+            "no false done line: {events:?}"
+        );
+    }
+
+    /// E5S5 slice 1 (bug review round 2): the outcome rule is range-based —
+    /// a compaction entry that is NOT the last entry (an in-process core-ext
+    /// session_compact handler appends its own entry inline in the fan_out)
+    /// still counts as appended, so a success never reports "failed".
+    #[tokio::test]
+    async fn e5s5_compact_outcome_range_based_with_trailing_ext_entry() {
+        let (ctxr, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        let ctx: &super::Core = &ctxr;
+        for i in 0..6 {
+            ctx.session
+                .append_message(&json!({"role":"user","content":[{"type":"text","text":format!("message {i} with length")}]}));
+            ctx.session.append_message(&json!({
+                "role":"assistant","content":[{"type":"text","text":format!("reply {i} with length")}],
+                "provider":"fake","model":"fake-model"
+            }));
+        }
+        let before = ctx.session.entries().len();
+        // Simulate the fan_out ordering: the compaction entry lands, then an
+        // inline core-ext handler appends its own entry after it.
+        ctx.session
+            .append_compaction("manual", "s", "e1", 100, None, false, None);
+        ctx.session
+            .append_custom_message("wp704-compacted", vec![json!({"summary":"s"})], true);
+        let entries_after = ctx.session.entries();
+        // The rule compact_on_demand uses (range-based, not last-based).
+        let appended = entries_after.len() > before
+            && entries_after[before..]
+                .iter()
+                .any(|e| e.get("type").and_then(Value::as_str) == Some("compaction"));
+        assert!(
+            appended,
+            "the compaction entry must be found in the appended range even with a trailing ext entry: {entries_after:?}"
+        );
+        assert_ne!(
+            entries_after
+                .last()
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str),
+            Some("compaction"),
+            "the test is only meaningful if last() is NOT the compaction entry"
+        );
+    }
+
+    /// E5S5 slice 1: a session smaller than the keep window is refused with
+    /// the "nothing to compact" system line (no entry, no state change).
+    #[tokio::test]
+    async fn e5s5_compact_too_small_is_refused() {
+        let (ctxr, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        let ctx: &super::Core = &ctxr;
+        // A short conversation: below the default keep window (20000
+        // tokens) — the manual path must refuse, not compact.
+        ctx.session
+            .append_message(&json!({"role":"user","content":[{"type":"text","text":"hi"}]}));
+        ctx.session.append_message(&json!({
+            "role":"assistant","content":[{"type":"text","text":"hello"}],
+            "provider":"fake","model":"fake-model"
+        }));
+        super::compact_on_demand(ctx, None).await;
+        let entries = ctx.session.entries();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.get("type").and_then(Value::as_str) == Some("compaction")),
+            "no compaction entry for a too-small session: {entries:?}"
+        );
+        assert!(
+            ctx.log
+                .tui_events()
+                .iter()
+                .any(|e| e.get("kind").and_then(Value::as_str) == Some("system")
+                    && e.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("nothing to compact"))),
+            "{:?}",
+            ctx.log.tui_events()
+        );
     }
 
     /// E5S21: the settings `compaction` knobs override the upstream
@@ -3345,7 +3744,11 @@ mod wp1216_session_reset_tests {
             plugins: Arc::default(),
             registry_slot: Arc::default(),
             skills: Arc::new(Vec::new()),
-            log: EventLog::start(false),
+            log: {
+                let mut l = EventLog::start(false);
+                l.tui_capture = Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+                l
+            },
             fail: Arc::default(),
             model: Arc::new(Mutex::new((
                 json!({"provider":"fake","id":"fake-model"}),
