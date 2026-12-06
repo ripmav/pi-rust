@@ -158,6 +158,7 @@ milestone (all milestone stacks are merged into `main`):
 | upstream session-file format, `--resume`/`--fork` | ✅ M3 |
 | `~/.pi/agent` config, model catalog, auth storage | ✅ M3 |
 | built-in tools parity (read/write/edit/bash) | ✅ M5 |
+| remaining built-ins (grep/find/ls + Windows `powershell`) + tool selection — `defaultTools` (upstream array form; bare names replace, `+name`/`-name` modify), `--tools`/`-t` (allowlist or modifiers), `--exclude-tools`/`-xt` (name/`*` patterns), `--no-builtin-tools`/`-nbt`, `--no-tools`/`-nt`; the default model set stays the upstream four, the full registry (eight) is the selection/override target; divergences: no `ensureTool` auto-download (`rg`/`fd` must be on PATH), no Windows `minimatch` fallback | ✅ E5S4 |
 | real human dialog answers (select/confirm/input/editor) | ✅ M6 (TUI) |
 | TUI: themes, keybindings, pickers, slash commands, print/json modes | ✅ M6 |
 | `registerProvider` (custom providers invoked) | ✅ M7 |
