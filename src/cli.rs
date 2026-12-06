@@ -424,6 +424,15 @@ pub async fn run() -> Result<i32> {
     // Agent dir (S6): --agent-dir > PI_CODING_AGENT_DIR > ~/.pi/agent
     // (upstream getAgentDir). --isolated forces a fresh temp dir (the M1
     // hermetic behavior, now opt-in).
+    // E5S18 (P0-1): the first-run gate counts only the DEFAULT agent dir —
+    // any override (flag, env, --isolated) is hermetic-by-construction and
+    // never prompts (upstream `shouldRunFirstTimeSetup` skips on
+    // ENV_AGENT_DIR).
+    let explicit_agent_dir = agent_dir.is_some()
+        || std::env::var("PI_CODING_AGENT_DIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .is_some();
     let agent_dir = if isolated {
         std::env::temp_dir().join(format!("pi-rust-agent-{}", uuid::Uuid::new_v4()))
     } else {
@@ -605,7 +614,7 @@ pub async fn run() -> Result<i32> {
     // host-fed config (both no-ops for untrusted projects). Invalid
     // project files are rejected without breaking the session (upstream:
     // load errors are collected, never fatal); the messages are logged.
-    let agent_config =
+    let mut agent_config =
         match crate::config::merge_project_settings(agent_config.clone(), &cwd, project_trusted) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -613,6 +622,31 @@ pub async fn run() -> Result<i32> {
                 agent_config
             }
         };
+    // E5S18 (P0-1): a fresh install (the default agent dir without
+    // settings.json/auth.json) must not silently boot into the `fake` echo
+    // model. Non-interactive runs fail with a typed, actionable error;
+    // interactive runs get the first-run flow (below, before the TUI).
+    // An explicit `--provider` (incl. `fake`) or a configured
+    // `defaultProvider` is a made choice — no error.
+    if !tui_mode
+        && !bench
+        && !list_sessions
+        && !explicit_agent_dir
+        && crate::first_run::is_fresh_default_install(&agent_dir, true)
+        && provider_flag.is_none()
+        && agent_config.default_provider.is_none()
+    {
+        bail!(
+            "No model is configured — this looks like a fresh install ({} has no settings.json or auth.json).\n\
+             Configure one:\n  \
+             pi-rust auth login <provider>    (e.g. anthropic, openai, google; --no-browser prints the URL)\n  \
+             or set \"defaultProvider\"/\"defaultModel\" in {}/settings.json\n  \
+             or pass --provider <id> (and --model <id>)\n\
+             (the fake test model needs --provider fake explicitly)",
+            agent_dir.display(),
+            agent_dir.display()
+        );
+    }
     let (mcp_config, mcp_warnings) =
         crate::config::merge_project_mcp(mcp_config.clone(), &cwd, project_trusted);
     for w in mcp_warnings {
@@ -708,7 +742,7 @@ pub async fn run() -> Result<i32> {
     } else {
         json!({"id":model_id,"provider":provider_name})
     };
-    let model_label = format!(
+    let mut model_label = format!(
         "{}/{}",
         initial_model
             .get("provider")
@@ -1462,6 +1496,30 @@ pub async fn run() -> Result<i32> {
     // until the user quits (Item::End). Non-interactive: seed the scripted
     // runs and end immediately.
     if tui_mode {
+        // E5S18 (P0-1): the first-run flow — a fresh DEFAULT agent dir
+        // starts with the theme/model wizard instead of silently echoing
+        // fake. A raw-mode terminal loop runs BEFORE the TUI takes over
+        // the screen; a terminal error degrades to the normal start
+        // (the non-interactive path already guards the headless case).
+        let mut first_run: Option<crate::first_run::FirstRunOutcome> = None;
+        if !explicit_agent_dir && crate::first_run::is_fresh_default_install(&agent_dir, true) {
+            match crate::first_run::run(&agent_dir) {
+                Ok(o) => first_run = o,
+                Err(e) => eprintln!("[first-run] {e}"),
+            }
+        }
+        // The flow's theme choice becomes the starting theme (the fresh
+        // config has no theme; the WP-607 block below consumes it).
+        if let Some(fr) = &first_run {
+            if agent_config.theme.is_none() {
+                agent_config.theme = Some(fr.theme.clone());
+            }
+            // The explicit fake choice is marked unmistakably (P0-1
+            // acceptance): `fake/fake (test model)` in the status bar.
+            if fr.fake_chosen {
+                model_label = "fake/fake (test model)".to_string();
+            }
+        }
         // WP-606: upstream keybinding schema + <agentDir>/keybindings.json.
         // An invalid file is logged (with the valid actions) and the TUI
         // starts on the defaults with the error in the status bar.

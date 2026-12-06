@@ -10,6 +10,7 @@ mod corelog;
 mod discovery;
 mod edit_diff;
 mod ext_new;
+mod first_run;
 mod mcp;
 mod model;
 mod models_json;

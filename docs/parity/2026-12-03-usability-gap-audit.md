@@ -120,7 +120,7 @@ degradation of the daily loop; **P2** = nice-to-have. Evidence paths:
 - **Upstream counterpart:** `U/src/modes/interactive/components/first-time-setup.ts`
   (first-run dialog), `login-dialog.ts`, `model-selector.ts`;
   `U/docs/quickstart.md`.
-- **Tracking:** **tracked — E5S18** (proposal 2.A recorded in [epics.md](../epics.md) 2026-12-05).
+- **Tracking:** **fixed — E5S18 (PR #221)**: fresh DEFAULT-agent-dir installs no longer silently boot into `fake` — the interactive start shows a first-run wizard (theme → provider `auth login` hint / explicit fake / skip, writing `settings.json` to end the gate), and a fresh non-interactive run without `--provider`/`defaultProvider` fails with a typed, actionable error naming `auth login` / `settings.json` / `--provider`. Divergences from upstream `first-time-setup.ts`: no "system" theme (v0 themes are dark/light), no analytics step, the provider step points at the `auth login` subcommand; the upstream official-distribution/`PI_EXPERIMENTAL` gate is replaced by the always-on fresh default-dir gate. Hermetic agent dirs (`--agent-dir`/`PI_CODING_AGENT_DIR`/`--isolated`) and migrating installs (either file present) are unaffected.
 
 #### P0-2 — System prompt is a one-line placeholder; no context-file discovery
 - **Symptom:** every real session runs with the base prompt
