@@ -43,9 +43,11 @@ fn session_dir_is_consumed() {
     let agent = home.join("agent");
     std::fs::create_dir_all(&agent).unwrap();
     let custom = home.join("custom-sessions");
+    // serde_json builds the file: a raw `format!` would leave Windows
+    // path backslashes unescaped (invalid JSON escape on CI).
     std::fs::write(
         agent.join("settings.json"),
-        format!("{{\"sessionDir\":\"{}\"}}", custom.display()),
+        serde_json::json!({ "sessionDir": custom.display().to_string() }).to_string(),
     )
     .unwrap();
     let out = spawn(
