@@ -1958,6 +1958,15 @@ async fn model_call<'a>(
                     Some(ProviderDriver::Bedrock(d)) => {
                         d.complete(&convo, deltas).await.map_err(|e| e.to_string())
                     }
+                    Some(ProviderDriver::Mistral(d)) => {
+                        d.complete(&convo, deltas).await.map_err(|e| e.to_string())
+                    }
+                    Some(ProviderDriver::Responses(d)) => {
+                        d.complete(&convo, deltas).await.map_err(|e| e.to_string())
+                    }
+                    Some(ProviderDriver::SystemOne(d)) => {
+                        d.complete(&convo, deltas).await.map_err(|e| e.to_string())
+                    }
                     Some(ProviderDriver::Plugin(d)) => {
                         d.complete(&convo, deltas).await.map_err(|e| e.to_string())
                     }
