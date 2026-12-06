@@ -85,11 +85,17 @@ The payload per field (the code's doc comments, verbatim):
 - `abi_version` — the host's ABI version (checked against
   `PI_EXT_CORE_API_VERSION`).
 - `initial_ctx` — the host's initial context seed (JSON: `{ mode, hasUi?,
-  cwd?, sessionName?, model?, thinkingLevel?, paneTimeoutMs? }`) or NULL
+  cwd?, sessionName?, model?, thinkingLevel?, paneTimeoutMs?, activeTools?,
+  logFile? }`) or NULL
   (defaults: the host process's cwd, headless, the 30 s pane timeout);
   a malformed payload → logged defaults. `paneTimeoutMs` is the pane's
   capability timeout override (ms) — the core target's counterpart of the
   stdio handshake's negotiated `timeoutMs` (see Custom panes).
+  `logFile` (in-process hosts — the Rust core in TUI mode) routes the
+  init-phase diagnostics (the `ready` report, a rejected load-time MCP
+  forward) to that file instead of raw stderr, which would leak onto the
+  terminal before the TUI takes the screen (usability audit 2026-12-03,
+  P2-8); absent or unopenable → stderr.
 - `register_tool` — `ready.tools` entry JSON.
 - `on` — subscribe to a v6 event name (fire-and-forget or decision); the
   host only sends subscribed events.
@@ -454,7 +460,9 @@ handle and block the calling thread on the answer.
 
 The core's `initial_ctx` seed (the context the extension gets at init —
 the core target has no handshake, so the seed is the only load-time
-context): `{ mode, hasUi, cwd, model, thinkingLevel }`.
+context): `{ mode, hasUi, cwd, model, thinkingLevel, activeTools,
+logFile? }` — `logFile` is the TUI log file (`<agentDir>/tui-stderr.log`)
+in TUI mode, absent headless (P2-8).
 
 ### The packed install layout
 

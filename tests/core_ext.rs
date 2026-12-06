@@ -1159,3 +1159,122 @@ fn plan_mode_resume_restore_e2e_in_the_real_core() {
     assert_eq!(plan_entries[2]["data"]["todos"], json!([]));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// P2-8 (usability audit 2026-12-03): in TUI mode the in-process
+/// core-ext init line (`[pi-ext] core extension ready: …`) must land in
+/// the agent-dir TUI log file, NOT on the terminal — the raw `eprintln!`
+/// leaked six lines onto the screen before the alt screen was entered
+/// (release runs bundle the six core extensions). PTY harness: start the
+/// TUI with a packed `hello` core-ext (no TS extensions — the Rust-only
+/// rule, no sidecar), wait for the ready status bar, exit, and capture
+/// the raw stream (the negative assertion) next to the log file (the
+/// positive one).
+const PYTHON_CORE_EXT_TUI_LOG: &str = r#"
+import os, pty, select, sys, time, fcntl, termios, struct
+
+BIN = os.path.join(sys.argv[1], "target", "debug", "pi-rust")
+WORKDIR = sys.argv[2]
+AGENT_DIR = sys.argv[3]
+CORE_EXT_DIR = sys.argv[4]
+RAW_PATH = sys.argv[5]
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["PI_RUST_CORE_EXT_DIR"] = CORE_EXT_DIR
+    os.chdir(WORKDIR)
+    os.execvp(BIN, [BIN, "--provider", "fake", "--agent-dir", AGENT_DIR])
+
+# pty.fork() defaults to a 0x0 window; give the TUI an 80x24 screen.
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+
+raw = bytearray()
+end = time.time() + 20
+ok = False
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        raw += data
+        if b"fake/fake" in bytes(raw):
+            ok = True
+            break
+if ok:
+    os.write(fd, b"\x04")                             # ctrl+d: app.exit (empty editor)
+    end = time.time() + 5                               # drain the exit output
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if not r:
+            continue
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        raw += data
+try:
+    os.close(fd)
+except OSError:
+    pass
+_, status = os.waitpid(pid, 0)
+code = os.waitstatus_to_exitcode(status)
+with open(RAW_PATH, "wb") as f:
+    f.write(raw)
+sys.stderr.write("===EXIT %d READY=%d RAWBYTES=%d\n" % (code, int(ok), len(raw)))
+sys.exit(0 if (code == 0 and ok) else 11)
+"#;
+
+#[test]
+fn tui_mode_core_ext_init_lines_go_to_the_log_file() {
+    // WP-1008: the PTY harness needs the POSIX pty module; Windows runs the
+    // headless suite only (manual TUI smoke checklist instead).
+    if cfg!(windows) {
+        eprintln!("skipping: PTY harness unavailable on Windows (WP-1008)");
+        return;
+    }
+    let tmp = tmp_dir("tui-log");
+    let dir = packed_hello(&tmp, None, 2);
+    let agent = tmp.join("agent");
+    let raw_path = tmp.join("pty-raw.bin");
+    let py = tmp.join("core_ext_tui_log.py");
+    std::fs::write(&py, PYTHON_CORE_EXT_TUI_LOG).unwrap();
+    let out = Command::new("python3")
+        .args([
+            py.display().to_string().as_str(),
+            repo().display().to_string().as_str(),
+            tmp.display().to_string().as_str(),
+            agent.display().to_string().as_str(),
+            dir.display().to_string().as_str(),
+            raw_path.display().to_string().as_str(),
+        ])
+        .output()
+        .expect("running core-ext TUI pty harness");
+    let harness_ok = out.status.code() == Some(0);
+    let log_file = agent.join("tui-stderr.log");
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        harness_ok,
+        "pty harness failed (TUI never ready / exit != 0): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Positive: the ready line lands in the TUI log file.
+    assert!(
+        log.contains("[pi-ext] core extension ready"),
+        "ready line missing from {}: {log:?}",
+        log_file.display()
+    );
+    // Negative: it must not be printed onto the terminal stream.
+    let raw = std::fs::read(&raw_path).unwrap_or_default();
+    let needle = b"[pi-ext] core extension ready";
+    let leaked = raw.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        !leaked,
+        "ready line leaked onto the PTY stream (P2-8 regression)"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

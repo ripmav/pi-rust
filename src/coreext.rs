@@ -105,6 +105,17 @@ fn context_seed(ctx: &Core, cwd: &Path) -> Value {
         "model": model,
         "thinkingLevel": thinking.map(Value::String).unwrap_or(Value::Null),
         "activeTools": active_tool_names(ctx),
+        // TUI mode: the in-process extension's init lines (the `ready`
+        // report, a rejected load-time MCP forward) land in the TUI log
+        // file — a raw stderr write would leak onto the terminal before
+        // the alt screen (usability audit 2026-12-03, P2-8). Headless:
+        // `null` → stderr, as before.
+        "logFile": ctx.tui.then(|| {
+            ctx.agent_dir
+                .join(crate::corelog::TUI_LOG_FILE)
+                .to_string_lossy()
+                .into_owned()
+        }),
     })
 }
 
