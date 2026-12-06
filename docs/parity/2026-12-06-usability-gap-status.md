@@ -16,7 +16,7 @@
 |---|---|---|---|
 | P0-1 First-Run statt silent `fake` | E5S18 | ✅ done | #221 |
 | P0-2 System-Prompt + Kontext-Discovery | E5S1 | ✅ done (Audit-Zeile veraltet, s. Anhang) | #219 |
-| P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | 🟡 **in progress** (slice a: 15/24 openai-completions-Familie done, E5S6-Stack PR <n>) | <n> |
+| P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | 🟡 **in progress** (slice a: 15/24 openai-completions-Familie done, E5S6-Stack PR #229) | #229 |
 | P1-1 Tools 4/8 + Tool-Selection | E5S4 | ✅ done | #220 |
 | P1-2 In-Session-Verwaltung + Output | E5S5 | 🟡 **partial** (nur `/compact`-Slice) | #226 |
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
@@ -76,7 +76,7 @@ Upstream-Parity ohne eigene Audit-Lücke.)
 
 ### P0-3 — 24 von 43 Catalog-Provider unerreichbar (E5S6) — **in progress (slice a)**
 
-**Slice a (E5S6-Stack, PR <n>, 2026-12-06):** die 15
+**Slice a (E5S6-Stack, PR #229, 2026-12-06):** die 15
 openai-completions-Provider sind Core-Drivers —
 `ant-ling`, `baseten`, `moonshotai`(±`-cn`), `nvidia`, `qwen-token-plan`×4,
 `xiaomi`×4, `zai`, `zai-coding-cn` — durch die bestehende
