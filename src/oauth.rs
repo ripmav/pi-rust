@@ -1117,7 +1117,7 @@ mod tests {
         assert_eq!(resolve_openai_codex(&dir).unwrap(), None);
         // A stored ChatGPT oauth credential: bearer + the account id from
         // the token claim (no network while the validity is not exhausted).
-        let expires = crate::oauth::now_ms() + 3600_000;
+        let expires = crate::oauth::now_ms() + 3_600_000;
         std::fs::write(
             dir.join("auth.json"),
             serde_json::json!({

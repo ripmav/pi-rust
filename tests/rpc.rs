@@ -982,12 +982,75 @@ fn e5s6c_system_one_run() {
         serde_json::json!({"typesafe": {"type": "api_key", "key": "key-typesafe"}}).to_string(),
     )
     .unwrap();
-    // Recording mock: answers the fixed System One classification JSON.
+    let (base, seen) = system_one_mock();
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "typesafe",
+            "--model",
+            "jev-latest",
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[("TYPESAFE_BASE_URL", &base)],
+    );
+    assert_system_one_settled(&mut child, &seen, "e5s6c/typesafe/jev-latest");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S6 slice c (completeness round 1): the typesafe-system-one wire
+/// THROUGH the per-model gateway dispatch — `vercel-ai-gateway/typesafe-ai/jev`
+/// (one of the gateway's 23 `typesafe-system-one` classifier models,
+/// catalog base https://ai-gateway.vercel.sh/typesafe/v1; the in-crate
+/// dispatch table test pins that base on the driver) selects SystemOne
+/// by its catalog `api`: the base override stands in for the model's
+/// catalog base, and the run settles as the wire's no-tool single turn
+/// with POST /systemone.
+#[test]
+fn e5s6c_system_one_gateway_dispatch_run() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6c-sysone-gw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("auth.json"),
+        serde_json::json!({"vercel-ai-gateway": {"type": "api_key", "key": "key-vercel-ai-gateway"}})
+            .to_string(),
+    )
+    .unwrap();
+    let (base, seen) = system_one_mock();
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "vercel-ai-gateway",
+            "--model",
+            "typesafe-ai/jev",
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        // Hyphenated env name — {provider}_BASE_URL uppercased keeps the
+        // provider's hyphen (the e5s6b e2e pattern).
+        &[("VERCEL-AI-GATEWAY_BASE_URL", &base)],
+    );
+    assert_system_one_settled(&mut child, &seen, "e5s6c/vercel-ai-gateway/typesafe-ai/jev");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The System One e2e mock: one connection, records the raw request,
+/// answers the fixed non-streaming classification JSON (the wire has no
+/// tool surface).
+fn system_one_mock() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen_s = seen.clone();
-    let _server = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         use std::io::{Read, Write};
         let body = r#"{"answers":{},"usage":{"input_tokens":12,"output_tokens":3}}"#;
         let resp = format!(
@@ -1033,22 +1096,15 @@ fn e5s6c_system_one_run() {
         let _ = s.write_all(resp.as_bytes());
         let _ = s.flush();
     });
-    let mut child = spawn_rpc(
-        &tmp,
-        &[
-            "--provider",
-            "typesafe",
-            "--model",
-            "jev-latest",
-            "--agent-dir",
-            &agent.to_string_lossy(),
-            "--session-file",
-            &tmp.join("s.jsonl").to_string_lossy(),
-        ],
-        &[("TYPESAFE_BASE_URL", &base)],
-    );
+    (base, seen)
+}
+
+/// The System One e2e settlement: prompt "run it", wait for
+/// agent_settled, clean exit, and the wire's no-tool single turn — the
+/// mock saw POST /systemone with the conversation as the model's state.
+fn assert_system_one_settled(child: &mut Child, seen: &Arc<Mutex<Vec<String>>>, what: &str) {
     let sink = Arc::new(Mutex::new(Vec::new()));
-    let _pump = pump(&mut child, sink.clone());
+    let _pump = pump(child, sink.clone());
     let mut stdin = child.stdin.take().unwrap();
     writeln!(
         stdin,
@@ -1058,27 +1114,32 @@ fn e5s6c_system_one_run() {
     wait_for(&sink, "type", |v| v["type"] == "agent_settled");
     drop(stdin);
     let status = child.wait().expect("wait");
-    assert_eq!(status.code(), Some(0), "typesafe run exited non-zero");
+    assert_eq!(status.code(), Some(0), "{what} exited non-zero");
     let req = seen.lock().unwrap().first().cloned().unwrap_or_default();
     let first = req.lines().next().unwrap_or_default().to_string();
-    assert!(first.contains("POST /systemone"), "request line: {first}");
+    assert!(
+        first.contains("POST /systemone"),
+        "{what} request line: {first}"
+    );
     assert!(
         req.contains("\"state\""),
-        "body carries the model state: {req}"
+        "{what} body carries the model state: {req}"
     );
-    assert!(req.contains("run it"), "conversation is the state: {req}");
+    assert!(
+        req.contains("run it"),
+        "{what} conversation is the state: {req}"
+    );
     // The protocol has no tool surface: one turn, settled, no tool events.
     let lines = lines_json(&sink);
     assert_eq!(
         lines.iter().filter(|v| v["type"] == "turn_end").count(),
         1,
-        "{lines:?}"
+        "{what}: {lines:?}"
     );
     assert!(
         lines.iter().all(|v| v["type"] != "tool_execution_start"),
-        "{lines:?}"
+        "{what}: {lines:?}"
     );
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// The E5S6 slice c e2e driver: prompt "run it", wait for agent_settled,
