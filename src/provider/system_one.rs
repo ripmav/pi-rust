@@ -14,7 +14,7 @@
 //! is structurally impossible on this protocol; the mock e2e pins the
 //! request shape and the run-level behavior instead.
 use crate::model::{AssistantTurn, ModelDriver, StreamDelta, ToolCallSpec, Usage};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
@@ -98,6 +98,13 @@ impl SystemOneDriver {
         let text_body = resp.text().await.context("system-one response body")?;
         let v: Value = serde_json::from_str(&text_body)
             .map_err(|e| anyhow::anyhow!("system-one response is not JSON: {e}"))?;
+        // A 2xx body carrying an `error` field is a provider failure:
+        // settle with a typed error, not an empty silent turn.
+        if let Some(e) = v.get("error") {
+            if !e.is_null() {
+                bail!("typesafe systemone error: {e}");
+            }
+        }
         let answers = v.get("answers").cloned().unwrap_or(json!({}));
         let text = Self::answers_to_text(&answers);
         let mut usage = Usage::default();
@@ -220,5 +227,44 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("not JSON"), "{err}");
+    }
+
+    /// Regression (WP3 bug round 1, finding 4): a 2xx response carrying
+    /// an `error` field used to settle as an EMPTY silent assistant turn;
+    /// it must surface as a typed error instead.
+    #[tokio::test]
+    async fn two_hundred_with_error_field_is_typed_error() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let body = r#"{"error":"boom","detail":"upstream exploded"}"#;
+        let base = mock::start_mock(json_response(body), tx).await;
+        let d = SystemOneDriver::new(base, "k".into(), "jev-latest".into());
+        let err = d
+            .complete(
+                &mock::test_convo(),
+                Box::new(|_: crate::model::StreamDelta| {}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("systemone error"), "{err}");
+        assert!(err.contains("boom"), "{err}");
+    }
+
+    /// An explicit `error: null` is the wire's way of saying "no error":
+    /// the turn still settles as an (empty) success.
+    #[tokio::test]
+    async fn two_hundred_with_null_error_field_is_not_an_error() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let body = r#"{"error":null,"answers":{},"usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let base = mock::start_mock(json_response(body), tx).await;
+        let d = SystemOneDriver::new(base, "k".into(), "jev-latest".into());
+        let turn = d
+            .complete(
+                &mock::test_convo(),
+                Box::new(|_: crate::model::StreamDelta| {}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.usage.input, 1);
     }
 }

@@ -355,6 +355,10 @@ impl ResponsesDriver {
             },
         }
         let mut slots: std::collections::BTreeMap<u32, Slot> = std::collections::BTreeMap::new();
+        // Output indices whose end event already went out (the done arm
+        // closes each block exactly once; the defensive stream-end close
+        // skips closed slots, and a duplicate done is a no-op).
+        let mut closed: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         let mut next_content_index = 0u32;
         let mut usage = Usage::default();
         let mut terminal = false;
@@ -538,41 +542,50 @@ impl ResponsesDriver {
                             }
                         }
                     }
-                    "response.output_item.done" => match slots.get(&idx) {
-                        Some(Slot::Text {
-                            content_index: ci,
-                            text,
-                            ..
-                        }) => {
-                            on_delta(StreamDelta::TextEnd {
-                                index: *ci,
-                                content: text.clone(),
-                            });
+                    "response.output_item.done" => {
+                        // Close the block exactly once: a duplicate done
+                        // (or the defensive stream-end close) must not
+                        // re-emit the end event (WP-802: each end event
+                        // exactly once per block).
+                        if let Some(slot) = slots.get(&idx) {
+                            if closed.insert(idx) {
+                                match slot {
+                                    Slot::Text {
+                                        content_index: ci,
+                                        text,
+                                        ..
+                                    } => {
+                                        on_delta(StreamDelta::TextEnd {
+                                            index: *ci,
+                                            content: text.clone(),
+                                        });
+                                    }
+                                    Slot::Tool {
+                                        content_index: ci,
+                                        id,
+                                        name,
+                                        args,
+                                    } => {
+                                        let parsed = if args.trim().is_empty() {
+                                            json!({})
+                                        } else {
+                                            serde_json::from_str(args).unwrap_or(json!({}))
+                                        };
+                                        on_delta(StreamDelta::ToolCallEnd {
+                                            index: *ci,
+                                            tool_call: json!({"type":"toolCall","id":id,"name":name,"arguments":parsed}),
+                                        });
+                                    }
+                                    Slot::Thinking { text } => {
+                                        on_delta(StreamDelta::ThinkingEnd {
+                                            content: text.clone(),
+                                            signature: None,
+                                        });
+                                    }
+                                }
+                            }
                         }
-                        Some(Slot::Tool {
-                            content_index: ci,
-                            id,
-                            name,
-                            args,
-                        }) => {
-                            let parsed = if args.trim().is_empty() {
-                                json!({})
-                            } else {
-                                serde_json::from_str(args).unwrap_or(json!({}))
-                            };
-                            on_delta(StreamDelta::ToolCallEnd {
-                                index: *ci,
-                                tool_call: json!({"type":"toolCall","id":id,"name":name,"arguments":parsed}),
-                            });
-                        }
-                        Some(Slot::Thinking { text }) => {
-                            on_delta(StreamDelta::ThinkingEnd {
-                                content: text.clone(),
-                                signature: None,
-                            });
-                        }
-                        None => {}
-                    },
+                    }
                     "response.completed" | "response.incomplete" => {
                         terminal = true;
                         if let Some(u) = v.pointer("/response/usage") {
@@ -608,8 +621,12 @@ impl ResponsesDriver {
             bail!("{label} stream ended without a terminal event");
         }
         // WP-802: stream-end events for anything the wire never closed
-        // (defensive — the done events above close each block).
-        for slot in slots.values() {
+        // (defensive — the done events above close each block; closed
+        // slots are skipped so the close fires at most once).
+        for (idx, slot) in &slots {
+            if closed.contains(idx) {
+                continue;
+            }
             match slot {
                 Slot::Text {
                     content_index: ci,
@@ -822,6 +839,90 @@ mod tests {
             events.iter().any(|e| e.contains("ToolCallEnd")),
             "{events:?}"
         );
+    }
+
+    /// One text block + one tool block, both `output_item.done` (a normal
+    /// turn), plus `response.completed`.
+    const TEXT_AND_TOOL_TURN: &str = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n",
+        "\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"hi there\"}\n",
+        "\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi there\"}]}}\n",
+        "\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}\n",
+        "\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}\n",
+        "\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n",
+        "\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
+        "\n",
+    );
+
+    /// Same turn minus the two `output_item.done` events (the wire never
+    /// closed the blocks; the defensive stream-end close must fire).
+    const TEXT_AND_TOOL_TURN_NO_DONE: &str = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n",
+        "\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"hi there\"}\n",
+        "\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}\n",
+        "\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}\n",
+        "\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_4\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
+        "\n",
+    );
+
+    /// Runs `sse` through the driver and returns (turn, event counts)
+    /// with exactly the end-event tallies the WP-802 parity contract
+    /// requires: one `TextEnd` + one `ToolCallEnd` per block.
+    async fn end_event_counts(sse: &str) -> (AssistantTurn, usize, usize) {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(sse), tx).await;
+        let d = ResponsesDriver::new(base, "k".into(), "gpt-5".into());
+        let mut events: Vec<StreamDelta> = Vec::new();
+        let turn = d
+            .complete(&mock::test_convo(), Box::new(|ev| events.push(ev)))
+            .await
+            .unwrap();
+        let text_ends = events
+            .iter()
+            .filter(|e| matches!(e, StreamDelta::TextEnd { .. }))
+            .count();
+        let tool_ends = events
+            .iter()
+            .filter(|e| matches!(e, StreamDelta::ToolCallEnd { .. }))
+            .count();
+        (turn, text_ends, tool_ends)
+    }
+
+    /// Regression (WP3 bug round 1, finding 3): a normal turn (both blocks
+    /// `output_item.done`) must emit each end event EXACTLY once — the
+    /// done arm and the defensive stream-end close used to double-close
+    /// every block (text_end: 2, toolcall_end: 2 per turn).
+    #[tokio::test]
+    async fn each_block_closes_exactly_once_on_a_normal_turn() {
+        let (turn, text_ends, tool_ends) = end_event_counts(TEXT_AND_TOOL_TURN).await;
+        assert_eq!(
+            turn.text.as_deref(),
+            Some("hi there"),
+            "the turn still assembles"
+        );
+        assert_eq!(text_ends, 1, "one TextEnd for the text block");
+        assert_eq!(tool_ends, 1, "one ToolCallEnd for the tool block");
+    }
+
+    /// Companion: when the wire never closes the blocks, the defensive
+    /// stream-end close still fires exactly once per block (the close is
+    /// not dead code, and not doubled).
+    #[tokio::test]
+    async fn defensive_stream_end_close_fires_exactly_once() {
+        let (turn, text_ends, tool_ends) = end_event_counts(TEXT_AND_TOOL_TURN_NO_DONE).await;
+        assert_eq!(turn.text.as_deref(), Some("hi there"));
+        assert_eq!(text_ends, 1, "defensive TextEnd once");
+        assert_eq!(tool_ends, 1, "defensive ToolCallEnd once");
     }
 
     #[tokio::test]
