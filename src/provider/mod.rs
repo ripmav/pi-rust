@@ -525,7 +525,7 @@ pub fn build_provider(
 		p if not_supported_v0(p).is_some() => {
 			anyhow::bail!("provider {p} is not supported in v0 (upstream wire API: {})", not_supported_v0(p).unwrap())
 		}
-		other => anyhow::bail!("unknown provider {other} (supported: fake, anthropic, google, google-vertex, azure, cloudflare-workers-ai, cloudflare-ai-gateway, amazon-bedrock, kimi-coding, openai, groq, cerebras, deepseek, together, huggingface, openrouter)"),
+		other => anyhow::bail!("unknown provider {other} (supported: fake, anthropic, google, google-vertex, azure, cloudflare-workers-ai, cloudflare-ai-gateway, amazon-bedrock, kimi-coding, openai, groq, cerebras, deepseek, together, huggingface, openrouter, ant-ling, baseten, moonshotai, moonshotai-cn, nvidia, qwen-token-plan, qwen-token-plan-cn, qwen-token-plan-individual, qwen-token-plan-individual-cn, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zai-coding-cn)"),
 	}
 }
 
@@ -1066,9 +1066,11 @@ pub(crate) mod mock {
     }
 }
 
-/// OpenAI-compatible (chat/completions) family table, verified against
-/// upstream `packages/ai/src/providers/*.ts` (64a15f4): provider id →
-/// default base URL. These all use `openAICompletionsApi()` upstream.
+/// OpenAI-compatible (chat/completions) family table: provider id →
+/// default base URL. The original seven are verified against upstream
+/// `packages/ai/src/providers/*.ts` (64a15f4, all `openAICompletionsApi()`);
+/// the E5S6 slice-a fifteen come from the frozen catalog snapshot (D14 —
+/// `catalog/data/*.json`, every entry `api: openai-completions`).
 pub fn compat_family_base(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "openai" => "https://api.openai.com/v1",
@@ -1078,6 +1080,26 @@ pub fn compat_family_base(provider: &str) -> Option<&'static str> {
         "together" => "https://api.together.ai/v1",
         "huggingface" => "https://router.huggingface.co/v1",
         "openrouter" => "https://openrouter.ai/api/v1",
+        // E5S6 slice a (2026-12-06): the openai-completions catalog family.
+        "ant-ling" => "https://api.ant-ling.com/v1",
+        "baseten" => "https://inference.baseten.co/v1",
+        "moonshotai" => "https://api.moonshot.ai/v1",
+        "moonshotai-cn" => "https://api.moonshot.cn/v1",
+        "nvidia" => "https://integrate.api.nvidia.com/v1",
+        "qwen-token-plan" => "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+        "qwen-token-plan-cn" => "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+        "qwen-token-plan-individual" => {
+            "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"
+        }
+        "qwen-token-plan-individual-cn" => {
+            "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+        }
+        "xiaomi" => "https://api.xiaomimimo.com/v1",
+        "xiaomi-token-plan-ams" => "https://token-plan-ams.xiaomimimo.com/v1",
+        "xiaomi-token-plan-cn" => "https://token-plan-cn.xiaomimimo.com/v1",
+        "xiaomi-token-plan-sgp" => "https://token-plan-sgp.xiaomimimo.com/v1",
+        "zai" => "https://api.z.ai/api/coding/paas/v4",
+        "zai-coding-cn" => "https://open.bigmodel.cn/api/coding/paas/v4",
         _ => return None,
     })
 }
@@ -1092,7 +1114,6 @@ pub fn not_supported_v0(provider: &str) -> Option<&'static str> {
         "fireworks" => "custom",
         "openai-codex" => "codex-backend",
         "meta" => "custom",
-        "baseten" => "custom",
         "github-copilot" => "copilot",
         _ => return None,
     })
@@ -1185,6 +1206,108 @@ mod family_tests {
                 .unwrap_or_else(|e| panic!("{p} complete: {e}"));
             assert_eq!(turn.text.as_deref(), Some("fam-ok"), "{p}");
         }
+    }
+
+    // ── E5S6 slice a: the 15 openai-completions catalog providers ────────
+
+    /// The E5S6 slice-a family: provider → one of the committed catalog's
+    /// model ids (catalog snapshot is the base-URL source of truth, D14).
+    const E5S6A_FAMILY: [(&str, &str); 15] = [
+        ("ant-ling", "Ling-2.6-1T"),
+        ("baseten", "deepseek-ai/DeepSeek-V4-Flash-0731"),
+        ("moonshotai", "kimi-k2.6"),
+        ("moonshotai-cn", "kimi-k2.6"),
+        ("nvidia", "deepseek-ai/deepseek-v4.1-flash"),
+        ("qwen-token-plan", "MiniMax-M2.5"),
+        ("qwen-token-plan-cn", "MiniMax-M2.5"),
+        ("qwen-token-plan-individual", "deepseek-v4-flash-0731"),
+        ("qwen-token-plan-individual-cn", "deepseek-v4-flash-0731"),
+        ("xiaomi", "mimo-v2.6-flash"),
+        ("xiaomi-token-plan-ams", "mimo-v2.6-flash"),
+        ("xiaomi-token-plan-cn", "mimo-v2.6-flash"),
+        ("xiaomi-token-plan-sgp", "mimo-v2.6-flash"),
+        ("zai", "glm-4.7"),
+        ("zai-coding-cn", "glm-4.6v"),
+    ];
+
+    /// E5S6 slice a table test: all 15 build through the compat family
+    /// (no `not_supported_v0`/unknown-provider bail), the family table's
+    /// base URL matches the committed catalog snapshot exactly (a single
+    /// provider-wide `baseUrl`), and the catalog's `reasoning` flag lands
+    /// in the driver's ThinkingMeta.
+    #[test]
+    fn e5s6a_compat_table_matches_catalog_snapshot() {
+        let agent_dir =
+            std::env::temp_dir().join(format!("pi-rust-e5s6a-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        for (p, model) in E5S6A_FAMILY {
+            // The committed snapshot (D14): one wire key, one base URL.
+            let path = format!("{}/catalog/data/{p}.json", env!("CARGO_MANIFEST_DIR"));
+            let cat: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let cat = cat
+                .as_object()
+                .unwrap_or_else(|| panic!("{p}: catalog file not an object"));
+            assert_eq!(cat.len(), 1, "{p}: wire keys: {cat:?}");
+            let models = &cat["openai-completions"];
+            assert!(models.is_object(), "{p}: not an openai-completions group");
+            let mut bases = std::collections::BTreeSet::new();
+            for m in models.as_object().unwrap().values() {
+                assert_eq!(m["api"], "openai-completions", "{p}");
+                bases.insert(m["baseUrl"].as_str().unwrap());
+            }
+            assert_eq!(bases.len(), 1, "{p}: single provider base, got {bases:?}");
+            let base = bases.into_iter().next().unwrap();
+            // Family table = the catalog's provider base URL, exactly.
+            assert_eq!(compat_family_base(p), Some(base), "{p}");
+            assert_eq!(not_supported_v0(p), None, "{p} still typed-rejected");
+            assert!(is_builtin_provider(p), "{p} not builtin");
+            // Stored api_key credential (the WP-303 path the family uses);
+            // no BASE_URL override — the catalog base is the driver's.
+            std::fs::write(
+                agent_dir.join("auth.json"),
+                serde_json::json!({p: {"type": "api_key", "key": format!("key-{p}")}}).to_string(),
+            )
+            .unwrap();
+            let drv = build_provider(p, Some(model), &agent_dir)
+                .unwrap_or_else(|e| panic!("{p}: {e}"))
+                .expect("{p}: driver built");
+            let ProviderDriver::OpenAi(d) = drv else {
+                panic!("{p}: expected the OpenAi (chat/completions) driver");
+            };
+            // ThinkingMeta::for_model wired from the catalog entry.
+            let entry = models
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|m| m["id"] == model)
+                .unwrap_or_else(|| panic!("{p}/{model} not in the committed catalog"));
+            assert_eq!(
+                d.meta.reasoning,
+                entry["reasoning"].as_bool().unwrap(),
+                "{p}/{model}: reasoning flag",
+            );
+        }
+        let _ = std::fs::remove_dir_all(&agent_dir);
+    }
+
+    /// E5S6 slice a key-missing path: the typed error names the provider
+    /// (the new family resolves like the existing one — stored credential
+    /// first, then ambient env; none of the new fifteen has a mapped env
+    /// var, so a bare run is a credential error, not a keyless request).
+    #[test]
+    fn e5s6a_missing_key_names_provider() {
+        let agent_dir =
+            std::env::temp_dir().join(format!("pi-rust-e5s6a-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let err = build_provider("moonshotai", Some("kimi-k2.6"), &agent_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("moonshotai"),
+            "error must name the provider: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&agent_dir);
     }
 
     // ── E5S2: thinking-level wire parameters ───────────────────────────────

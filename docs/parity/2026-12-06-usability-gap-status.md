@@ -16,7 +16,7 @@
 |---|---|---|---|
 | P0-1 First-Run statt silent `fake` | E5S18 | ✅ done | #221 |
 | P0-2 System-Prompt + Kontext-Discovery | E5S1 | ✅ done (Audit-Zeile veraltet, s. Anhang) | #219 |
-| P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | ❌ nicht angefangen | — |
+| P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | 🟡 **in progress** (slice a: 15/24 openai-completions-Familie done, E5S6-Stack PR <n>) | <n> |
 | P1-1 Tools 4/8 + Tool-Selection | E5S4 | ✅ done | #220 |
 | P1-2 In-Session-Verwaltung + Output | E5S5 | 🟡 **partial** (nur `/compact`-Slice) | #226 |
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
@@ -34,14 +34,14 @@
 | P2-7 Env-Var-Parität | E5S21 (Slice) | ✅ done (Slice, Rest → E5S12) | #225 |
 | P2-8 `[pi-ext]`-Zeilen vor Alt-Screen | (kein Story) | ✅ done | #217 |
 
-**Zusammen: 8 von 19 Lücken abgearbeitet, 1 partially, 10 nicht angefangen.**
+**Zusammen: 8 von 19 Lücken abgearbeitet, 2 in progress/partial, 9 nicht angefangen.**
 Alle "done"-Markierungen sind im Code gegen-checked (Evidenz in der
 Audit-Datei/`epics.md`); alle "backlog"-Lücken sind im Code bestätigt nicht
 angebrochen.
 
 ---
 
-## Nicht fertig (1)
+## Nicht fertig (2)
 
 ### P1-2 — In-Session-Session-Management + Session-Output (E5S5) — **partial**
 
@@ -74,18 +74,31 @@ Upstream-Parity ohne eigene Audit-Lücke.)
 
 ---
 
-## Nicht angefangen (10) — Code-geprüft
+### P0-3 — 24 von 43 Catalog-Provider unerreichbar (E5S6) — **in progress (slice a)**
 
-### P0-3 — 24 von 43 Catalog-Provider unerreichbar (E5S6, backlog)
+**Slice a (E5S6-Stack, PR <n>, 2026-12-06):** die 15
+openai-completions-Provider sind Core-Drivers —
+`ant-ling`, `baseten`, `moonshotai`(±`-cn`), `nvidia`, `qwen-token-plan`×4,
+`xiaomi`×4, `zai`, `zai-coding-cn` — durch die bestehende
+OpenAI-kompatible Familie (`compat_family_base`,
+`src/provider/mod.rs`), Base-URLs aus dem gefrorenen Catalog (D14),
+tool-call-Runs e2e gegen Mock-SSE.
 
-- 19/43 erreichbar (15 Core-Drivers + 4 Provider-Plugins); die anderen 24
-  (`mistral`, `zai`, `xiaomi`, `openai-codex`, `nvidia`, `fireworks`,
-  `opencode`, `qwen-token-plan*` …) → typisierter
-  `not_supported_v0`/unknown-provider-Fehler (`src/provider/mod.rs:525-528`,
-  `1087-1097`).
+**Stand: 34/43 erreichbar** (15 Core-Drivers + 4 Provider-Plugins + 15
+openai-completions-Core-Drivers). Die anderen **9** (`minimax`(±`-cn`),
+`mistral`, `fireworks`, `opencode`(±`go`), `openai-codex`, `typesafe`,
+`vercel-ai-gateway`) → typisierter `not_supported_v0`/unknown-provider-Fehler
+(`src/provider/mod.rs`). E5S6-Stack: slice b (anthropic-messages-Familie +
+per-Model-Dispatch) und slice c (mistral-conversations / typesafe-system-one /
+codex-backend) laufen noch.
+
 - D19 (2026-11-28, Option 1): **alle 43** werden erreichbar (Core-Drivers oder
   Provider-Plugin-ABI, E4S1).
 - **P0** — harter Blocker für deren Daily-Provider; der einzige offene P0.
+
+---
+
+## Nicht angefangen (9) — Code-geprüft
 
 ### P1-4 — Model/Provider-CLI-Fläche dünn (E5S12, backlog)
 
