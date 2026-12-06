@@ -645,6 +645,156 @@ fn e5s6b_tool_call_run_per_provider_api() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// E5S6 bug round 1 regression guard: a models.json entry for a multi-API
+/// gateway keeps precedence over the bundled catalog for a colliding model
+/// id (the pre-slice-b behavior). Hermetic agent dir (no auth.json) and
+/// cleared opencode env: the run must hit the models.json baseUrl (the
+/// mock) with the models.json apiKey. On the regressed path the run dies
+/// with "no credentials for provider opencode" (no auth.json, no known env
+/// var for opencode) and never reaches the mock.
+#[test]
+fn e5s6b_models_json_entry_wins_over_bundled_gateway() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6b-mj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Recording mock: stores each raw request, answers a one-turn
+    // openai-completions SSE echo.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_s = seen.clone();
+    let _server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let resp = sse_body(&[
+            r#"{"choices":[{"delta":{"role":"assistant","content":"models-json-won"}}]}"#,
+        ]);
+        for _ in 0..2 {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = vec![0u8; 65536];
+            let mut n = 0usize;
+            loop {
+                match s.read(&mut buf[n..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => {
+                        n += k;
+                        if n > 4 && buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            seen_s
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    // The hermetic agent dir: a models.json entry for opencode/beam-free —
+    // beam-free is a bundled-catalog id (the colliding case; the in-crate
+    // owner_rules test pins the collision) — the user's baseUrl + apiKey.
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "opencode": {
+                    "api": "openai-completions",
+                    "baseUrl": base,
+                    "apiKey": "user-key",
+                    "models": [{ "id": "beam-free", "name": "Beam Free" }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "opencode",
+            "--model",
+            "beam-free",
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        // Hermetic env: the regressed (catalog-dispatch) path cannot
+        // authenticate (no auth.json, no known env var for opencode) and
+        // cannot reach the mock (no base override).
+        &[("OPENCODE_API_KEY", ""), ("OPENCODE_BASE_URL", "")],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let err_sink = Arc::new(Mutex::new(Vec::new()));
+    let err_pump = {
+        let mut se = child.stderr.take().unwrap();
+        let es = err_sink.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            loop {
+                match se.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => es.lock().unwrap().extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"id":"req_1","type":"prompt","message":"run it"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    let err = String::from_utf8_lossy(&err_sink.lock().unwrap().clone()).to_string();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "models.json gateway run exited non-zero:\n{err}"
+    );
+    let _ = err_pump.join();
+
+    // The transcript carries the mock's text: the models.json baseUrl was
+    // hit (the catalog base is unreachable here — no opencode credential).
+    let lines = lines_json(&sink);
+    let assistant = lines
+        .iter()
+        .rev()
+        .find(|v| v["type"] == "message_end" && v["message"]["role"] == "assistant")
+        .unwrap_or_else(|| panic!("no assistant message_end\nlines: {lines:?}"));
+    assert!(
+        assistant.to_string().contains("models-json-won"),
+        "mock text missing from transcript: {assistant}"
+    );
+
+    // The request carried the models.json apiKey (the user's credential,
+    // not auth.json/env) for the colliding model id.
+    let reqs = seen.lock().unwrap().clone();
+    assert!(!reqs.is_empty(), "the mock was never hit");
+    let req = reqs[0].to_lowercase();
+    assert!(
+        req.contains("authorization: bearer user-key"),
+        "models.json apiKey not honored:\n{}",
+        reqs[0]
+    );
+    assert!(req.contains("\"model\":\"beam-free\""), "{}", reqs[0]);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// E5S6 slice b typed rejection: a gateway model whose catalog wire API has
 /// no core driver yet (WP3) fails the run with the typed, actionable error
 /// naming the wire API — no panic, no generic "unknown provider".
