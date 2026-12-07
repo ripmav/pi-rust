@@ -910,12 +910,13 @@ impl Session {
             .map(str::to_string);
 
         let mut entries: Vec<Value> = Vec::new();
-        for line in lines {
+        for (n, line) in lines.enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            let e: Value =
-                serde_json::from_str(line).with_context(|| "session entry is not valid JSON")?;
+            let e: Value = serde_json::from_str(line).with_context(|| {
+                format!("line {} of {} is not valid JSON", n + 2, path.display())
+            })?;
             entries.push(e);
         }
         // Follow the leaf chain back to the root (handles branches; linear
@@ -936,7 +937,7 @@ impl Session {
         while let Some(cid) = cur {
             let e = by_id
                 .get(&cid)
-                .context("session entry references unknown parent")?
+                .with_context(|| format!("session entry references unknown parent: {cid}"))?
                 .clone();
             let next = e
                 .get("parentId")
@@ -2622,6 +2623,66 @@ mod wp4a_tests {
         assert_eq!(e.cache_read, 1);
         assert_eq!(e.cache_write, 2);
         assert!((e.cost - 0.25).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+// E5S5 slice 3: the /import validator (upstream importFromJsonl's open
+// step) — the hostile files in tests/fixtures/session-import must each
+// fail with a TYPED, actionable error naming the file + the problem,
+// never a panic and never a partial load.
+#[cfg(test)]
+mod wp4b_import_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/session-import")
+            .join(name)
+    }
+
+    /// Every hostile file: a typed error naming the file + the problem.
+    #[test]
+    fn hostile_files_fail_typed_naming_file_and_problem() {
+        // A truncated/broken JSON line.
+        let p = fixture("corrupt-line.jsonl");
+        let e = Session::load(&p).unwrap_err().to_string();
+        assert!(e.contains(p.file_name().unwrap().to_str().unwrap()), "{e}");
+        assert!(e.contains("not valid JSON"), "the JSON problem: {e}");
+        assert!(e.contains("line 3"), "the line number: {e}");
+
+        // A chain referencing a missing parent (a truncated file that
+        // lost a middle entry).
+        let p = fixture("truncated-chain.jsonl");
+        let e = Session::load(&p).unwrap_err().to_string();
+        assert!(e.contains("unknown parent"), "{e}");
+        assert!(e.contains("missing999"), "the missing id: {e}");
+
+        // A v2 header: the version mismatch, naming the file.
+        let p = fixture("v2-header.jsonl");
+        let e = Session::load(&p).unwrap_err().to_string();
+        assert!(e.contains("unsupported session version 2"), "{e}");
+        assert!(e.contains(p.file_name().unwrap().to_str().unwrap()), "{e}");
+
+        // No session header at all.
+        let p = fixture("missing-header.jsonl");
+        let e = Session::load(&p).unwrap_err().to_string();
+        assert!(e.contains("not a v3 session file"), "{e}");
+    }
+
+    /// An empty file: the typed empty error (a corrupt export).
+    #[test]
+    fn empty_file_fails_typed() {
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-sess-empty-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("empty.jsonl");
+        std::fs::write(&p, "").unwrap();
+        let e = Session::load(&p).unwrap_err().to_string();
+        assert!(e.contains("empty"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1,0 +1,2 @@
+{"type":"session","version":2,"id":"oldversion001","timestamp":"2026-12-07T00:00:00.000Z","cwd":"/work"}
+{"type":"message","id":"c1","parentId":null,"timestamp":"2026-12-07T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}

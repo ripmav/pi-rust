@@ -244,6 +244,20 @@ pub enum TuiAction {
     /// E5S5 slice 2: `/session` — the terminal renders the full session
     /// info + stats (upstream handleSessionCommand) in the transcript.
     SessionInfo,
+    /// E5S5 slice 3: `/export [path]` — the upstream format rule (the
+    /// `.jsonl` extension picks JSONL, everything else HTML); the path is
+    /// the first argument token (None → the upstream default name in the
+    /// cwd).
+    ExportSession(Option<String>),
+    /// E5S5 slice 3: `/import <path>` — the path is mandatory (a missing
+    /// argument is the upstream usage line, not an action).
+    ImportSession(String),
+    /// E5S5 slice 3: `/share` — the local artifacts (upstream shareSession,
+    /// the hosted upload is the documented v0 gap).
+    ShareSession,
+    /// E5S5 slice 3: `/bug [description]` — the hint is the whole
+    /// remainder (upstream: the input dialog prefill from the args).
+    BugReport(Option<String>),
     /// WP-609: `/resume` — the terminal loads the session list and opens
     /// the picker (it owns the agent dir).
     OpenSessionsPicker,
@@ -287,6 +301,22 @@ pub struct SessionCmds {
     pub navigate: Box<dyn FnMut(String) -> Result<(String, Vec<Value>), String> + Send>,
     /// `/session`: the info + stats block (upstream handleSessionCommand).
     pub session_info: Box<dyn FnMut() -> String + Send>,
+    /// `/export [path]` (upstream handleExportCommand: the `.jsonl`
+    /// extension picks the JSONL export, everything else HTML) → the
+    /// transcript line.
+    pub export: Box<dyn FnMut(Option<String>) -> Result<String, String> + Send>,
+    /// `/import <path>` (upstream importFromJsonl) → (new session id,
+    /// name, display messages) — the terminal re-renders the transcript
+    /// and the identity (the import swaps the active session).
+    pub import:
+        Box<dyn FnMut(String) -> Result<(String, Option<String>, Vec<Value>), String> + Send>,
+    /// `/share` (upstream shareSession, the local part) → the transcript
+    /// line (the artifacts stay in the temp dir — the hosted upload is
+    /// the documented v0 gap).
+    pub share: Box<dyn FnMut() -> Result<String, String> + Send>,
+    /// `/bug [description]` (upstream reportBug, the local part) → the
+    /// transcript line (the report file lands in the cwd).
+    pub bug: Box<dyn FnMut(Option<String>) -> Result<String, String> + Send>,
 }
 
 impl TuiApp {
@@ -654,6 +684,56 @@ impl TuiApp {
             self.leave_history();
             self.scroll = 0;
             return Some(TuiAction::SessionInfo);
+        }
+        // E5S5 slice 3: session I/O (upstream handleExportCommand /
+        // handleImportCommand / handleShareCommand / handleBugCommand —
+        // the terminal owns the core session handle via SessionCmds).
+        if name == "export" {
+            // Upstream handleExportCommand: the `.jsonl` argument picks
+            // the JSONL export, everything else (or nothing) is HTML.
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::ExportSession(commands::first_arg(args)));
+        }
+        if name == "import" {
+            // Upstream handleImportCommand: the path argument is
+            // mandatory (the usage line when missing).
+            match commands::first_arg(args) {
+                Some(path) => {
+                    self.input.clear();
+                    self.cursor = (0, 0);
+                    self.leave_history();
+                    self.scroll = 0;
+                    return Some(TuiAction::ImportSession(path));
+                }
+                None => {
+                    self.set_cmd_error("Usage: /import <path.jsonl>");
+                    return None;
+                }
+            }
+        }
+        if name == "share" {
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::ShareSession);
+        }
+        if name == "bug" {
+            // Upstream: the whole remainder is the hint (optional).
+            let hint = args.trim();
+            let hint = if hint.is_empty() {
+                None
+            } else {
+                Some(hint.to_string())
+            };
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::BugReport(hint));
         }
         // Known built-in, not wired in v0 (upstream has a full
         // implementation; v0 says so explicitly).
@@ -2388,13 +2468,13 @@ mod tests {
             "{err}"
         );
         assert_eq!(app.input, "/zzz");
-        // Known builtin, not wired in v0.
+        // E5S5 slice 3: /export is wired (the format rule + the file
+        // work live in the core closure — the action carries the arg).
         app.input.clear();
         app.cursor = (0, 0);
-        assert_eq!(submit_cmd(&mut app, "/export"), None);
         assert_eq!(
-            app.last_error.as_deref(),
-            Some("/export is not supported in v0")
+            submit_cmd(&mut app, "/export"),
+            Some(TuiAction::ExportSession(None))
         );
         // /quit exits.
         app.last_error = None;
@@ -2402,6 +2482,58 @@ mod tests {
         app.cursor = (0, 0);
         assert_eq!(submit_cmd(&mut app, "/quit"), None);
         assert!(app.exit);
+    }
+
+    /// E5S5 slice 3: the session-I/O dispatch — /export (no arg + the
+    /// .jsonl extension rule), /import (the mandatory path, the usage
+    /// line when missing), /share, /bug (the whole remainder is the hint).
+    #[test]
+    fn wp4b_session_io_dispatch() {
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/export"),
+            Some(TuiAction::ExportSession(None))
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/export out.html"),
+            Some(TuiAction::ExportSession(Some("out.html".into())))
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/export out.jsonl"),
+            Some(TuiAction::ExportSession(Some("out.jsonl".into())))
+        );
+        // Quoted path (upstream getPathCommandArgument): the quotes come
+        // off, the spaces stay.
+        assert_eq!(
+            submit_cmd(
+                &mut TuiApp::new("m", "cwd", "s"),
+                "/export \"my file.jsonl\""
+            ),
+            Some(TuiAction::ExportSession(Some("my file.jsonl".into())))
+        );
+        // /import: the path is mandatory (the upstream usage line).
+        let mut app = TuiApp::new("m", "cwd", "s");
+        assert_eq!(submit_cmd(&mut app, "/import"), None);
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("Usage: /import <path.jsonl>")
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/import in.jsonl"),
+            Some(TuiAction::ImportSession("in.jsonl".into()))
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/share"),
+            Some(TuiAction::ShareSession)
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/bug"),
+            Some(TuiAction::BugReport(None))
+        );
+        // The whole remainder is the hint (upstream: slice from "/bug ").
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/bug it broke on /tree"),
+            Some(TuiAction::BugReport(Some("it broke on /tree".into())))
+        );
     }
 
     /// WP-608: the bridge round-trip result renders in the transcript (and

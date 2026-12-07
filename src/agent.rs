@@ -2449,6 +2449,328 @@ pub(crate) fn session_info_text(ctx: &Core) -> String {
     out
 }
 
+// =====================================================================
+// E5S5 slice 3: session I/O — /export, /import, /share, /bug
+// (upstream pin 64a15f4: session-export.ts, export-html/, session-share.ts,
+// bug-report.ts; the file logic lives in crate::session_io, the runtime
+// wiring — model/prompt state, the session swap — here).
+// =====================================================================
+
+/// The `/export` + RPC `export_html`/`export_jsonl` half. `format` is the
+/// chosen output (the TUI picks by the argument extension — upstream
+/// `handleExportCommand`: `.jsonl` → JSONL, everything else HTML); the
+/// path is the resolved argument (None → the upstream default name in the
+/// cwd). Returns the written file path.
+pub(crate) fn session_export_apply(
+    ctx: &Core,
+    format: &str,
+    path: Option<String>,
+) -> Result<std::path::PathBuf, String> {
+    let out = path.as_ref().map(std::path::Path::new);
+    match format {
+        "jsonl" => crate::session_io::export_jsonl(&ctx.session, out).map_err(|e| e.to_string()),
+        _ => {
+            // The upstream `SessionData` presentation fields: the current
+            // system prompt + the model-visible tool schemas.
+            let (system_prompt, _) = run_prompt_parts(ctx);
+            let tools = merged_tool_defs(ctx);
+            let extra = json!({"systemPrompt": system_prompt, "tools": tools});
+            crate::session_io::export_html(&ctx.session, out, Some(&extra))
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// The `/import` + RPC `import_session` half — upstream
+/// `runtimeHost.importFromJsonl`: validate FIRST (a corrupt file fails
+/// with a typed error and leaves the store untouched — divergence: upstream
+/// copies then opens), then copy the file into the current session's
+/// directory (basename kept; an existing name gets the upstream `-1`,
+/// `-2`, … suffix — never an overwrite; the source's own id/cwd travel
+/// with the file), and swap the active session to it (the file becomes
+/// resumable/continuable). Returns (new session id, name, display
+/// messages).
+pub(crate) fn session_import_apply(
+    ctx: &Core,
+    input: &str,
+) -> Result<(String, Option<String>, Vec<Value>), String> {
+    session_swap_blocked(ctx, "import")?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let p = std::path::Path::new(input);
+    let src = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    if !src.is_file() {
+        return Err(format!("Session file not found: {}", src.display()));
+    }
+    // The import validator: the v3 load (typed errors naming the file +
+    // the problem — bad JSON line, missing header, version, broken tree).
+    crate::session::Session::load(&src).map_err(|e| e.to_string())?;
+    let cur = ctx.session.path();
+    let store_dir = cur
+        .parent()
+        .ok_or_else(|| "session file has no parent dir".to_string())?;
+    let base = src
+        .file_name()
+        .ok_or_else(|| format!("cannot import {}: no file name", src.display()))?;
+    let mut dest = store_dir.join(base);
+    let mut suffix = 1usize;
+    while dest != src && dest.exists() {
+        let lossy = base.to_string_lossy();
+        let (name, ext) = match lossy.rsplit_once('.') {
+            Some((n, e)) => (n.to_string(), format!(".{e}")),
+            None => (lossy.into_owned(), String::new()),
+        };
+        dest = store_dir.join(format!("{name}-{suffix}{ext}"));
+        suffix += 1;
+    }
+    if dest != src {
+        std::fs::copy(&src, &dest)
+            .map_err(|e| format!("copying {} to {}: {e}", src.display(), dest.display()))?;
+    }
+    ctx.session.resume_from(&dest).map_err(|e| e.to_string())?;
+    post_session_swap(ctx);
+    Ok((
+        ctx.session.id(),
+        ctx.session.name(),
+        session_display_msgs(&ctx.session),
+    ))
+}
+
+/// The `/share` + RPC `share_session` half — upstream `shareSession`, the
+/// local part: the share JSONL (branch + the trailing `pi.share` entry
+/// with system prompt + tool schemas) and the HTML export, written to a
+/// `pi-share-<uuid>` temp dir. v0 gap: the hosted upload (Radius gateway,
+/// `gh gist` fallback) needs a service — the artifacts stay on disk and
+/// the user shares them manually. Returns (dir, the v0 note).
+pub(crate) fn session_share_apply(ctx: &Core) -> Result<(std::path::PathBuf, String), String> {
+    let dir = std::env::temp_dir().join(format!("pi-share-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (system_prompt, _) = run_prompt_parts(ctx);
+    let tools = merged_tool_defs(ctx);
+    let jsonl = dir.join("session.jsonl");
+    std::fs::write(
+        &jsonl,
+        crate::session_io::share_jsonl(&ctx.session, system_prompt.clone(), tools.clone()),
+    )
+    .map_err(|e| format!("writing {}: {e}", jsonl.display()))?;
+    let html = dir.join("session.html");
+    crate::session_io::export_html(
+        &ctx.session,
+        Some(std::path::Path::new(&html)),
+        Some(&json!({"systemPrompt": system_prompt, "tools": tools})),
+    )
+    .map_err(|e| e.to_string())?;
+    let note =
+        "v0: no hosted share (Radius gateway / GitHub gist) — share the files above manually"
+            .to_string();
+    Ok((dir, note))
+}
+
+/// The `/bug` + RPC `bug_report` half — upstream `reportBug`, the local
+/// part: the report content (upstream `collectBugReportMetadata` /
+/// `collectBugReportDiagnostics` shape: version + environment, model +
+/// thinking level, session identity + stats, failed assistant turns)
+/// plus the transcript (v0: always included — upstream asks
+/// interactively), written to `pi-bug-report-<id>.md` in the cwd and
+/// recorded in the session as a `pi.bug-report` custom entry (upstream
+/// `recordInSession`). v0 gaps: no zip archive, no upload (no issue
+/// tracker posting), no model-written summary. Returns (path, report id).
+pub(crate) fn session_bug_report_apply(
+    ctx: &Core,
+    hint: Option<String>,
+) -> Result<(std::path::PathBuf, String), String> {
+    let id = uuid::Uuid::now_v7().to_string();
+    let now = crate::session::now_iso();
+    let hint = hint.map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+    let entries = ctx.session.entries();
+    let stats = crate::session::entry_stats(&entries);
+    let (model, thinking) = ctx.model.lock().unwrap().clone();
+    let mut out = String::new();
+    out.push_str("# pi-rust bug report\n\n");
+    out.push_str(&format!("- Report ID: {id}\n- Created: {now}\n"));
+    if let Some(h) = &hint {
+        out.push_str(&format!("\n## Description\n\n{h}\n"));
+    }
+    out.push_str("\n## Environment\n\n");
+    out.push_str(&format!(
+        "- pi-rust version: {}\n- platform: {}\n- arch: {}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    out.push_str("## Model\n\n");
+    out.push_str(&format!(
+        "- provider: {}\n- model: {}\n- thinking level: {}\n\n",
+        model.get("provider").and_then(Value::as_str).unwrap_or("?"),
+        model.get("id").and_then(Value::as_str).unwrap_or("?"),
+        thinking.as_deref().unwrap_or("default")
+    ));
+    out.push_str("## Session\n\n");
+    if let Some(n) = ctx.session.name().filter(|n| !n.is_empty()) {
+        out.push_str(&format!("- name: {n}\n"));
+    }
+    out.push_str(&format!(
+        "- id: {}\n- file: {}\n- cwd: {}\n- messages: {} ({} user, {} assistant)\n- tokens: {} ({} in, {} out, {} cache read, {} cache write)\n- cost: ${:.4}\n\n",
+        ctx.session.id(),
+        ctx.session.path().display(),
+        ctx.session.cwd.lock().unwrap(),
+        stats.total_messages,
+        stats.user_messages,
+        stats.assistant_messages,
+        stats.input + stats.output + stats.cache_read + stats.cache_write,
+        stats.input, stats.output, stats.cache_read, stats.cache_write,
+        stats.cost
+    ));
+    // Upstream `collectBugReportDiagnostics`: the failed assistant turns
+    // (error/aborted stop or an errorMessage) without conversation content.
+    out.push_str("## Diagnostics (failed assistant turns)\n\n");
+    let mut failed = 0;
+    for e in &entries {
+        if e.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let m = e.get("message").cloned().unwrap_or(Value::Null);
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let stop = m
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !(stop == "error" || stop == "aborted" || m.get("errorMessage").is_some()) {
+            continue;
+        }
+        failed += 1;
+        out.push_str(&format!(
+            "- entry {} ({}): stopReason={}, provider={}/{}\n",
+            e.get("id").and_then(Value::as_str).unwrap_or("?"),
+            e.get("timestamp").and_then(Value::as_str).unwrap_or("?"),
+            stop,
+            m.get("provider").and_then(Value::as_str).unwrap_or("?"),
+            m.get("model").and_then(Value::as_str).unwrap_or("?"),
+        ));
+        if let Some(err) = m.get("errorMessage").and_then(Value::as_str) {
+            out.push_str(&format!("  error: {err}\n"));
+        }
+    }
+    if failed == 0 {
+        out.push_str("(none)\n");
+    }
+    // The transcript (v0: always included; upstream includes the session
+    // JSONL when the user opts in).
+    out.push_str("\n## Transcript\n\n");
+    for e in ctx.session.chain() {
+        out.push_str(&bug_report_entry_line(&e));
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let path = cwd.join(format!("pi-bug-report-{id}.md"));
+    std::fs::write(&path, out).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    // Upstream `recordInSession`: the `pi.bug-report` custom entry.
+    ctx.session
+        .append_entry(json!({"customType":"pi.bug-report","data":{
+            "id": id,
+            "createdAt": now,
+            "hint": hint,
+            "sessionIncluded": true,
+            "summaryIncluded": false,
+            "delivery": "file",
+            "path": path.to_string_lossy(),
+        }}));
+    Ok((path, id))
+}
+
+/// One transcript line for the bug report (the readable form of an entry).
+fn bug_report_entry_line(e: &Value) -> String {
+    match e.get("type").and_then(Value::as_str) {
+        Some("message") => {
+            let m = e.get("message").cloned().unwrap_or(Value::Null);
+            let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
+            let mut out = format!("[{role}] ");
+            match role {
+                "assistant" => {
+                    if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                        for b in blocks {
+                            match b.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                        if !out.ends_with(' ') {
+                                            out.push(' ');
+                                        }
+                                        out.push_str(t);
+                                        out.push('\n');
+                                    }
+                                }
+                                Some("toolCall") => {
+                                    out.push_str(&format!(
+                                        "  toolCall {}: {}\n",
+                                        b.get("name").and_then(Value::as_str).unwrap_or_default(),
+                                        b.get("input").cloned().unwrap_or(Value::Null)
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if m.get("stopReason").and_then(Value::as_str) != Some("stop") {
+                        out.push_str(&format!(
+                            "  stopReason={:?}\n",
+                            m.get("stopReason").and_then(Value::as_str)
+                        ));
+                    }
+                }
+                "toolResult" => {
+                    out.push_str(&format!(
+                        "({}) {}",
+                        m.get("toolName")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                        crate::session::extract_text(&m)
+                    ));
+                    out.push('\n');
+                }
+                _ => {
+                    out.push_str(&crate::session::extract_text(&m));
+                    out.push('\n');
+                }
+            }
+            out
+        }
+        Some("compaction") => format!(
+            "[compaction] {}\n",
+            e.get("summary").and_then(Value::as_str).unwrap_or_default()
+        ),
+        Some("branch_summary") => format!(
+            "[branch_summary] {}\n",
+            e.get("summary").and_then(Value::as_str).unwrap_or_default()
+        ),
+        Some("model_change") => format!(
+            "[model_change] {}/{}\n",
+            e.get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            e.get("modelId").and_then(Value::as_str).unwrap_or_default()
+        ),
+        Some("thinking_level_change") => format!(
+            "[thinking_level_change] {}\n",
+            e.get("thinkingLevel")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        ),
+        Some("custom_message") => format!(
+            "[{}] {}\n",
+            e.get("customType")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            crate::session::extract_text(e)
+        ),
+        Some(t) => format!("[{t}]\n"),
+        None => String::new(),
+    }
+}
+
 async fn run_compaction(
     ctx: &Core,
     fake_driver: Option<&dyn ModelDriver>,

@@ -421,6 +421,70 @@ where
                                 super::TuiAction::SessionInfo => {
                                     app.push_command_output((cmds.session_info)());
                                 }
+                                // E5S5 slice 3: /export — the upstream format
+                                // rule lives in the closure (the .jsonl
+                                // extension picks JSONL); the result line is
+                                // the upstream `Session exported to:` status.
+                                super::TuiAction::ExportSession(path) => {
+                                    match (cmds.export)(path) {
+                                        Ok(line) => app.push_command_output(line),
+                                        Err(e) => {
+                                            crate::corelog::line(&format!("[core] /export: {e}"));
+                                            app.last_error = Some(format!("export: {e}"));
+                                        }
+                                    }
+                                }
+                                // E5S5 slice 3: /import — the active session
+                                // swaps to the imported file (upstream
+                                // importFromJsonl); the transcript re-renders
+                                // to the imported session (the same reset as
+                                // /resume — its name + the old chrome are
+                                // replaced).
+                                super::TuiAction::ImportSession(path) => {
+                                    let imported = path.clone();
+                                    match (cmds.import)(path) {
+                                        Ok((id, name, msgs)) => {
+                                            app.session = id;
+                                            app.session_name = name;
+                                            app.transcript =
+                                                transcript_from_msgs(&msgs);
+                                            app.scroll = 0;
+                                            app.usage = super::UsageStats::default();
+                                            app.clear_extension_chrome();
+                                            app.push_command_output(format!(
+                                                "Session imported from: {imported}"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            crate::corelog::line(&format!("[core] /import: {e}"));
+                                            app.last_error = Some(format!("import: {e}"));
+                                        }
+                                    }
+                                }
+                                // E5S5 slice 3: /share — the local artifacts
+                                // (upstream shareSession; the hosted upload
+                                // is the documented v0 gap in the line).
+                                super::TuiAction::ShareSession => {
+                                    match (cmds.share)() {
+                                        Ok(line) => app.push_command_output(line),
+                                        Err(e) => {
+                                            crate::corelog::line(&format!("[core] /share: {e}"));
+                                            app.last_error = Some(format!("share: {e}"));
+                                        }
+                                    }
+                                }
+                                // E5S5 slice 3: /bug — the paste-ready report
+                                // file in the cwd (upstream reportBug, the
+                                // upload is the documented v0 gap in the line).
+                                super::TuiAction::BugReport(hint) => {
+                                    match (cmds.bug)(hint) {
+                                        Ok(line) => app.push_command_output(line),
+                                        Err(e) => {
+                                            crate::corelog::line(&format!("[core] /bug: {e}"));
+                                            app.last_error = Some(format!("bug report: {e}"));
+                                        }
+                                    }
+                                }
                                 super::TuiAction::OpenSessionsPicker => {
                                     // WP-609: the session list (shared with
                                     // --list-sessions) feeds the picker.

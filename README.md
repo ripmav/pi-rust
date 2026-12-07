@@ -500,7 +500,24 @@ path on demand, outcome in the transcript), the in-session lifecycle
 (E5S5 slice 2: `/new`, `/name <name>` — rename, `/fork` — fork from a
 user message, `/clone`, `/tree` — branch navigation, also double-Esc
 with an empty editor — and `/session` — the upstream
-`get_session_stats` info block), `/hotkeys` (local info), `/quit`, and
+`get_session_stats` info block), the session I/O (E5S5 slice 3:
+`/export [path]` — the upstream `export_html`/`exportSessionToJsonl`
+semantics: HTML by default (a self-contained transcript with messages,
+tool calls, and the token/cost stats), JSONL for a `.jsonl` argument
+(the current branch, upstream `serializeSessionBranch` shape), default
+names in the cwd; `/import <path.jsonl>` — the upstream
+`importFromJsonl` semantics: the v3 file is validated (a corrupt file
+fails with a typed error naming the file + the problem, no partial
+import), copied into the session dir (an existing name gets the
+upstream `-1`, `-2`, … suffix, never an overwrite) and becomes the
+active session; `/share` — the upstream `shareSession` local part: the
+share JSONL (branch + the `pi.share` metadata entry) + the HTML export
+in a `pi-share-*` temp dir — the hosted upload (Radius/gist) is the
+documented v0 gap; `/bug [description]` — the upstream `reportBug`
+local part: a paste-ready report in the cwd (version, model, session
+info, diagnostics, transcript) + the `pi.bug-report` session record —
+the upload is the documented v0 gap), `/hotkeys` (local info), `/quit`,
+and
 every prompt template + extension
 command (the bridge `command` path, M1). The remaining built-ins report
 `not supported in v0`. Thinking/reasoning content streams into the TUI as
@@ -577,10 +594,15 @@ deviations from upstream: `odd/tasks/m8-ecosystem.md` L2.
 (the pinned upstream `modes/rpc` wire contract, verified line-for-line by a
 live protocol diff against the upstream CLI,
 `tests/fixtures/rpc-diff.mjs`). v0 commands: `prompt` (with
-`streamingBehavior: steer|followUp` queueing while a run is active) and
+`streamingBehavior: steer|followUp` queueing while a run is active),
 the session lifecycle (E5S5 slice 2: `new_session`, `set_session_name`,
 `fork`, `clone`, `get_tree`, `get_fork_messages`, `get_session_stats` —
-upstream request/response shapes); every other command type answers
+upstream request/response shapes) and the session I/O (E5S5 slice 3:
+`export_html` — the upstream RPC command, `outputPath` → `{path}` — plus
+`export_jsonl` for the JSONL path, `import_session`, `share_session`,
+`bug_report` — the local parts of the upstream TUI-only commands; the
+hosted share/bug upload is the documented v0 gap); every other command
+type answers
 `{success:false, error:"Unknown command: <type>"}` until a later WP adds it.
 The event stream carries the full upstream `AgentEvent` set: `agent_start`,
 `turn_start/end`, `message_start/end` for system/user/assistant/toolResult
