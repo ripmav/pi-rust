@@ -2213,6 +2213,21 @@ fn post_session_swap(ctx: &Core) {
     emit_usage_event(ctx);
 }
 
+/// A session swap (new / fork / clone) while a turn is in flight would
+/// redirect the running turn's reply into the NEW file (orphaning it —
+/// its parent stays in the old file; upstream aborts+settles the active
+/// run into the OLD session first, and v0 has no abort primitive).
+/// Refuse with the typed error naming the blocked action; the in-flight
+/// turn keeps settling into the current file. Covers both the RPC and
+/// the TUI call sites (they all funnel through the apply functions).
+fn session_swap_blocked(ctx: &Core, action: &str) -> Result<(), String> {
+    if ctx.run_active.load(std::sync::atomic::Ordering::SeqCst) {
+        Err(format!("cannot {action} while a turn is in progress"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Upstream `newSession` (the `/new` + RPC `new_session` half): a NEW
 /// session file next to the current one (same dir, same cwd — v0: the
 /// sessionDir IS the current file's directory; an explicit
@@ -2223,6 +2238,7 @@ fn post_session_swap(ctx: &Core) {
 /// `newSession({parentSession})` sets it — the RPC field is accepted and
 /// ignored in v0). Returns the new session id.
 pub(crate) fn session_new_apply(ctx: &Core) -> Result<String, String> {
+    session_swap_blocked(ctx, "start a new session")?;
     let cwd = ctx.session.cwd.lock().unwrap().clone();
     let path = ctx.session.path();
     let dir = path
@@ -2248,6 +2264,7 @@ pub(crate) fn session_fork_apply(
     ctx: &Core,
     entry_id: &str,
 ) -> Result<(String, String, Vec<Value>), String> {
+    session_swap_blocked(ctx, "fork")?;
     let entries = ctx.session.entries();
     let entry = entries
         .iter()
@@ -2278,6 +2295,7 @@ pub(crate) fn session_fork_apply(
 /// RPC `clone` half): a whole-copy sibling session at the current
 /// position. Returns the new session id.
 pub(crate) fn session_clone_apply(ctx: &Core) -> Result<String, String> {
+    session_swap_blocked(ctx, "clone")?;
     // Upstream: no leaf yet → the typed error, not an empty clone.
     if ctx.session.leaf_id().is_none() {
         return Err("Cannot clone session: no current entry selected".into());

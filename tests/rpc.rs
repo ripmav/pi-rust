@@ -176,43 +176,72 @@ fn sse_mock(responses: Vec<String>, max: usize) -> (String, std::thread::JoinHan
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let h = std::thread::spawn(move || {
-        use std::io::Read;
         for conns in 0..max {
             let Ok((mut s, _)) = listener.accept() else {
                 break;
             };
-            let mut buf = vec![0u8; 262144];
-            let mut n = 0usize;
-            // Read the full request (headers + body) before responding —
-            // a real server drains Content-Length, and responding to a
-            // half-sent body and closing aborts the client's send.
-            loop {
-                let header_end = buf[..n]
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .map(|p| p + 4);
-                if let Some(h) = header_end {
-                    let raw = String::from_utf8_lossy(&buf[..h]);
-                    let clen = raw
-                        .lines()
-                        .find(|l| l.to_ascii_lowercase().starts_with("content-length"))
-                        .and_then(|l| {
-                            l.split_once(':')
-                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    if n >= h + clen || n >= buf.len() {
-                        break;
-                    }
-                }
-                match s.read(&mut buf[n..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(k) => n += k,
-                }
-            }
+            drain_http_request(&mut s);
             let _ = s.set_nodelay(true);
             let resp = &responses[conns % responses.len()];
             let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+    (base, h)
+}
+
+/// Drain a full HTTP request (headers + Content-Length body) before
+/// responding — a real server drains the body, and responding to a
+/// half-sent body and closing aborts the client's send.
+fn drain_http_request(s: &mut std::net::TcpStream) {
+    use std::io::Read;
+    let mut buf = vec![0u8; 262144];
+    let mut n = 0usize;
+    loop {
+        let header_end = buf[..n]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4);
+        if let Some(h) = header_end {
+            let raw = String::from_utf8_lossy(&buf[..h]);
+            let clen = raw
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length"))
+                .and_then(|l| {
+                    l.split_once(':')
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if n >= h + clen || n >= buf.len() {
+                break;
+            }
+        }
+        match s.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+}
+
+/// A single-response SSE mock that sleeps `delay_ms` (after draining the
+/// request) before answering — the turn stays in flight long enough to
+/// probe a mid-turn session swap (bug round 1, HIGH).
+fn slow_sse_mock(
+    delay_ms: u64,
+    response: String,
+    max: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let h = std::thread::spawn(move || {
+        for _ in 0..max {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            drain_http_request(&mut s);
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let _ = s.set_nodelay(true);
+            let _ = s.write_all(response.as_bytes());
             let _ = s.flush();
         }
     });
@@ -1986,5 +2015,142 @@ fn e5s5_rpc_fork_rejects_non_user_entries() {
     drop(stdin);
     let status = child.wait().expect("wait");
     assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S5 bug round 1 (HIGH): a session swap while a turn is in flight used
+/// to redirect the running turn's reply into the NEW file — the assistant
+/// message landed there with `parentId=None` (orphaned; its parent user
+/// message stayed in the old file, which kept the prompt with no reply).
+/// The swap is now the typed rejection naming the blocked action, and the
+/// in-flight turn settles into the ORIGINAL file. Mock-slow provider (2 s)
+/// keeps the turn in flight; the probe point is after `turn_start` (the
+/// user message is appended and the model call pending), before the reply.
+#[test]
+fn e5s5_rpc_session_swap_rejected_while_turn_in_flight() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-inflight-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let resp = sse_body(&[r#"{"choices":[{"delta":{"role":"assistant","content":"slow done"}}]}"#]);
+    let (base, _server) = slow_sse_mock(2000, resp, 2);
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o-mini",
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[("OPENAI_API_KEY", "e2e-key"), ("OPENAI_BASE_URL", &base)],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    // The prompt: in flight once turn_start has passed (the user message
+    // is appended, the model call pending on the slow mock).
+    writeln!(
+        stdin,
+        r#"{{"id":"p1","type":"prompt","message":"hello slow"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "turn_start");
+
+    // ---- All three swaps: the typed rejection naming the blocked action
+    // (the repo's RPC error object, not a panic and not a silent no-op).
+    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", "");
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(
+        r["error"], "cannot start a new session while a turn is in progress",
+        "{r}"
+    );
+
+    // The fork needs a user entry id — the entry is in the file already
+    // (appended before the model call).
+    let user_id = std::fs::read_to_string(&session_file)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|e| {
+            e.get("type").and_then(Value::as_str) == Some("message")
+                && e["message"].get("role").and_then(Value::as_str) == Some("user")
+        })
+        .and_then(|e| e["id"].as_str().map(str::to_string))
+        .expect("user entry appended before the model call");
+
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "fk1",
+        "fork",
+        &format!(r#", "entryId":"{user_id}""#),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(r["error"], "cannot fork while a turn is in progress", "{r}");
+
+    let r = rpc_cmd(&mut stdin, &sink, "cl1", "clone", "");
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(
+        r["error"], "cannot clone while a turn is in progress",
+        "{r}"
+    );
+
+    // ---- The in-flight turn still settles into the ORIGINAL file: the
+    // old file gets its reply, and the reply is NOT orphaned in a sibling.
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+
+    let raw = std::fs::read_to_string(&session_file).unwrap();
+    let entries: Vec<Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let messages: Vec<&Value> = entries.iter().filter(|e| e["type"] == "message").collect();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|e| e["message"]["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["user", "assistant"],
+        "the in-flight turn settles into the ORIGINAL file: {raw}"
+    );
+    let assistant = messages[1];
+    assert_eq!(
+        assistant["parentId"].as_str(),
+        Some(user_id.as_str()),
+        "the reply is parented to its user message, not orphaned: {assistant}"
+    );
+    assert!(
+        assistant.to_string().contains("slow done"),
+        "the mock's reply landed: {assistant}"
+    );
+
+    // The session still points at the original file, and no sibling
+    // session file was created by the rejected swaps.
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", "");
+    assert_eq!(
+        r["data"]["sessionFile"],
+        session_file.to_string_lossy().into_owned(),
+        "{r}"
+    );
+    let others: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".jsonl") && n != "s.jsonl")
+        .collect();
+    assert!(others.is_empty(), "no sibling session file: {others:?}");
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
     let _ = std::fs::remove_dir_all(&tmp);
 }
