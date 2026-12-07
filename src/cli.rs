@@ -1596,6 +1596,9 @@ pub async fn run() -> Result<i32> {
             }
         }
         let submit_tx = msg_tx.clone();
+        // E5S5 bug round 2: the submit closure marks the run active at
+        // acceptance (same gate as the RPC `prompt` handler).
+        let submit_run_active = ctx.run_active.clone();
         // E5S5 slice 1: the /compact sender (the agent loop consumes the
         // Item::Compact off the same channel as user turns).
         let compact_tx = msg_tx.clone();
@@ -1621,14 +1624,23 @@ pub async fn run() -> Result<i32> {
             log.subscribe(),
             ui_rx,
             move |text| {
-                let _ = submit_tx.send(Item::User(QueuedUser {
+                // E5S5 bug round 2: set at acceptance (the user's Enter)
+                // so the session-swap guard sees the turn before it
+                // starts; agent_task clears the flag when it settles.
+                submit_run_active.store(true, std::sync::atomic::Ordering::SeqCst);
+                if submit_tx.send(Item::User(QueuedUser {
                     text: text.to_string(),
                     source: "tui",
                     steps: vec![],
                     images: vec![],
                     compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
                     custom_trigger: None,
-                }));
+                })).is_err()
+                {
+                    // The agent loop is gone: the turn will never run —
+                    // don't leave the swap gate stuck.
+                    submit_run_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
             },
             move |outcome| match outcome {
                 // WP-604: the answer flows back over the unchanged bridge
@@ -2069,10 +2081,14 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                     )),
                 }
             } else {
-                // The response lands before the run's events (upstream
-                // writes it synchronously before the run starts).
-                respond(true, Some(json!({"disposition":"started"})), None);
-                let _ = ctx
+                // E5S5 bug round 2: the flag is set at ACCEPTANCE — before
+                // the client is told "started" — so a swap sent back-to-back
+                // (the same RPC loop thread, serialized after this handler)
+                // is rejected by session_swap_blocked instead of racing the
+                // run's start. agent_task re-stores true (a no-op here) and
+                // clears the flag when the run settles.
+                ctx.run_active.store(true, Ordering::SeqCst);
+                let sent = ctx
                     .msg_tx
                     .send(crate::agent::Item::User(crate::agent::QueuedUser {
                         text: message,
@@ -2082,6 +2098,18 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                         compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
                         custom_trigger: None,
                     }));
+                if sent.is_err() {
+                    // The agent loop is gone (broke on a prior error): the
+                    // turn can never run — clear the flag so the
+                    // session-swap gate is not stuck, report the failure.
+                    ctx.run_active.store(false, Ordering::SeqCst);
+                    crate::corelog::line("[core] rpc: prompt dropped — agent loop not running");
+                    respond(false, None, Some("Agent is not running".to_string()));
+                } else {
+                    // The response lands before the run's events (upstream
+                    // writes it synchronously before the run starts).
+                    respond(true, Some(json!({"disposition":"started"})), None);
+                }
             }
         }
         // E5S5 slice 2: the session commands (upstream RPC names/shape;

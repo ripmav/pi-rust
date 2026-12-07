@@ -190,7 +190,11 @@ pub struct Core {
     pub agent_dir: Arc<std::path::PathBuf>,
     /// Cumulative token usage / cost for --print-usage (WP-407).
     pub usage_total: Arc<Mutex<crate::model::Usage>>,
-    /// WP-802: true while an agent run is executing (rpc `prompt` guard).
+    /// WP-802 + E5S5 bug round 2: true from prompt ACCEPTANCE (the RPC
+    /// `prompt` handler, the TUI submit, the extension/core-ext sends) until
+    /// the run settles — the rpc `prompt` busy guard AND the session-swap
+    /// guard (session_swap_blocked) both read it; agent_task is the single
+    /// clear point, the senders clear it if the send fails (dead loop).
     pub run_active: Arc<std::sync::atomic::AtomicBool>,
     pub cost_total: Arc<Mutex<f64>>,
     /// TUI mode (WP-604): blocking ui dialogs are forwarded to the TUI
@@ -420,8 +424,22 @@ pub async fn event_task(
                 "user_message" => {
                     let text = ev.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
                     crate::corelog::line(&format!("[core] extension user_message: {text}"));
-                    // Steer for v0 = append to the same queue (drained in order).
-                    let _ = ctx.msg_tx.send(Item::User(QueuedUser { text, source: "extension", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(), custom_trigger: None }));
+                    // E5S5 bug round 2: mark the run active at acceptance
+                    // (the extension was told the message was sent) — the
+                    // session-swap guard sees it before the run starts.
+                    // Steer for v0 = append to the same queue (drained in
+                    // order); mid-turn the flag is already true (no-op).
+                    ctx.run_active.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if ctx
+                        .msg_tx
+                        .send(Item::User(QueuedUser { text, source: "extension", steps: Vec::new(), images: Vec::new(), compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(), custom_trigger: None }))
+                        .is_err()
+                    {
+                        // The agent loop is gone: the turn will never run
+                        // — don't leave the swap gate stuck.
+                        ctx.run_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                        crate::corelog::line("[core] extension user_message dropped — agent loop not running");
+                    }
                 }
                 "providers_changed" => {
                     // WP-701: a registration arrived after ready; re-key routing.
@@ -1276,9 +1294,18 @@ pub async fn agent_task(ctx: Arc<Core>, mut items: mpsc::UnboundedReceiver<Item>
                 ctx.log.emit(
                     json!({"kind":"user_input","index":index,"source":u.source,"text":u.text}),
                 );
+                // E5S5 bug round 2: the flag is already set at prompt
+                // acceptance (RPC/TUI/extension); this re-store is a no-op
+                // for the direct case and load-bearing for a queued
+                // follow-up (the flag was cleared when the previous run
+                // settled, just before this item was dequeued).
                 ctx.run_active
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 let err = run_agent(&ctx, &u).await.err();
+                // THE single clear point: every way a run ends (Ok, Err,
+                // the input-"handled" early return inside run_agent)
+                // passes through here — a stuck-true flag would lock the
+                // user out of /new /fork /clone forever.
                 ctx.run_active
                     .store(false, std::sync::atomic::Ordering::SeqCst);
                 if let Some(msg) = err {
