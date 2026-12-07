@@ -148,6 +148,28 @@ Apply-Funktionen in `src/agent.rs`:
   Interpolation in JSON-Strings — Windows-portabel), und Pfad-Assertions
   kanonisieren beide Seiten (macOS `/var` → `/private/var`).
 
+**Completeness Round 1 (2026-12-07):** Review-Gap „v1/v2-Import-Akzeptanz“
++ CI-Portabilität (macOS/Windows): Upstream akzeptiert v1/v2-Session-Dateien
+beim Import (Auto-Migration auf v3 bei der Load — `session-format.md`
+§Session Version, `migrateV1ToV2`/`migrateV2ToV3` in `session-manager.ts`).
+Portiert nach `Session::load` (`migrate_to_v3`): v1 → `id`/`parentId`-Kette
+(8-Zeichen-IDs, Collision-geprüft) + Compaction-`firstKeptEntryIndex` (volle
+Datei-Position, Header = 0) → `firstKeptEntryId`; v2 → `hookMessage`-Role →
+`custom`; Header auf `version: 3`. Die migrierte Datei wird in-place als v3
+neu geschrieben (Upstream-`_loadEntries` rewrites immediately after a
+migration) — beim Import ist das die Store-Copy, die Quelldatei bleibt
+unverändert; beim Resume (`--session-file`/Picker) die geladene Datei selbst.
+`/import`-Reihenfolge jetzt Upstream-parität (copy → open; Copy bei
+Fehlschlag entfernt, `sourceAlreadyStored` via Datei-Identität statt
+String-Vergleich — macOS-`/var`→`/private/var`). macOS-E2E: die 4 gefallenen
+Pfad-Assertions kanonisieren jetzt beide Seiten; Windows-E2E: alle
+`tests/rpc.rs`-RPC-Commands via `serde_json` gebaut (48 Call-Sites,
+`rpc_cmd` nimmt jetzt ein Params-Objekt). Neue Fixtures `v1-linear.jsonl`
+(+ `hookMessage`-Eintrag in `v2-header.jsonl`), neue Tests
+`session::wp4b_import_tests::old_version_files_migrate_to_v3_on_load` (+
+geflippter v2-Assert in `hostile_files_…`) + E2E `e5s5_rpc_import_
+old_versions`. Commit e6c85a7.
+
 **Offen (mit E5S3 — RPC-Fläche, kein E5S5-Acceptance-Teil):**
 
 | Offener Teil | Status |
