@@ -2986,7 +2986,8 @@ fn e5s5_rpc_import_roundtrip() {
 /// E5S5: /import validation — the corrupt and truncated fixture files
 /// (tests/fixtures/session-import) fail with the typed, actionable error
 /// naming the file + the problem, and the store stays UNCHANGED (no
-/// partial import, no stray copy — pi-rust validates before copying).
+/// partial import; upstream parity: copy → open, a failed open drops
+/// the copy, so no stray file).
 #[test]
 fn e5s5_rpc_import_rejects_corrupt_files() {
     let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-corrupt-{}", std::process::id()));
