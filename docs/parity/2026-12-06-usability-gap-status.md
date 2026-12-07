@@ -101,15 +101,21 @@ Apply-Funktionen in `src/agent.rs`:
   zusammenklappbare Blöcke — die v0-Abweichung: server-side gerendert statt
   JS-Template, gleicher Inhalt/Aufbau, keine byte-identischen Bytes);
   Default-Namen im CWD (`session-<ts>.jsonl`, `pi-rust-session-<basename>.html`).
-- `/import <path.jsonl>` — Upstream-`importFromJsonl`: V3-Datei wird
-  VALIDIERT (corrupt/truncated → typisierte, actionable Fehler mit Datei +
-  Problem, z.B. `line 3 of … is not valid JSON`; kein Partial-Import, Store
-  bleibt unverändert — v0-Abweichung: Upstream kopiert erst und öffnet
-  danach, pi-rust validiert vor dem Copy), dann Copy in das Session-Dir
+- `/import <path.jsonl>` — Upstream-`importFromJsonl`: Copy in das Session-Dir
   (Basename erhalten; bestehender Name → Upstream-`-1`/`-2`-Suffix,
   niemals Overwrite; `sourceAlreadyStored` wird in-place wiederverwendet),
-  danach Session-Swap (ID + CWD der Datei bleiben erhalten → resumable);
-  v0-Lücke: das Upstream-Confirm-Dialog fehlt.
+  dann Open der Copy: die `Session::load` VALIDIERT (corrupt/truncated →
+  typisierte, actionable Fehler mit Datei + Problem, z.B. `line 3 of … is
+  not valid JSON`; bei Fehlschlag wird die Copy entfernt — Store bleibt
+  unverändert, kein Partial-Import; Reihenfolge jetzt Upstream-parität:
+  copy → open, die frühere v0-Abweichung „validiert vor dem Copy“ ist weg)
+  und MIGRIERT v1/v2-Dateien automatisch auf v3 (Upstream-`migrateV1ToV2`/
+  `migrateV2ToV3`: v1 → `id`/`parentId`-Kette + Compaction-
+  `firstKeptEntryIndex` → `firstKeptEntryId`; v2 → `hookMessage`-Role →
+  `custom`; die Copy wird als v3 neu geschrieben, die Quelldatei bleibt
+  unverändert — `session-format.md`: Legacy-Dateien werden bei der Load
+  migriert). Danach Session-Swap (ID + CWD der Datei bleiben erhalten →
+  resumable); v0-Lücke: das Upstream-Confirm-Dialog fehlt.
 - `/share` — Upstream-`shareSession`, der lokale Teil: Share-JSONL
   (Branch + trailing `pi.share`-Custom-Entry mit System-Prompt +
   Tool-Schemas, Upstream-`createShareTrailingEntries`-Form) + HTML-Export in
@@ -131,11 +137,16 @@ Apply-Funktionen in `src/agent.rs`:
   `e5s5_rpc_export_html` — Inhalts-/Struktur-/Escape-Prüfung, `e5s5_rpc_
   import_roundtrip` — export→import→Resumable + `-1`-Suffix, `e5s5_rpc_
   import_rejects_corrupt_files` — typisierte Fehler + unveränderter Store,
-  `e5s5_rpc_share_writes_the_artifacts`, `e5s5_rpc_bug_report_content`) +
+  `e5s5_rpc_import_old_versions` — v1/v2-Import: Migration auf v3 in der
+  Store-Copy + Resumable + Quelle unverändert, `e5s5_rpc_share_writes_the_
+  artifacts`, `e5s5_rpc_bug_report_content`) +
   Unit-Tests (`session_io::wp4b_tests`, `session::wp4b_import_tests` —
-  hostile Files in `tests/fixtures/session-import/`);
+  hostile Files + v1/v2-Fixtures in `tests/fixtures/session-import/`);
   `Session::load`-Fehler jetzt mit Zeilennummer + fehlender Parent-ID
   (actionable Import-Validierung).
+  Alle RPC-Commands werden mit `serde_json` gebaut (keine rohe Pfad-
+  Interpolation in JSON-Strings — Windows-portabel), und Pfad-Assertions
+  kanonisieren beide Seiten (macOS `/var` → `/private/var`).
 
 **Offen (mit E5S3 — RPC-Fläche, kein E5S5-Acceptance-Teil):**
 

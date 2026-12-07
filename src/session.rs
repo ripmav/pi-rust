@@ -831,6 +831,99 @@ pub fn project_messages(entries: &[Value]) -> Vec<Value> {
     out
 }
 
+/// Upstream `generateId` (session-manager.ts): an 8-char hex id,
+/// collision-checked, falling back to the full UUID.
+fn migrate_entry_id(taken: &mut std::collections::HashSet<String>) -> String {
+    for _ in 0..100 {
+        let full = uuid::Uuid::new_v4().simple().to_string();
+        let id = &full[..8];
+        if taken.insert(id.to_string()) {
+            return id.to_string();
+        }
+    }
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Upstream `migrateV1ToV2`/`migrateV2ToV3`/`migrateToCurrentVersion`
+/// (session-manager.ts; `session-format.md` §Session Version): bring a
+/// pre-v3 file up to v3 in place. v1 — a linear entry sequence; the header
+/// may omit `version` (upstream `header?.version ?? 1`): assign the
+/// `id`/`parentId` chain and map a compaction's `firstKeptEntryIndex`
+/// (the file position of the first kept entry) to `firstKeptEntryId`. v2 —
+/// the `id`/`parentId` tree: rename the `hookMessage` role to `custom`.
+/// The header ends up `version: 3`. Returns true when anything was
+/// migrated (the caller rewrites the file — upstream `_loadEntries` does
+/// the rewrite on load, so the store is v3-only again).
+fn migrate_to_v3(header: &mut Value, entries: &mut [Value]) -> bool {
+    let version = header.get("version").and_then(Value::as_u64).unwrap_or(1);
+    if version >= 3 {
+        return false;
+    }
+    if version < 2 {
+        // v1 → v2: the linear sequence becomes the id/parentId chain.
+        let mut taken = std::collections::HashSet::new();
+        let mut prev: Option<String> = None;
+        for e in entries.iter_mut() {
+            if e.get("type").and_then(Value::as_str) == Some("session") {
+                continue;
+            }
+            let id = migrate_entry_id(&mut taken);
+            e["id"] = json!(id.clone());
+            e["parentId"] = json!(prev.clone());
+            prev = Some(id);
+        }
+        // Compactions: firstKeptEntryIndex is the position of the first
+        // kept entry in the FULL file (header = position 0 — upstream
+        // indexes entries including the header; the slice here holds the
+        // rest, so position N is entry N-1). All ids are assigned by now.
+        // A target of the session header (position 0) gets no
+        // firstKeptEntryId (upstream skips it); the index is dropped
+        // either way.
+        let relocations: Vec<(usize, Option<String>)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.get("type").and_then(Value::as_str) == Some("compaction"))
+            .filter_map(|(i, e)| {
+                e.get("firstKeptEntryIndex")
+                    .and_then(Value::as_u64)
+                    .map(|idx| {
+                        let target_id = (idx > 0)
+                            .then(|| {
+                                entries
+                                    .get((idx - 1) as usize)
+                                    .filter(|t| {
+                                        t.get("type").and_then(Value::as_str) != Some("session")
+                                    })
+                                    .and_then(|t| t.get("id").and_then(Value::as_str))
+                                    .map(str::to_string)
+                            })
+                            .flatten();
+                        (i, target_id)
+                    })
+            })
+            .collect();
+        for (i, target_id) in relocations {
+            if let Some(id) = target_id {
+                entries[i]["firstKeptEntryId"] = json!(id);
+            }
+            if let Some(obj) = entries[i].as_object_mut() {
+                obj.remove("firstKeptEntryIndex");
+            }
+        }
+    }
+    // v2 → v3: the hookMessage role becomes custom.
+    for e in entries.iter_mut() {
+        let Some(msg) = e.get_mut("message") else {
+            continue;
+        };
+        if msg.get("role").and_then(Value::as_str) == Some("hookMessage") {
+            msg["role"] = json!("custom");
+        }
+    }
+    header["version"] = json!(3);
+    true
+}
+
 impl Session {
     /// Creates a NEW session file (writes the v3 header). Parent dirs are
     /// created.
@@ -868,26 +961,25 @@ impl Session {
     }
 
     /// Loads an existing session file (v3 header + entries), resuming at the
-    /// leaf of the entry tree. v0-format files are rejected with a typed
-    /// error (migration is a documented follow-up, not implicit).
+    /// leaf of the entry tree. Pre-v3 files (v1/v2) are auto-migrated to v3
+    /// on load (upstream `_loadEntries`: the migrated file is rewritten in
+    /// place, so the store is v3-only again); a `version > 3` header is
+    /// rejected with a typed error.
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading session file {}", path.display()))?;
         let mut lines = raw.lines();
         let first = lines.next().context("session file is empty")?;
-        let header: Value =
+        let mut header: Value =
             serde_json::from_str(first).with_context(|| "session header is not valid JSON")?;
         if header.get("type").and_then(Value::as_str) != Some("session") {
             bail!(
-                "{} is not a v3 session file (missing session header) — v0 files need migration",
+                "{} is not a session file (missing session header)",
                 path.display()
             );
         }
-        let version = header
-            .get("version")
-            .and_then(Value::as_u64)
-            .context("session header has no version")?;
-        if version != 3 {
+        let version = header.get("version").and_then(Value::as_u64).unwrap_or(1); // v1 headers may omit the field (upstream `?? 1`)
+        if version > 3 {
             bail!(
                 "unsupported session version {} in {}",
                 version,
@@ -918,6 +1010,25 @@ impl Session {
                 format!("line {} of {} is not valid JSON", n + 2, path.display())
             })?;
             entries.push(e);
+        }
+        if migrate_to_v3(&mut header, &mut entries) {
+            // Upstream rewrites the file in place when a migration ran,
+            // so the store is v3-only again from here on.
+            let mut out = String::new();
+            out.push_str(
+                &serde_json::to_string(&header)
+                    .with_context(|| "serializing the migrated header")?,
+            );
+            out.push('\n');
+            for e in &entries {
+                out.push_str(
+                    &serde_json::to_string(e).with_context(|| "serializing a migrated entry")?,
+                );
+                out.push('\n');
+            }
+            std::fs::write(path, out).with_context(|| {
+                format!("rewriting the migrated session file {}", path.display())
+            })?;
         }
         // Follow the leaf chain back to the root (handles branches; linear
         // files are the common case).
@@ -1816,10 +1927,7 @@ mod tests {
         )
         .unwrap();
         let err = Session::load(&path).unwrap_err().to_string();
-        assert!(
-            err.contains("migration") || err.contains("not a v3 session"),
-            "{err}"
-        );
+        assert!(err.contains("not a session file"), "{err}");
     }
 
     #[test]
@@ -2641,6 +2749,20 @@ mod wp4b_import_tests {
             .join(name)
     }
 
+    /// A temp copy of a fixture — `Session::load` rewrites a migrated file
+    /// in place, so tests must never load the repo's copy.
+    fn fixture_copy(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-sess-mig-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(name);
+        std::fs::copy(fixture(name), &p).unwrap();
+        p
+    }
+
     /// Every hostile file: a typed error naming the file + the problem.
     #[test]
     fn hostile_files_fail_typed_naming_file_and_problem() {
@@ -2658,16 +2780,99 @@ mod wp4b_import_tests {
         assert!(e.contains("unknown parent"), "{e}");
         assert!(e.contains("missing999"), "the missing id: {e}");
 
-        // A v2 header: the version mismatch, naming the file.
-        let p = fixture("v2-header.jsonl");
-        let e = Session::load(&p).unwrap_err().to_string();
-        assert!(e.contains("unsupported session version 2"), "{e}");
-        assert!(e.contains(p.file_name().unwrap().to_str().unwrap()), "{e}");
+        // A v2 header: migrated to v3 on load (no longer a hostile file).
+        let p = fixture_copy("v2-header.jsonl");
+        let s = Session::load(&p).unwrap();
+        assert_eq!(s.id(), "oldversion001");
+        drop(s);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
 
         // No session header at all.
         let p = fixture("missing-header.jsonl");
         let e = Session::load(&p).unwrap_err().to_string();
-        assert!(e.contains("not a v3 session file"), "{e}");
+        assert!(e.contains("not a session file"), "{e}");
+    }
+
+    /// v1/v2 files are auto-migrated to v3 on load (upstream
+    /// `_loadEntries`): the file is rewritten in place (v3 header), v1
+    /// entries get the 8-char id/parentId chain, a compaction's
+    /// firstKeptEntryIndex becomes firstKeptEntryId, and the hookMessage
+    /// role is renamed to custom. The fixtures are COPIED first — the
+    /// migration rewrite must not touch the repo's copy.
+    #[test]
+    fn old_version_files_migrate_to_v3_on_load() {
+        // v1: no version in the header, no id/parentId, a compaction with
+        // firstKeptEntryIndex (the file position of the first kept entry).
+        let p = fixture_copy("v1-linear.jsonl");
+        let s = Session::load(&p).unwrap();
+        let raw = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["version"], 3, "migrated on disk: {raw}");
+        // The linear chain: 8-char ids, the first parented to null.
+        assert_eq!(lines[1]["id"].as_str().unwrap().len(), 8, "{raw}");
+        assert!(lines[1]["parentId"].is_null(), "{raw}");
+        assert_eq!(lines[2]["parentId"], lines[1]["id"], "{raw}");
+        // The compaction: the index (array position 2 = the assistant) is
+        // mapped to that entry's id, the index itself is gone.
+        let comp = &lines[3];
+        assert_eq!(comp["firstKeptEntryId"], lines[2]["id"], "{raw}");
+        assert!(comp.get("firstKeptEntryIndex").is_none(), "{raw}");
+        // Resumable: the chain walked to the last entry, and the
+        // compaction-aware transcript projects (summary, kept tail, after).
+        assert_eq!(s.leaf_id().as_deref(), lines[4]["id"].as_str(), "{raw}");
+        assert_eq!(s.transcript().len(), 3, "summary + kept + after");
+        assert_eq!(s.transcript()[0]["role"], "compactionSummary");
+        drop(s);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+
+        // v2: the ids are kept, the hookMessage role is renamed, and a new
+        // turn appends to the migrated (v3) file.
+        let p = fixture_copy("v2-header.jsonl");
+        let s = Session::load(&p).unwrap();
+        let raw = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["version"], 3, "migrated on disk: {raw}");
+        assert_eq!(lines[1]["id"], "c1", "v2 ids kept: {raw}");
+        assert_eq!(lines[2]["message"]["role"], "custom", "{raw}");
+        let id =
+            s.append_message(&json!({"role":"user","content":[{"type":"text","text":"after"}]}));
+        let raw2 = std::fs::read_to_string(&p).unwrap();
+        let last: Value = serde_json::from_str(raw2.lines().last().unwrap()).unwrap();
+        assert_eq!(last["id"], id, "{raw2}");
+        assert_eq!(
+            last["parentId"], "c2",
+            "appended to the migrated chain: {raw2}"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+
+        // An explicit "version":1 header migrates too (the v1 fixture
+        // omits the field — the `?? 1` default).
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-sess-v1-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("v1.jsonl");
+        std::fs::write(
+            &p,
+            "{\"type\":\"session\",\"version\":1,\"id\":\"v1x\",\"timestamp\":\"2026-12-07T00:00:00.000Z\",\"cwd\":\"/work\"}\n{\"type\":\"message\",\"timestamp\":\"2026-12-07T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n",
+        )
+        .unwrap();
+        Session::load(&p).unwrap();
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            raw.lines().next().unwrap().contains("\"version\":3"),
+            "explicit v1 header migrated: {raw}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// An empty file: the typed empty error (a corrupt export).

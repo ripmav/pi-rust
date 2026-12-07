@@ -2482,14 +2482,28 @@ pub(crate) fn session_export_apply(
 }
 
 /// The `/import` + RPC `import_session` half — upstream
-/// `runtimeHost.importFromJsonl`: validate FIRST (a corrupt file fails
-/// with a typed error and leaves the store untouched — divergence: upstream
-/// copies then opens), then copy the file into the current session's
+/// `runtimeHost.importFromJsonl`: copy the file into the current session's
 /// directory (basename kept; an existing name gets the upstream `-1`,
-/// `-2`, … suffix — never an overwrite; the source's own id/cwd travel
-/// with the file), and swap the active session to it (the file becomes
-/// resumable/continuable). Returns (new session id, name, display
-/// messages).
+/// `-2`, … suffix — never an overwrite; a source already in the store dir
+/// is reused in place), then open the copy — the load validates (typed
+/// errors naming the file + the problem), auto-migrates v1/v2 files to v3
+/// (rewriting the copy — upstream `_loadEntries`), and the active session
+/// swaps to it (the file becomes resumable/continuable; the source file
+/// itself is never touched). A failed open drops the copy (the store is
+/// unchanged). Returns (new session id, name, display messages).
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    // File identity, not string equality: macOS resolves temp dirs through
+    // a symlink (`/var` → `/private/var`), so the same file can arrive as
+    // two path strings.
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 pub(crate) fn session_import_apply(
     ctx: &Core,
     input: &str,
@@ -2505,9 +2519,6 @@ pub(crate) fn session_import_apply(
     if !src.is_file() {
         return Err(format!("Session file not found: {}", src.display()));
     }
-    // The import validator: the v3 load (typed errors naming the file +
-    // the problem — bad JSON line, missing header, version, broken tree).
-    crate::session::Session::load(&src).map_err(|e| e.to_string())?;
     let cur = ctx.session.path();
     let store_dir = cur
         .parent()
@@ -2517,7 +2528,7 @@ pub(crate) fn session_import_apply(
         .ok_or_else(|| format!("cannot import {}: no file name", src.display()))?;
     let mut dest = store_dir.join(base);
     let mut suffix = 1usize;
-    while dest != src && dest.exists() {
+    while !same_file(&dest, &src) && dest.exists() {
         let lossy = base.to_string_lossy();
         let (name, ext) = match lossy.rsplit_once('.') {
             Some((n, e)) => (n.to_string(), format!(".{e}")),
@@ -2526,11 +2537,19 @@ pub(crate) fn session_import_apply(
         dest = store_dir.join(format!("{name}-{suffix}{ext}"));
         suffix += 1;
     }
-    if dest != src {
+    let in_place = same_file(&dest, &src);
+    if !in_place {
         std::fs::copy(&src, &dest)
             .map_err(|e| format!("copying {} to {}: {e}", src.display(), dest.display()))?;
     }
-    ctx.session.resume_from(&dest).map_err(|e| e.to_string())?;
+    if let Err(e) = ctx.session.resume_from(&dest) {
+        // The import did not happen: drop the copy so a retry leaves no
+        // stray file (upstream rmSync), the store is unchanged.
+        if !in_place {
+            let _ = std::fs::remove_file(&dest);
+        }
+        return Err(e.to_string());
+    }
     post_session_swap(ctx);
     Ok((
         ctx.session.id(),

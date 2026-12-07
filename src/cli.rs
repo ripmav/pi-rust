@@ -2227,8 +2227,11 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
         }
         // Upstream importFromJsonl (the TUI /import half — upstream exposes
         // no RPC import; the command name is the pi-rust house style):
-        // validate, copy into the session dir (name-suffixed, never an
-        // overwrite), swap the active session to it.
+        // copy into the session dir (name-suffixed, never an overwrite;
+        // a source already stored is reused in place), then open the copy
+        // — the load validates (typed errors) and auto-migrates v1/v2 to
+        // v3 (rewriting the copy), and a failed open drops the copy —
+        // then swap the active session to it.
         "import_session" => match v.get("path").and_then(Value::as_str) {
             Some(p) => match crate::agent::session_import_apply(ctx, p) {
                 Ok((id, name, _msgs)) => {

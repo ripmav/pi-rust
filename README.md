@@ -506,11 +506,14 @@ semantics: HTML by default (a self-contained transcript with messages,
 tool calls, and the token/cost stats), JSONL for a `.jsonl` argument
 (the current branch, upstream `serializeSessionBranch` shape), default
 names in the cwd; `/import <path.jsonl>` — the upstream
-`importFromJsonl` semantics: the v3 file is validated (a corrupt file
-fails with a typed error naming the file + the problem, no partial
-import), copied into the session dir (an existing name gets the
-upstream `-1`, `-2`, … suffix, never an overwrite) and becomes the
-active session; `/share` — the upstream `shareSession` local part: the
+`importFromJsonl` semantics: the file is copied into the session dir
+(an existing name gets the upstream `-1`, `-2`, … suffix, never an
+overwrite; a source already in the session dir is reused in place) and
+becomes the active session; the load validates it (a corrupt file
+fails with a typed error naming the file + the problem — the copy is
+dropped, the store is unchanged) and auto-migrates legacy v1/v2 files
+to v3 (the imported copy is rewritten to v3 — the upstream
+`session-format.md` migration — the source file is never touched); `/share` — the upstream `shareSession` local part: the
 share JSONL (branch + the `pi.share` metadata entry) + the HTML export
 in a `pi-share-*` temp dir — the hosted upload (Radius/gist) is the
 documented v0 gap; `/bug [description]` — the upstream `reportBug`
