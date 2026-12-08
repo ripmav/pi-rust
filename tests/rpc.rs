@@ -2197,6 +2197,87 @@ fn e5s5_rpc_session_swap_rejected_while_turn_in_flight() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// E5S5 fix round (WP4a follow-up): the `started` response must reach the
+/// client BEFORE the run's events — upstream writes it synchronously before
+/// the run starts. 196ebfd's acceptance-time flag fix reordered the handler
+/// to send-before-respond, and the agent task then raced the response: CI's
+/// `wp802_protocol_diff_vs_upstream` got `agent_start`/`turn_start` ahead of
+/// the response (run 47809775238, 2/2 red). This pins the line order
+/// deterministically: with respond-before-send the item is not even queued
+/// until after the response is written, so it cannot be beaten.
+#[test]
+fn e5s5_rpc_prompt_response_precedes_run_events() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let resp = sse_body(&[r#"{"choices":[{"delta":{"role":"assistant","content":"ordered"}}]}"#]);
+    let (base, _server) = sse_mock(vec![resp], 2);
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o-mini",
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[("OPENAI_API_KEY", "e2e-key"), ("OPENAI_BASE_URL", &base)],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    writeln!(
+        stdin,
+        r#"{{"id":"p1","type":"prompt","message":"order pin"}}"#
+    )
+    .unwrap();
+    // Wait until the whole run has settled: `agent_settled` is enqueued
+    // after every run event, so both lines under test are in the sink.
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+
+    let lines = lines_json(&sink);
+    let resp_idx = lines
+        .iter()
+        .position(|v| {
+            v.get("type").and_then(Value::as_str) == Some("response")
+                && v.get("id").and_then(Value::as_str) == Some("p1")
+        })
+        .expect("the started response");
+    assert_eq!(lines[resp_idx]["data"]["disposition"], "started");
+    let start_idx = lines
+        .iter()
+        .position(|v| v["type"] == "agent_start")
+        .expect("agent_start");
+    assert!(
+        resp_idx < start_idx,
+        "the `started` response must precede the run's events (upstream order): \
+         response @{}, agent_start @{} — head: {:?}",
+        resp_idx,
+        start_idx,
+        lines
+            .iter()
+            .take(start_idx + 2)
+            .map(|v| {
+                v.get("type")
+                    .or_else(|| v.get("command"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            })
+            .collect::<Vec<_>>()
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// E5S5 bug round 2 (HIGH): the round-1 guard only went live when the
 /// agent loop picked the queued item up (`agent_task` stored `run_active`
 /// before `run_agent`) — a `prompt` + swap sent back-to-back in one burst

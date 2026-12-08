@@ -2125,27 +2125,40 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                 // run's start. agent_task re-stores true (a no-op here) and
                 // clears the flag when the run settles.
                 ctx.run_active.store(true, Ordering::SeqCst);
-                let sent = ctx
-                    .msg_tx
-                    .send(crate::agent::Item::User(crate::agent::QueuedUser {
-                        text: message,
-                        source: "rpc",
-                        steps: Vec::new(),
-                        images: Vec::new(),
-                        compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
-                        custom_trigger: None,
-                    }));
-                if sent.is_err() {
-                    // The agent loop is gone (broke on a prior error): the
-                    // turn can never run — clear the flag so the
-                    // session-swap gate is not stuck, report the failure.
+                // E5S5 fix round (response order): the agent loop `take()`s
+                // its ctx.done oneshot exactly once, on exit — None means it
+                // already died (a prior run broke it), so refuse BEFORE
+                // promising "started".
+                if ctx.done.lock().unwrap().is_none() {
                     ctx.run_active.store(false, Ordering::SeqCst);
-                    crate::corelog::line("[core] rpc: prompt dropped — agent loop not running");
+                    crate::corelog::line("[core] rpc: prompt refused — agent loop not running");
                     respond(false, None, Some("Agent is not running".to_string()));
                 } else {
-                    // The response lands before the run's events (upstream
-                    // writes it synchronously before the run starts).
+                    // Upstream order (regression fix for 196ebfd's
+                    // send-before-respond): the response lands before the
+                    // run's events — the queue send happens only after the
+                    // client has seen "started".
                     respond(true, Some(json!({"disposition":"started"})), None);
+                    let sent =
+                        ctx.msg_tx
+                            .send(crate::agent::Item::User(crate::agent::QueuedUser {
+                                text: message,
+                                source: "rpc",
+                                steps: Vec::new(),
+                                images: Vec::new(),
+                                compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                                custom_trigger: None,
+                            }));
+                    if sent.is_err() {
+                        // The loop died in the microsecond between the
+                        // liveness check and the send: the client already
+                        // saw "started", so this corrective typed error is
+                        // the honest tail of the exchange. Clear the flag
+                        // so the session-swap gate is not stuck.
+                        ctx.run_active.store(false, Ordering::SeqCst);
+                        crate::corelog::line("[core] rpc: prompt dropped — agent loop not running");
+                        respond(false, None, Some("Agent is not running".to_string()));
+                    }
                 }
             }
         }
