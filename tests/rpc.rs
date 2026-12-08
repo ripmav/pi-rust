@@ -2652,10 +2652,12 @@ fn e5s5_rpc_export_jsonl() {
     assert_eq!(out_lines[0]["type"], "session");
     assert_eq!(out_lines[0]["version"], 3);
     assert_eq!(out_lines[0]["id"], session_id, "{r}");
-    // The header's cwd is canonicalized by the product (normalizeCwd).
+    // The header's cwd is the process cwd. Compare canonical forms of
+    // BOTH sides: on Windows the process cwd (from %TEMP%) is in 8.3
+    // short form (RUNNER~1) while canonicalize returns the long form.
     assert_eq!(
-        out_lines[0]["cwd"],
-        canon(&tmp).to_string_lossy().as_ref(),
+        canon(std::path::Path::new(out_lines[0]["cwd"].as_str().unwrap())),
+        canon(&tmp),
         "{r}"
     );
     // Entries: the active branch, ids kept, parentId re-linearized.

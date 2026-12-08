@@ -139,7 +139,7 @@ pub fn render_html(session: &Session, extra: Option<&Value>) -> String {
     let id8: String = session.id().chars().take(8).collect();
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n");
-    out.push_str(&format!("<title>pi-rust session {id8}</title>\n"));
+    out.push_str(&format!("<title>pi-rust session {}</title>\n", esc(&id8)));
     out.push_str("<style>\n");
     out.push_str(
         "body{background:#1a1a20;color:#e6e6e6;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:0;padding:24px;}\n",
@@ -391,16 +391,14 @@ fn render_message(e: &Value) -> String {
                 out.push_str("</div>\n");
             }
             if m.get("provider").is_some() || m.get("model").is_some() {
-                out.push_str(&format!(
-                    "<div class=\"ts\">{}</div>\n",
-                    [
-                        m.get("provider")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                        m.get("model").and_then(Value::as_str).unwrap_or_default(),
-                    ]
-                    .join("/")
-                ));
+                let pm = [
+                    m.get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    m.get("model").and_then(Value::as_str).unwrap_or_default(),
+                ]
+                .join("/");
+                out.push_str(&format!("<div class=\"ts\">{}</div>\n", esc(&pm)));
             }
             match m.get("stopReason").and_then(Value::as_str) {
                 Some("error") => out.push_str(&format!(
@@ -456,13 +454,15 @@ fn render_message(e: &Value) -> String {
 /// the raw ISO string).
 fn ts_line(e: &Value) -> String {
     match e.get("timestamp").and_then(Value::as_str) {
-        Some(ts) => format!("<div class=\"ts\">{ts}</div>\n"),
+        Some(ts) => format!("<div class=\"ts\">{}</div>\n", esc(ts)),
         None => String::new(),
     }
 }
 
-/// Minimal HTML escaping (the transcript is trusted local data, but it
-/// still must not break the document).
+/// Minimal HTML escaping. The transcript is trusted local data, but
+/// session metadata (header id, entry timestamps, provider/model) can
+/// come from a third-party file (via `/import` or `--resume`) and must
+/// not break the document (XSS in the exported/shared HTML).
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -679,6 +679,56 @@ mod wp4b_tests {
         assert!(!html.contains("System Prompt</summary>"), "{html}");
         assert!(!html.contains("Tools</summary>"), "{html}");
         assert!(html.contains("hi"), "{html}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Bug round 1: hostile session METADATA — the header id (title),
+    /// entry timestamps, and an assistant provider/model field — with
+    /// HTML payloads (realistic via `/import` or `--resume` of a file
+    /// from a third party). The exported HTML must contain NO raw tags,
+    /// only the escaped forms (the transcript body was already escaped;
+    /// these three metadata interpolations were not).
+    #[test]
+    fn render_html_escapes_hostile_session_metadata() {
+        let d = tmpdir();
+        let path = d.join("hostile.jsonl");
+        let header = json!({"type":"session","version":3,
+            "id":"x</title><script>alert(1)</script>rest",
+            "timestamp":"2025-01-01T00:00:00.000Z","cwd":"/w"});
+        let e1 = json!({"type":"message","id":"e1","parentId":null,
+            "timestamp":"2026-01-01T00:00:00.000Z</div><script>alert(10)</script>",
+            "message":{"role":"user","content":[{"type":"text","text":"hi"}]}});
+        let e2 = json!({"type":"message","id":"e2","parentId":"e1",
+            "timestamp":"2026-01-01T00:00:01.000Z</div><script>alert(10)</script>",
+            "message":{"role":"assistant","content":[{"type":"text","text":"ok"}],
+                "api":"fake","provider":"fake</div><script>alert(11)</script>",
+                "model":"fake-model","stopReason":"stop"}});
+        std::fs::write(&path, format!("{header}\n{e1}\n{e2}\n")).unwrap();
+        let s = Session::load(&path).unwrap();
+        let html = render_html(&s, None);
+
+        // No raw tags anywhere (the payloads must be inert).
+        assert!(
+            !html.contains("<script>"),
+            "raw <script> in the HTML:\n{html}"
+        );
+        // The escaped forms are present: title (header id, first 8 chars
+        // — `x</title` → `x&lt;/title`, the reviewer's title-mangle shape,
+        // now inert), entry timestamps, provider/model line.
+        assert!(
+            html.contains("<title>pi-rust session x&lt;/title</title>"),
+            "escaped header id in the title:\n{html}"
+        );
+        assert!(
+            html.contains(
+                "2026-01-01T00:00:00.000Z&lt;/div&gt;&lt;script&gt;alert(10)&lt;/script&gt;"
+            ),
+            "escaped entry timestamp:\n{html}"
+        );
+        assert!(
+            html.contains("fake&lt;/div&gt;&lt;script&gt;alert(11)&lt;/script&gt;/fake-model"),
+            "escaped provider/model line:\n{html}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
