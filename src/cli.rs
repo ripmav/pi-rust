@@ -527,22 +527,37 @@ pub async fn run() -> Result<i32> {
         None
     };
 
-    // E5S12 (upstream resolveAppMode / cli-integration.md): non-TTY stdin
-    // OR stdout with no explicit mode selects print mode (-p stays the
-    // explicit form); a TTY stays in the TUI (positional messages seed it
-    // as initial turns, upstream `initialMessages`).
+    // E5S12 (upstream resolveAppMode / cli-integration.md): with no explicit
+    // mode, a non-TTY stdin OR stdout selects print mode (-p stays the
+    // explicit form); a TTY stays in the TUI (positional messages seed it as
+    // initial turns, upstream `initialMessages`).
     let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let one_shot = !messages.is_empty() || !file_args.is_empty() || stdin_content.is_some();
-    let auto_print = one_shot && out_mode.is_none() && (!stdin_is_tty || !stdout_is_tty);
+    // pi-rust's own headless inputs run the implicit NDJSON headless
+    // contract (event stream, --print-usage, exit codes 2/3 —
+    // cli-reference.md) in every stream shape, so auto-selection leaves
+    // them alone. Metadata commands list/measure then exit (upstream
+    // isPlainRuntimeMetadataCommand; --list-sessions/--bench are pi-rust's
+    // equivalents) — they are not prompt runs either.
+    let headless_input = prompt.is_some() || scenario_path.is_some() || template_name.is_some();
+    let metadata_cmd = list_models.is_some() || list_sessions || bench;
+    // Upstream resolveAppMode has NO input condition (completeness fix
+    // round 1): a non-TTY run with no explicit mode selects print mode —
+    // one-shot input (positional/@file/piped stdin) runs it, and a run
+    // with no input at all also lands here, failing with print mode's
+    // typed error instead of falling through to the TUI (silent exit 0 +
+    // a stray session file — the gap this fixes).
+    let auto_print =
+        out_mode.is_none() && !headless_input && !metadata_cmd && (!stdin_is_tty || !stdout_is_tty);
     if auto_print {
         out_mode = Some(crate::agent::OutputMode::Text);
     }
 
     // WP-610 + E5S12: interactive mode — no seeded input and a TTY on
-    // stdin/stdout (a non-TTY stream with one-shot input is print mode,
-    // above; json/rpc are headless). Computed here because the trust gate
-    // (WP-1102) needs it; the TUI block below reuses the value.
+    // stdin/stdout (a non-TTY stdin OR stdout is print mode, above; json/rpc
+    // are headless). Computed here because the trust gate (WP-1102) needs it;
+    // the TUI block below reuses the value.
     // `--template` counts as a prompt: it expands to one below, before the
     // TUI block is reached.
     let tui_mode = scenario_path.is_none()

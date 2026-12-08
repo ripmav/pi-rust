@@ -82,7 +82,14 @@ input via any of the three forms produces the same transcript
 **Mode auto-selection** (upstream cli-integration.md): with a non-TTY
 stdin **or** stdout and no explicit `-p`/`--mode`, print mode is
 selected — `pi-rust "hello"` piped out prints the final assistant text
-only. A TTY stays in the TUI, and an explicit `-p`/`--mode` always wins.
+only; a run with no input at all also lands in print mode, failing with
+its typed error (upstream `resolveAppMode` has no input condition).
+A TTY stays in the TUI, and an explicit `-p`/`--mode` always wins.
+Exempt: pi-rust's own headless inputs (`--prompt`, `--scenario`,
+`--template` — they keep the headless NDJSON contract: event stream,
+`--print-usage`, exit codes 2/3) and the metadata commands
+(`--list-models`, `--list-sessions`, `--bench` — they list/measure and
+exit; upstream `isPlainRuntimeMetadataCommand`).
 
 ## Session flags
 

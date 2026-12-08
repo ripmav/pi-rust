@@ -241,6 +241,65 @@ fn e5s12_auto_print_without_p_when_non_tty() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Every `*.jsonl` under `dir` (recursive) — session files.
+fn jsonl_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "jsonl") {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn e5s12_no_input_non_tty_is_print_mode_error() {
+    // Completeness fix round 1 (WP5a): upstream `resolveAppMode` picks print
+    // mode on TTY-ness alone — no input condition (`pi-rust < /dev/null >
+    // out`, no args: non-TTY in + non-TTY out must land in print mode's
+    // typed error, not fall through to the TUI, which fails on raw mode,
+    // exits 0 and leaves a stray session file).
+    let tmp = home("non-tty-no-input");
+    let agent = tmp.join("a");
+    // spawn(): stdout/stderr piped, stdin = null device — both non-TTY.
+    let out = spawn(&agent, &[]);
+
+    // (b) print mode's typed error: exit 1, message on stderr, no stdout
+    // (the error-exit convention of extension_bridge.rs::wp610_print_mode_error_exit).
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "print-mode error exit\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Text mode requires --prompt"),
+        "print-mode typed error\n{stderr}"
+    );
+    assert!(out.stdout.is_empty(), "no stdout on error");
+
+    // (a) no session file written.
+    let sessions = jsonl_files(&agent);
+    assert!(sessions.is_empty(), "no session file: {sessions:?}");
+
+    // (c) the TUI never started: its stderr log (corelog::TUI_LOG_FILE,
+    // created only in tui_mode, cli.rs) is absent.
+    assert!(
+        !agent.join("tui-stderr.log").exists(),
+        "TUI raw mode must not be touched (tui-stderr.log exists)"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn e5s12_double_dash_positional() {
     // `--` ends the flag scan: a prompt may begin with `-` (and anything
