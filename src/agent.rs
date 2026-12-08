@@ -627,7 +627,7 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
         }
     };
     if let Some(owner) = ctx.models_json.owner(provider, model_id) {
-        match crate::models_json::build_driver(owner, model_id, &ctx.agent_dir) {
+        match crate::models_json::build_driver(owner, model_id, &ctx.agent_dir, None) {
             Ok(drv) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);

@@ -8,10 +8,11 @@ use std::time::Duration;
 use crate::agent::{Core, EventLog, Item, QueuedUser};
 use crate::client::{BridgeClient, Decision, INIT_TIMEOUT_MS};
 use crate::model::FakeDriver;
-use crate::provider::{build_provider, ProviderDriver};
+use crate::provider::{build_provider_keyed, ProviderDriver};
 use crate::session::Session;
 use crate::transport;
 
+#[derive(Debug)]
 struct RunSpec {
     text: String,
     steps: Vec<Value>,
@@ -166,7 +167,7 @@ pub(crate) fn find_sidecar(cwd: &Path) -> Result<PathBuf> {
 }
 
 /// Non-interactive scenario runner (no REPL in v0).
-pub const USAGE: &str = "usage: pi-rust [options]
+pub const USAGE: &str = "usage: pi-rust [options] [--] [@files...] [messages...]
 
   --extension-dir <path>    extension directory (repeatable; after the project .pi/extensions and the agent dir)
   --agent-dir <path>        agent directory (default: $PI_CODING_AGENT_DIR or ~/.pi/agent)
@@ -174,11 +175,21 @@ pub const USAGE: &str = "usage: pi-rust [options]
   --scenario <path>         scenario JSON (one of --scenario/--prompt/--template)
   --prompt <text>           one prompt (one of --scenario/--prompt/--template)
   --template <name> [args]  expand a prompt template into the prompt (one of the three; args map to $1..$9)
-  --image <path>            attach an image to the prompt (repeatable; png/jpeg/gif/webp; needs --prompt/--template)
+  --image <path>            attach an image to the prompt (repeatable; png/jpeg/gif/webp; needs --prompt/--template/a message)
   --provider <id>           model provider (default: settings or fake)
   --model <id>              model id (default: settings defaultModel)
+  --api-key <key>           API key for this run only (never written to auth.json; needs a model)
+  --thinking <level>        thinking level: off, minimal, low, medium, high, xhigh, max
+  --models <patterns>       comma-separated startup model scope (exact ids, case-insensitive * globs, optional :<thinking>)
+  --list-models [search]    list available models (optional fuzzy search), then exit
   --command <name> [args]   run an extension command after ready (repeatable)
   --session-file <path>     explicit session file location
+  -c, --continue            continue the most recent session for the cwd
+  --session <path|id>       open a session by file path or full/partial id
+  --session-id <id>         use the session with this id for the cwd, creating it otherwise
+  --session-dir <dir>       session storage/lookup dir (beats the sessionDir setting)
+  --no-session              run without writing a session file
+  -n, --name <name>         set the session name at start
   --resume <file|id>        resume an existing session
   --fork <file|id>          fork a new session from an existing one
   --list-sessions           print the session listing as NDJSON, then exit
@@ -195,21 +206,21 @@ pub const USAGE: &str = "usage: pi-rust [options]
   --version                 print the version and exit
   -h, --help                show this help and exit
 
+positional input: messages and @files (a message may follow -- so it can begin with -); non-TTY stdin is prepended. With a non-TTY stdin or stdout and no explicit mode, print mode is selected (upstream cli-integration.md).
+
 subcommands:
   auth login <provider>     log in to a provider (account or --api-key); --no-browser prints URLs
   ext new <name>            scaffold a new Rust extension into <name>/ (--dir, --pi-ext; see docs/ext-authoring.md)
 
-env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
+env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
 ";
 
 /// The permissive extension-flag step of the main parse loop (upstream
 /// `unknownFlags` parity): `--name=value` and `--name value` collect
-/// (a bare `--name` is boolean `true`), last occurrence wins. `--`
-/// ENDS the flag scan (upstream parseArgs: everything after is
-/// positional — pi-rust has no positional input, its prompt comes from
-/// `--prompt`/`--scenario`/`--template`, so a remainder is an error).
-/// Returns `true` when the scan must stop (`--`).
+/// (a bare `--name` is boolean `true`), last occurrence wins. `--` is
+/// handled by the main parse loop itself (positional collection), so a
+/// `--` reaching this step is a bug (defensive bail).
 fn ext_flag_step(
     args: &[String],
     i: &mut usize,
@@ -217,12 +228,7 @@ fn ext_flag_step(
 ) -> Result<bool> {
     let arg = &args[*i];
     if arg == "--" {
-        if let Some(rest) = args.get(*i + 1) {
-            bail!(
-                "unexpected positional argument '{rest}' (pi-rust takes its prompt via --prompt, --scenario or --template)\n{USAGE}"
-            );
-        }
-        return Ok(true);
+        bail!("`--` must be handled by the main parse loop (positional collection)");
     }
     let rest = &arg[2..];
     match rest.split_once('=') {
@@ -283,6 +289,23 @@ pub async fn run() -> Result<i32> {
     let mut out_mode: Option<crate::agent::OutputMode> = None;
     let mut template_name: Option<String> = None;
     let mut template_args: Vec<String> = Vec::new();
+    // E5S12 slice A: the one-shot + session + model surface (upstream
+    // cli.md flag names; see docs/cli-reference.md).
+    let mut continue_flag = false;
+    let mut session_ref: Option<String> = None;
+    let mut session_id: Option<String> = None;
+    let mut session_dir_flag: Option<String> = None;
+    let mut no_session = false;
+    let mut name_flag: Option<String> = None;
+    let mut api_key_flag: Option<String> = None;
+    let mut thinking_flag: Option<String> = None;
+    let mut models_flag: Option<Vec<String>> = None;
+    // `--list-models [search]`: outer = flag present, inner = search pattern.
+    let mut list_models: Option<Option<String>> = None;
+    // Positional input (upstream parseArgs): `[message...]` + `@file...`
+    // (a message may follow `--`, so a prompt can begin with `-`).
+    let mut messages: Vec<String> = Vec::new();
+    let mut file_args: Vec<String> = Vec::new();
     // WP-1216: the CLI extension flags (upstream `unknownFlags` —
     // permissive: any `--name[=value]` the core doesn't know is
     // collected for the core extensions' `getFlag`; last occurrence
@@ -317,6 +340,36 @@ pub async fn run() -> Result<i32> {
             "--print-usage" => print_usage = true,
             "--resume" => resume_ref = Some(val(&args, &mut i)?),
             "--fork" => fork_ref = Some(val(&args, &mut i)?),
+            "-c" | "--continue" => continue_flag = true,
+            "--session" => session_ref = Some(val(&args, &mut i)?),
+            "--session-id" => session_id = Some(val(&args, &mut i)?),
+            "--session-dir" => session_dir_flag = Some(val(&args, &mut i)?),
+            "--no-session" => no_session = true,
+            "-n" | "--name" => name_flag = Some(val(&args, &mut i)?),
+            "--api-key" => api_key_flag = Some(val(&args, &mut i)?),
+            "--thinking" => thinking_flag = Some(val(&args, &mut i)?),
+            "--models" => {
+                let v = val(&args, &mut i)?;
+                models_flag = Some(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+            }
+            "--list-models" => {
+                // Upstream: the next arg is a search pattern when it is
+                // neither a flag nor a file arg.
+                if i + 1 < args.len()
+                    && !args[i + 1].starts_with('-')
+                    && !args[i + 1].starts_with('@')
+                {
+                    list_models = Some(Some(args[i + 1].clone()));
+                    i += 1;
+                } else {
+                    list_models = Some(None);
+                }
+            }
             "--provider" => provider_flag = Some(val(&args, &mut i)?),
             "--model" => model_id = Some(val(&args, &mut i)?),
             "--prompt" => prompt = Some(val(&args, &mut i)?),
@@ -375,26 +428,137 @@ pub async fn run() -> Result<i32> {
                 commands.push((name, cargs));
             }
             "--" => {
-                // Upstream parseArgs: `--` ends the flag scan —
-                // everything after is positional.
-                if ext_flag_step(&args, &mut i, &mut ext_flags)? {
-                    break;
+                // Upstream parseArgs: `--` ends the flag scan — everything
+                // after is positional (messages, or @files; a prompt may
+                // begin with `-`).
+                for rest in &args[i + 1..] {
+                    if let Some(f) = rest.strip_prefix('@') {
+                        file_args.push(f.to_string());
+                    } else {
+                        messages.push(rest.clone());
+                    }
                 }
+                break;
             }
             other if other.starts_with("--") && other.len() > 2 => {
                 // The extension-flag arm (see `ext_flags`).
                 ext_flag_step(&args, &mut i, &mut ext_flags)?;
             }
-            other => bail!("unknown argument: {other}\n{USAGE}"),
+            other if other.starts_with('-') => bail!("unknown argument: {other}\n{USAGE}"),
+            other if other.starts_with('@') => {
+                // E5S12: `@path` includes a text file or image in the
+                // first prompt (upstream file-processor.ts).
+                file_args.push(other[1..].to_string());
+            }
+            other => {
+                // E5S12: a positional message (one-shot prompt input).
+                messages.push(other.to_string());
+            }
         }
         i += 1;
     }
+    // E5S12: flag conflicts (upstream cli.md constraints +
+    // validateForkFlags/validateSessionIdFlags; pi-rust adds a typed
+    // --no-session conflict instead of silently ignoring the resume flags).
+    if let Some(id) = &session_id {
+        if session_ref.is_some() || continue_flag || resume_ref.is_some() {
+            bail!("--session-id cannot be combined with --session, --continue, or --resume");
+        }
+        valid_session_id(id)?;
+    }
+    if fork_ref.is_some()
+        && (session_ref.is_some() || continue_flag || resume_ref.is_some() || no_session)
+    {
+        bail!("--fork cannot be combined with --session, --continue, --resume, or --no-session");
+    }
+    if no_session
+        && (session_file.is_some()
+            || session_ref.is_some()
+            || continue_flag
+            || resume_ref.is_some()
+            || session_id.is_some())
+    {
+        bail!("--no-session cannot be combined with --session-file, --session, --continue, --resume, --session-id, or --fork");
+    }
+    if session_ref.is_some() && continue_flag {
+        // Upstream: --session is resolved before --continue (it wins) —
+        // say so instead of silently dropping -c.
+        eprintln!("[core] warning: --session takes precedence over --continue");
+    }
+    if (!messages.is_empty() || !file_args.is_empty())
+        && (scenario_path.is_some() || prompt.is_some() || template_name.is_some())
+    {
+        bail!("positional messages and @file args cannot be combined with --scenario, --prompt, or --template");
+    }
+    if out_mode == Some(crate::agent::OutputMode::Rpc)
+        && (!messages.is_empty() || !file_args.is_empty())
+    {
+        // Upstream rejects @file in RPC mode; positionals have no delivery
+        // channel either (prompts arrive over stdin).
+        bail!("rpc mode reads prompts over stdin — @file args and positional messages are not supported");
+    }
+    if let Some(l) = &thinking_flag {
+        // Upstream args.ts: an invalid level is a warning, not an error.
+        if !VALID_THINKING_LEVELS.contains(&l.as_str()) {
+            eprintln!(
+                "[core] warning: invalid thinking level '{l}' (valid: {}) — ignored",
+                VALID_THINKING_LEVELS.join(", ")
+            );
+            thinking_flag = None;
+        }
+    }
+
+    let cwd = std::env::current_dir().context("cwd")?;
+
+    // E5S12 (upstream readPipedStdin): non-TTY stdin is the prompt source
+    // (trimmed; empty = absent). RPC mode never reads it (the command
+    // channel owns stdin).
+    let stdin_content: Option<String> = if out_mode != Some(crate::agent::OutputMode::Rpc)
+        && !std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("reading piped stdin")?;
+        let t = buf.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    } else {
+        None
+    };
+
+    // E5S12 (upstream resolveAppMode / cli-integration.md): non-TTY stdin
+    // OR stdout with no explicit mode selects print mode (-p stays the
+    // explicit form); a TTY stays in the TUI (positional messages seed it
+    // as initial turns, upstream `initialMessages`).
+    let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let one_shot = !messages.is_empty() || !file_args.is_empty() || stdin_content.is_some();
+    let auto_print = one_shot && out_mode.is_none() && (!stdin_is_tty || !stdout_is_tty);
+    if auto_print {
+        out_mode = Some(crate::agent::OutputMode::Text);
+    }
+
+    // WP-610 + E5S12: interactive mode — no seeded input and a TTY on
+    // stdin/stdout (a non-TTY stream with one-shot input is print mode,
+    // above; json/rpc are headless). Computed here because the trust gate
+    // (WP-1102) needs it; the TUI block below reuses the value.
+    // `--template` counts as a prompt: it expands to one below, before the
+    // TUI block is reached.
+    let tui_mode = scenario_path.is_none()
+        && prompt.is_none()
+        && template_name.is_none()
+        && !bench
+        && !list_sessions
+        && matches!(out_mode, None | Some(crate::agent::OutputMode::Text))
+        && (!one_shot || (stdin_is_tty && stdout_is_tty));
+
     if let Some(m) = out_mode {
         use crate::agent::OutputMode::*;
         if m != Rpc {
             anyhow::ensure!(
-                prompt.is_some() || scenario_path.is_some(),
-                "{m:?} mode requires --prompt <text> or --scenario <file>"
+                prompt.is_some() || scenario_path.is_some() || one_shot,
+                "{m:?} mode requires --prompt <text>, --scenario <file>, or a positional message (or piped stdin)"
             );
             anyhow::ensure!(
                 !list_sessions,
@@ -407,19 +571,6 @@ pub async fn run() -> Result<i32> {
             );
         }
     }
-
-    let cwd = std::env::current_dir().context("cwd")?;
-
-    // WP-610: interactive mode — no --scenario/--prompt and a TTY on stdin.
-    // (Computed here because the trust gate (WP-1102) needs it; the TUI
-    // block below reuses the value. `--template` counts as a prompt: it
-    // expands to one below, before the TUI block is reached.)
-    let tui_mode = scenario_path.is_none()
-        && prompt.is_none()
-        && template_name.is_none()
-        && !bench
-        && !list_sessions
-        && out_mode != Some(crate::agent::OutputMode::Rpc);
 
     // Agent dir (S6): --agent-dir > PI_CODING_AGENT_DIR > ~/.pi/agent
     // (upstream getAgentDir). --isolated forces a fresh temp dir (the M1
@@ -459,6 +610,34 @@ pub async fn run() -> Result<i32> {
     // default. (Loaded before the trust gate: it reads
     // `defaultProjectTrust`, D4.)
     let agent_config = crate::config::load(&agent_dir).with_context(|| "loading agent config")?;
+
+    // E5S12: the effective session dir — --session-dir flag >
+    // PI_CODING_AGENT_SESSION_DIR env > settings `sessionDir` (E5S21)
+    // (cli.md precedence, documented in docs/cli-reference.md).
+    let session_dir = session_dir_flag
+        .clone()
+        .or_else(|| {
+            std::env::var("PI_CODING_AGENT_SESSION_DIR")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| agent_config.session_dir.clone());
+
+    // E5S12 (`--list-models`, upstream list-models.ts): the available
+    // models (bundled catalog + core-native models.json + provider
+    // plugins), optionally fuzzy-filtered, then exit — before the trust
+    // gate and the runtime (upstream isPlainRuntimeMetadataCommand).
+    if let Some(search) = &list_models {
+        let mj = match crate::models_json::load(&agent_dir) {
+            Ok(m) => m,
+            Err(e) => {
+                crate::corelog::line(&format!("[core] {e} — continuing with the bundled catalog"));
+                crate::models_json::ModelsJson::default()
+            }
+        };
+        print_model_listing(&mj, &plugins, search.as_deref());
+        return Ok(0);
+    }
 
     // WP-1102: project trust gate — resolved before every project-gated
     // load (D8: the project skill dir below; WP-1103: the settings/mcp
@@ -518,7 +697,7 @@ pub async fn run() -> Result<i32> {
         bail!("--scenario, --prompt and --template are mutually exclusive");
     }
     if !image_paths.is_empty() && scenario_path.is_some() {
-        bail!("--image requires --prompt or --template (v0: no scenario attachments)");
+        bail!("--image requires --prompt, --template, or a positional message (v0: no scenario attachments)");
     }
     // --template expands to the prompt (S7); discovery reads
     // <agentDir>/prompts + .pi/prompts.
@@ -555,16 +734,30 @@ pub async fn run() -> Result<i32> {
             None,
         ),
         (None, None) => {
-            if out_mode == Some(crate::agent::OutputMode::Rpc)
+            if one_shot {
+                // E5S12: one-shot input (positional messages, @files, piped
+                // stdin) — the same runs headless (print mode) and as the
+                // TUI's seeded initial turns (upstream initialMessages).
+                (
+                    build_one_shot_runs(
+                        &messages,
+                        &file_args,
+                        stdin_content.as_deref(),
+                        &cwd,
+                        &image_paths,
+                    )?,
+                    None,
+                )
+            } else if out_mode == Some(crate::agent::OutputMode::Rpc)
                 || bench
                 || list_sessions
-                || std::io::IsTerminal::is_terminal(&std::io::stdin())
+                || tui_mode
             {
                 // rpc: prompts arrive over stdin; --bench / --list-sessions /
                 // interactive TUI: no seeded runs.
                 (Vec::new(), None)
             } else {
-                bail!("--scenario <file>, --prompt <text> or --template <name> is required (or --list-sessions)")
+                bail!("--scenario <file>, --prompt <text>, --template <name>, a positional message, or piped stdin is required (or --list-sessions)")
             }
         }
     };
@@ -602,7 +795,7 @@ pub async fn run() -> Result<i32> {
     // the WP-1102 trust resolution above (it reads `defaultProjectTrust`,
     // D4). Flags beat settings; settings beat the fake-driver default.
     if list_sessions {
-        list_sessions_json(&agent_dir, agent_config.session_dir.as_deref())?;
+        list_sessions_json(&agent_dir, session_dir.as_deref())?;
         return Ok(0);
     }
 
@@ -681,11 +874,29 @@ pub async fn run() -> Result<i32> {
         }
     };
     let models_json = Arc::new(models_json);
+    // E5S12 (`--models`): resolve the startup scope before provider
+    // selection — it may pick the startup model (an unknown pattern is a
+    // typed error, upstream modelScopeDiagnostics).
+    let scoped_models = match &models_flag {
+        Some(pats) if !pats.is_empty() => resolve_model_scope(pats, &models_json, &plugins)?,
+        _ => Vec::new(),
+    };
+    let explicit_model = model_id.is_some();
     let (provider_name, model_id) = crate::config::resolve_provider_flags(
         provider_flag.as_deref(),
         model_id.as_deref(),
         &agent_config,
     )?;
+    // E5S12 (`--models`, upstream buildSessionOptions): without an explicit
+    // --model, the default model wins only when it is in scope — otherwise
+    // the first scoped model is selected (the pattern's optional
+    // :<thinking> level rides along). With an explicit --model the scope
+    // would only restrict cycling, which v0 does not have yet.
+    let (provider_name, model_id, scope_thinking) = if explicit_model || scoped_models.is_empty() {
+        (provider_name, model_id, None)
+    } else {
+        select_scoped_model(&provider_name, model_id, &scoped_models)
+    };
     // S3: provider credentials come from env only; the fake driver needs none.
     // WP-701: a name unknown to the bundled registry may be an
     // extension-registered provider — no driver is built at startup; the
@@ -697,20 +908,38 @@ pub async fn run() -> Result<i32> {
     if !builtin && model_id.is_none() {
         anyhow::bail!("--provider {provider_name} (not a built-in provider) requires --model <id>");
     }
+    // E5S12: --api-key — the non-persistent override for THIS run only
+    // (upstream setRuntimeApiKey): it replaces the stored/env key at driver
+    // build and is never written to auth.json. It needs a real model (the
+    // fake driver has no api key).
+    if api_key_flag.is_some() && model_id.is_none() {
+        bail!("--api-key requires a model selected via --provider/--model or --models (the fake driver has no api key)");
+    }
     let provider: Option<ProviderDriver> =
         if let Some(owner) = models_json.owner(&provider_name, model_id.as_deref().unwrap_or("")) {
             Some(crate::models_json::build_driver(
                 owner,
                 model_id.as_deref().unwrap(),
                 &agent_dir,
+                api_key_flag.as_deref(),
             )?)
         } else if let Some(pl) = plugins.provider(&provider_name).cloned() {
+            if api_key_flag.is_some() {
+                crate::corelog::line(
+                "[core] --api-key is not applied to provider plugins (they own their credentials)",
+            );
+            }
             // E4S1: a provider plugin — the core serves it itself (the
             // vtable stream, never the bridge; same ownership as
             // models.json/kimi-coding).
             Some(plugins.driver(&pl, model_id.as_deref(), &agent_dir)?)
         } else if builtin {
-            build_provider(&provider_name, model_id.as_deref(), &agent_dir)?
+            build_provider_keyed(
+                &provider_name,
+                model_id.as_deref(),
+                &agent_dir,
+                api_key_flag.as_deref(),
+            )?
         } else {
             None
         };
@@ -737,13 +966,15 @@ pub async fn run() -> Result<i32> {
         }
     }
     let fake_mode = builtin && provider.is_none();
-    // E5S2: the initial thinking level (config `defaultThinkingLevel`) must
-    // reach the driver (built without one) — same source the Core model
-    // tuple below is initialized with.
-    if let (Some(d), Some(l)) = (
-        provider.as_ref(),
-        agent_config.default_thinking_level.as_deref(),
-    ) {
+    // E5S2 + E5S12: the initial thinking level — the CLI --thinking wins,
+    // then the --models pattern's :<thinking> level, then the config
+    // defaultThinkingLevel; it must reach the driver (built without one) —
+    // same source the Core model tuple below is initialized with.
+    let effective_thinking = thinking_flag
+        .clone()
+        .or(scope_thinking)
+        .or_else(|| agent_config.default_thinking_level.clone());
+    if let (Some(d), Some(l)) = (provider.as_ref(), effective_thinking.as_deref()) {
         d.set_thinking_level(Some(l));
     }
     let initial_model = if fake_mode {
@@ -806,56 +1037,110 @@ pub async fn run() -> Result<i32> {
         }
     }
 
-    // Session file: --resume/--fork continue an existing session;
-    // --session-file points at one; else the upstream layout under the
-    // agent dir (`<agentDir>/sessions/<encoded-cwd>/<ISO>_<id>.jsonl`).
-    if resume_ref.is_some() && fork_ref.is_some() {
-        anyhow::bail!("--resume and --fork are mutually exclusive");
-    }
-    let (session_file, existing, fork_from) = match (&resume_ref, &fork_ref) {
-        (Some(r), _) => (
-            resolve_session_ref(&agent_dir, agent_config.session_dir.as_deref(), r)?,
-            true,
-            None,
-        ),
-        (None, Some(r)) => {
-            let old = resolve_session_ref(&agent_dir, agent_config.session_dir.as_deref(), r)?;
-            let dir = old
-                .parent()
-                .context("forked session file has no parent dir")?;
-            let ts = crate::session::now_iso().replace(":", "-");
-            (
-                dir.join(format!("{}_{}.jsonl", ts, uuid::Uuid::new_v4())),
-                false,
-                Some(old),
-            )
+    // E5S12 (upstream createSessionManager order): --no-session (in-memory)
+    // > --fork > --session > --resume > --continue > --session-id >
+    // default create. Effective session dir: --session-dir flag >
+    // PI_CODING_AGENT_SESSION_DIR env > settings `sessionDir` (E5S21) >
+    // the default per-cwd dir (cli.md precedence, documented in
+    // docs/cli-reference.md).
+    let cwd_s = cwd.to_string_lossy().into_owned();
+    let default_session_file = || {
+        // E5S21: a sessionDir holds files directly (the upstream flat
+        // layout); else the default per-cwd dir.
+        let dir = match crate::config::normalized_session_dir(session_dir.as_deref()) {
+            Some(custom) => custom,
+            None => agent_dir
+                .join("sessions")
+                .join(crate::session::encode_cwd(&cwd_s)),
+        };
+        std::fs::create_dir_all(&dir).ok();
+        let ts = crate::session::now_iso().replace(':', "-");
+        dir.join(format!("{}_{}.jsonl", ts, uuid::Uuid::new_v4()))
+    };
+    let session = Arc::new(if no_session {
+        // Upstream SessionManager.inMemory: no file is ever written; the
+        // --session-id (when given) is honored.
+        Session::in_memory(
+            &cwd_s,
+            session_id
+                .as_deref()
+                .unwrap_or(&uuid::Uuid::new_v4().to_string()),
+        )
+    } else if let Some(r) = &fork_ref {
+        if let Some(id) = &session_id {
+            if find_session_by_id(&agent_dir, session_dir.as_deref(), id).is_some() {
+                bail!("session already exists with id '{id}'");
+            }
         }
-        _ => {
-            let sf = session_file.unwrap_or_else(|| {
-                // E5S21: a settings `sessionDir` holds files directly (the
-                // upstream flat layout); else the default per-cwd dir.
-                let dir = match crate::config::normalized_session_dir(
-                    agent_config.session_dir.as_deref(),
-                ) {
+        let old = resolve_session_ref(&agent_dir, session_dir.as_deref(), r)?;
+        let dir = old
+            .parent()
+            .context("forked session file has no parent dir")?;
+        let ts = crate::session::now_iso().replace(':', "-");
+        let new_id = session_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        Session::fork(
+            &old,
+            &dir.join(format!("{}_{}.jsonl", ts, new_id)),
+            session_id.as_deref(),
+        )
+        .context("forking session")?
+    } else if let Some(r) = &session_ref {
+        Session::load(&resolve_session_ref_partial(
+            &agent_dir,
+            session_dir.as_deref(),
+            r,
+        )?)
+        .context("opening session")?
+    } else if let Some(r) = &resume_ref {
+        Session::load(&resolve_session_ref(&agent_dir, session_dir.as_deref(), r)?)
+            .context("resuming session")?
+    } else if continue_flag {
+        match most_recent_for_cwd(&agent_dir, session_dir.as_deref(), &cwd_s) {
+            Some(f) => Session::load(&f).context("resuming session")?,
+            // Upstream continueRecent: no recent session for the cwd → a
+            // new one (not an error).
+            None => {
+                Session::create(default_session_file(), &cwd_s).context("creating session file")?
+            }
+        }
+    } else if let Some(id) = &session_id {
+        match find_session_by_id(&agent_dir, session_dir.as_deref(), id) {
+            Some(f) => Session::load(&f).context("opening session")?,
+            None => {
+                eprintln!(
+                    "[core] warning: no session found with id '{id}'; creating a new session with that id"
+                );
+                let dir = match crate::config::normalized_session_dir(session_dir.as_deref()) {
                     Some(custom) => custom,
                     None => agent_dir
                         .join("sessions")
-                        .join(crate::session::encode_cwd(&cwd.to_string_lossy())),
+                        .join(crate::session::encode_cwd(&cwd_s)),
                 };
                 std::fs::create_dir_all(&dir).ok();
-                let ts = crate::session::now_iso().replace(":", "-");
-                dir.join(format!("{}_{}.jsonl", ts, uuid::Uuid::new_v4()))
-            });
-            let exists = sf.exists();
-            (sf, exists, None)
+                let ts = crate::session::now_iso().replace(':', "-");
+                Session::create_id(dir.join(format!("{}_{}.jsonl", ts, id)), &cwd_s, id)
+                    .context("creating session file")?
+            }
         }
-    };
-    let session = Arc::new(match fork_from {
-        Some(old) => Session::fork(&old, &session_file).context("forking session")?,
-        _ if existing => Session::load(&session_file).context("resuming session")?,
-        _ => Session::create(session_file.clone(), &cwd.to_string_lossy())
-            .context("creating session file")?,
+    } else {
+        let sf = session_file.unwrap_or_else(default_session_file);
+        if sf.exists() {
+            Session::load(&sf).context("resuming session")?
+        } else {
+            Session::create(sf, &cwd_s).context("creating session file")?
+        }
     });
+    // E5S12: -n/--name — the session display name at start (upstream
+    // appendSessionInfo right after session creation; the same sanitized
+    // session_info entry the WP4a set-name path writes).
+    if let Some(name) = &name_flag {
+        if name.trim().is_empty() {
+            bail!("--name requires a non-empty value");
+        }
+        session.set_name(Some(name.clone()));
+    }
 
     // WP-1208 (ADR 0004): the core OWNS extension discovery — it scans
     // `<cwd>/.pi/extensions` (project scope) → `<agentDir>/extensions`
@@ -1171,10 +1456,7 @@ pub async fn run() -> Result<i32> {
         skills: Arc::new(skills.clone()),
         log: log.clone(),
         fail: fail.clone(),
-        model: Arc::new(Mutex::new((
-            initial_model,
-            agent_config.default_thinking_level.clone(),
-        ))),
+        model: Arc::new(Mutex::new((initial_model, effective_thinking.clone()))),
         msg_tx: msg_tx.clone(),
         done: Mutex::new(Some(done_tx)),
         provider: Arc::new(Mutex::new(provider)),
@@ -1603,6 +1885,19 @@ pub async fn run() -> Result<i32> {
         // Item::Compact off the same channel as user turns).
         let compact_tx = msg_tx.clone();
         let end_tx = msg_tx.clone();
+        // E5S12 (upstream initialMessages): positional messages seed the
+        // TUI as queued initial turns — the same runs print mode executes
+        // headless (the TUI renders the turn events as they stream).
+        for r in &runs {
+            let _ = msg_tx.send(Item::User(QueuedUser {
+                text: r.text.clone(),
+                source: "cli",
+                steps: vec![],
+                images: r.images.clone(),
+                compact_summary: r.compact_summary.clone(),
+                custom_trigger: None,
+            }));
+        }
         // E5S21: the `hideThinkingBlock` setting starts the TUI with all
         // thinking blocks collapsed (upstream default false).
         if agent_config.hide_thinking_block == Some(true) {
@@ -1676,7 +1971,7 @@ pub async fn run() -> Result<i32> {
                 }
             },
             agent_dir.clone(),
-            crate::config::normalized_session_dir(agent_config.session_dir.as_deref()),
+            crate::config::normalized_session_dir(session_dir.as_deref()),
             {
                 let req_rt = rt.clone();
                 let req_log = log.clone();
@@ -2374,6 +2669,581 @@ fn listing_roots(agent_dir: &Path, session_dir: Option<&str>) -> Vec<PathBuf> {
     roots
 }
 
+// ── E5S12 slice A: one-shot input, sessions, models (upstream cli.md) ──
+
+/// Upstream VALID_THINKING_LEVELS (args.ts).
+const VALID_THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Upstream `assertValidSessionId`: ids accept letters, numbers, `.`, `_`,
+/// `-` and must start and end with a letter or number (cli.md constraint).
+fn valid_session_id(id: &str) -> Result<()> {
+    let ok = id.len() >= 1
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    anyhow::ensure!(
+        ok,
+        "session id '{id}' is invalid: it must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character"
+    );
+    Ok(())
+}
+
+/// E5S12 (`-c/--continue`, upstream SessionManager.continueRecent): the
+/// most recently modified session whose header cwd matches — `None` means
+/// "create a new session" (upstream behavior, not an error).
+fn most_recent_for_cwd(agent_dir: &Path, session_dir: Option<&str>, cwd: &str) -> Option<PathBuf> {
+    crate::session::list_roots(&listing_roots(agent_dir, session_dir))
+        .into_iter()
+        .filter(|s| s.cwd == cwd)
+        .max_by_key(|s| s.updated.clone().unwrap_or_default())
+        .map(|s| s.path)
+}
+
+/// E5S12 (`--session-id` lookup): an exact session-id match across the
+/// listing roots (v0: the pi-rust `--resume` id semantics, not upstream's
+/// cwd-scoped local lookup).
+fn find_session_by_id(agent_dir: &Path, session_dir: Option<&str>, id: &str) -> Option<PathBuf> {
+    crate::session::list_roots(&listing_roots(agent_dir, session_dir))
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(|s| s.path)
+}
+
+/// E5S12 (`--session <path|id>`, upstream resolveSessionPath): an existing
+/// file path wins; otherwise the ref is a session id — an exact match first,
+/// then a partial (prefix) match (cli.md "full/partial ID"), first hit in
+/// listing order. v0: no cross-cwd fork offer (a typed error names --fork).
+fn resolve_session_ref_partial(
+    agent_dir: &Path,
+    session_dir: Option<&str>,
+    ref_: &str,
+) -> Result<PathBuf> {
+    let p = PathBuf::from(ref_);
+    if p.exists() {
+        return Ok(p);
+    }
+    let infos = crate::session::list_roots(&listing_roots(agent_dir, session_dir));
+    if let Some(s) = infos.iter().find(|s| s.id == ref_) {
+        return Ok(s.path.clone());
+    }
+    if let Some(s) = infos.iter().find(|s| s.id.starts_with(ref_)) {
+        return Ok(s.path.clone());
+    }
+    let under = listing_roots(agent_dir, session_dir)
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::bail!("no session {ref_}: not an existing file and no session id match under {under}")
+}
+
+/// E5S12 (upstream file-processor.ts + initial-message.ts): expand the
+/// `@file` args into the first prompt — text files inline as
+/// `<file name="...">...</file>` blocks (BOM stripped, empty files
+/// skipped, missing files a typed error), images as attachments with a
+/// `<file name="..."></file>` marker — then join
+/// [piped stdin, file text, first message] with no separator (upstream
+/// `parts.join("")`); the remaining messages become their own runs (upstream
+/// runPrintMode sends them in order). `--image` attachments ride along.
+fn build_one_shot_runs(
+    messages: &[String],
+    file_args: &[String],
+    stdin: Option<&str>,
+    cwd: &Path,
+    image_paths: &[PathBuf],
+) -> Result<Vec<RunSpec>> {
+    let mut file_text = String::new();
+    let mut images: Vec<(String, String)> = Vec::new();
+    for f in file_args {
+        // Upstream resolveReadPath: `~` expansion + resolve from the cwd.
+        let path = PathBuf::from(crate::config::expand_tilde(Some(f)).unwrap_or_else(|| f.clone()));
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            cwd.join(&path)
+        };
+        let bytes = std::fs::read(&abs)
+            .with_context(|| format!("@file: file not found: {}", abs.display()))?;
+        if bytes.is_empty() {
+            continue; // upstream: empty files are skipped
+        }
+        match detect_image_mime(&bytes) {
+            Some(mime) => {
+                images.push((mime.to_string(), b64(&bytes)));
+                file_text.push_str(&format!("<file name=\"{}\"></file>\n", abs.display()));
+            }
+            None => {
+                let text = String::from_utf8_lossy(&bytes);
+                let text = text.trim_start_matches('\u{feff}'); // upstream stripBom
+                file_text.push_str(&format!(
+                    "<file name=\"{}\">\n{}\n</file>\n",
+                    abs.display(),
+                    text
+                ));
+            }
+        }
+    }
+    images.extend(
+        image_paths
+            .iter()
+            .map(|p| read_image_attachment(p))
+            .collect::<Result<Vec<_>>>()?,
+    );
+    let summary = crate::model::DEFAULT_COMPACT_SUMMARY.to_string();
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(s) = stdin {
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    if !file_text.is_empty() {
+        parts.push(&file_text);
+    }
+    if let Some(m) = messages.first() {
+        parts.push(m);
+    }
+    let mut runs = Vec::new();
+    if !parts.is_empty() {
+        runs.push(RunSpec {
+            text: parts.join(""),
+            steps: vec![],
+            images,
+            compact_summary: summary.clone(),
+        });
+    }
+    for m in messages.iter().skip(1) {
+        runs.push(RunSpec {
+            text: m.clone(),
+            steps: vec![],
+            images: vec![],
+            compact_summary: summary.clone(),
+        });
+    }
+    Ok(runs)
+}
+
+/// E5S12 (`--models`): a resolved scoped model (upstream ScopedModel).
+#[derive(Debug)]
+struct ScopedModel {
+    provider: String,
+    model: String,
+    thinking: Option<String>,
+}
+
+/// E5S12 (`--models <patterns>`, upstream cli.md: "a comma-separated scope
+/// for startup and cycling"): resolve each pattern against the available
+/// models (bundled catalog + core-native models.json + provider plugins).
+/// v0: exact ids and case-insensitive `*` globs (fuzzy matching arrives
+/// with model cycling); an optional `:<thinking>` suffix is validated.
+/// A pattern matching nothing is a typed error (upstream no-model error).
+fn resolve_model_scope(
+    patterns: &[String],
+    models_json: &crate::models_json::ModelsJson,
+    plugins: &crate::provider::plugin::PluginSet,
+) -> Result<Vec<ScopedModel>> {
+    // The effective model set (bundled wins per provider/id, the documented
+    // merged_with rule) — the same union the TUI picker shows. Owned extras
+    // are buffered so the borrows below stay alive.
+    let mut extras: Vec<crate::registry::Model> = Vec::new();
+    extras.extend(models_json.core_models());
+    extras.extend(plugins.all_models());
+    let mut seen: std::collections::BTreeSet<String> = crate::registry::ModelRegistry::bundled()
+        .all_models()
+        .map(|m| format!("{}/{}", m.provider, m.id))
+        .collect();
+    let mut available: Vec<&crate::registry::Model> = crate::registry::ModelRegistry::bundled()
+        .all_models()
+        .collect();
+    for m in extras.iter() {
+        let key = format!("{}/{}", m.provider, m.id);
+        if seen.insert(key) {
+            available.push(m);
+        }
+    }
+    let mut out: Vec<ScopedModel> = Vec::new();
+    let mut picked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for p in patterns {
+        let (pat, thinking) = match p.split_once(':') {
+            Some((a, b)) => (a, Some(b)),
+            None => (p.as_str(), None),
+        };
+        if let Some(t) = thinking {
+            anyhow::ensure!(
+                VALID_THINKING_LEVELS.contains(&t),
+                "--models: invalid thinking level '{t}' in pattern '{p}' (valid: {})",
+                VALID_THINKING_LEVELS.join(", ")
+            );
+        }
+        let (prov_pat, id_pat) = match pat.split_once('/') {
+            Some((a, b)) => (Some(a), b),
+            None => (None, pat),
+        };
+        let mut matches: Vec<&crate::registry::Model> = Vec::new();
+        for m in &available {
+            if let Some(pp) = prov_pat {
+                if m.provider != pp {
+                    continue;
+                }
+            }
+            let id_match = if id_pat.contains('*') {
+                glob_ci(id_pat, &m.id)
+            } else {
+                m.id == id_pat
+            };
+            if id_match {
+                matches.push(m);
+            }
+        }
+        if matches.is_empty() {
+            bail!("--models: no model matches pattern '{p}'");
+        }
+        for m in matches {
+            let key = format!("{}/{}", m.provider, m.id);
+            if picked.insert(key) {
+                out.push(ScopedModel {
+                    provider: m.provider.clone(),
+                    model: m.id.clone(),
+                    thinking: thinking.map(str::to_string),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// E5S12 (upstream buildSessionOptions): apply the startup scope — the
+/// default model wins only when in scope; otherwise the first scoped model
+/// is selected (with the pattern's `:<thinking>` level, if any).
+fn select_scoped_model(
+    provider: &str,
+    model: Option<String>,
+    scoped: &[ScopedModel],
+) -> (String, Option<String>, Option<String>) {
+    let pick = model
+        .as_ref()
+        .and_then(|m| {
+            scoped
+                .iter()
+                .find(|s| s.provider == provider && s.model == m.as_str())
+        })
+        .unwrap_or(&scoped[0]);
+    (
+        pick.provider.clone(),
+        Some(pick.model.clone()),
+        pick.thinking.clone(),
+    )
+}
+
+/// Case-insensitive `*` glob (upstream "case-insensitive globs"); the
+/// pattern is short, so the naive backtracking matcher is plenty.
+fn glob_ci(pat: &str, s: &str) -> bool {
+    let p: Vec<char> = pat.to_lowercase().chars().collect();
+    let s: Vec<char> = s.to_lowercase().chars().collect();
+    fn rec(p: &[char], s: &[char]) -> bool {
+        if p.is_empty() {
+            return s.is_empty();
+        }
+        match p[0] {
+            '*' => rec(&p[1..], s) || (!s.is_empty() && rec(p, &s[1..])),
+            c => !s.is_empty() && s[0] == c && rec(&p[1..], &s[1..]),
+        }
+    }
+    rec(&p, &s)
+}
+
+/// Case-insensitive subsequence fuzzy match (upstream `--list-models`
+/// search, pi-tui fuzzyFilter semantics; whitespace in the needle is
+/// ignored).
+fn fuzzy_subsequence(needle: &str, hay: &str) -> bool {
+    let mut it = hay.chars().map(|c| c.to_ascii_lowercase());
+    needle
+        .chars()
+        .filter(|c| *c != ' ')
+        .all(|c| it.any(|h| h == c.to_ascii_lowercase()))
+}
+
+/// Upstream formatTokenCount (200000 -> "200K", 1500000 -> "1.5M").
+fn format_token_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        let millions = count as f64 / 1_000_000.0;
+        if millions.fract() == 0.0 {
+            format!("{}M", millions as u64)
+        } else {
+            format!("{millions:.1}M")
+        }
+    } else if count >= 1_000 {
+        let thousands = count as f64 / 1_000.0;
+        if thousands.fract() == 0.0 {
+            format!("{}K", thousands as u64)
+        } else {
+            format!("{thousands:.1}K")
+        }
+    } else {
+        count.to_string()
+    }
+}
+
+/// E5S12 (`--list-models`, upstream list-models.ts): the available models
+/// (bundled catalog + core-native models.json + provider plugins),
+/// optionally fuzzy-filtered over `provider id`, sorted by provider then id,
+/// printed as the upstream column table.
+fn print_model_listing(
+    models_json: &crate::models_json::ModelsJson,
+    plugins: &crate::provider::plugin::PluginSet,
+    search: Option<&str>,
+) {
+    let mut rows: Vec<(String, String, Option<u64>, Option<u64>, bool, bool)> = Vec::new();
+    // A buffer keeps the extra owned Models alive for the borrow.
+    let mut extras: Vec<crate::registry::Model> = Vec::new();
+    extras.extend(models_json.core_models());
+    extras.extend(plugins.all_models());
+    let mut seen: std::collections::BTreeSet<String> = crate::registry::ModelRegistry::bundled()
+        .all_models()
+        .map(|m| format!("{}/{}", m.provider, m.id))
+        .collect(); // bundled wins per provider/id (merged_with rule)
+    let mut all: Vec<&crate::registry::Model> = crate::registry::ModelRegistry::bundled()
+        .all_models()
+        .collect();
+    for m in extras.iter() {
+        let key = format!("{}/{}", m.provider, m.id);
+        if seen.insert(key) {
+            all.push(m);
+        }
+    }
+    for m in &all {
+        rows.push((
+            m.provider.clone(),
+            m.id.clone(),
+            m.context_window,
+            m.max_tokens,
+            m.reasoning,
+            m.input.iter().any(|i| i == "image"),
+        ));
+    }
+    if let Some(s) = search {
+        rows.retain(|r| fuzzy_subsequence(s, &format!("{} {}", r.0, r.1)));
+    }
+    rows.sort();
+    if rows.is_empty() {
+        if let Some(s) = search {
+            println!("No models matching \"{s}\"");
+        } else {
+            println!("No models available");
+        }
+        return;
+    }
+    let headers = [
+        "provider", "model", "context", "max-out", "thinking", "images",
+    ];
+    let cell_of =
+        |r: &(String, String, Option<u64>, Option<u64>, bool, bool), i: usize| -> String {
+            match i {
+                0 => r.0.clone(),
+                1 => r.1.clone(),
+                2 => r.2.map(format_token_count).unwrap_or_default(),
+                3 => r.3.map(format_token_count).unwrap_or_default(),
+                4 => (if r.4 { "yes" } else { "no" }).to_string(),
+                _ => (if r.5 { "yes" } else { "no" }).to_string(),
+            }
+        };
+    let widths: Vec<usize> = (0..6)
+        .map(|i| {
+            rows.iter()
+                .map(|r| cell_of(r, i).len())
+                .chain(std::iter::once(headers[i].len()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let pad_line = |cells: Vec<String>| -> String {
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i == 5 {
+                    c.clone() // last column: no trailing padding (upstream)
+                } else {
+                    format!("{}{}", c, " ".repeat(widths[i].saturating_sub(c.len()) + 2))
+                }
+            })
+            .collect()
+    };
+    println!(
+        "{}",
+        pad_line(headers.iter().map(|h| h.to_string()).collect::<Vec<_>>())
+    );
+    for r in &rows {
+        println!(
+            "{}",
+            pad_line((0..6).map(|i| cell_of(r, i)).collect::<Vec<_>>())
+        );
+    }
+}
+
+#[cfg(test)]
+mod e5s12_tests {
+    use super::*;
+
+    fn tmpdir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-e5s12-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn session_id_validation_matches_upstream_regex() {
+        for ok in ["a", "abc", "a-b_c.d", "x9", "A_B-C.d9"] {
+            assert!(valid_session_id(ok).is_ok(), "'{ok}' should be valid");
+        }
+        for bad in ["", "-a", "a-", ".a", "a.b-", "_x", "a b", "a$b"] {
+            assert!(valid_session_id(bad).is_err(), "'{bad}' should be invalid");
+        }
+    }
+
+    #[test]
+    fn glob_ci_matches_upstream_semantics() {
+        // Case-insensitive `*` globs over the model id.
+        assert!(glob_ci("*sonnet*", "claude-sonnet-4"));
+        assert!(glob_ci("gpt-5*", "gpt-5.1"));
+        assert!(glob_ci("GPT-5*", "gpt-5.1"));
+        assert!(glob_ci("*", "anything"));
+        assert!(!glob_ci("*5*", "gpt-4"));
+        assert!(glob_ci("sonnet", "sonnet")); // no `*` = exact
+        assert!(!glob_ci("sonnet", "sonnet4"));
+    }
+
+    #[test]
+    fn fuzzy_subsequence_search() {
+        assert!(fuzzy_subsequence("gpt5", "openai gpt-5.1"));
+        assert!(fuzzy_subsequence("gpt 5", "openai gpt-5.1")); // spaces ignored
+        assert!(!fuzzy_subsequence("gpt9", "openai gpt-5.1"));
+        assert!(!fuzzy_subsequence("5g", "openai gpt-5.1")); // order matters
+    }
+
+    #[test]
+    fn format_token_count_matches_upstream() {
+        assert_eq!(format_token_count(999), "999");
+        assert_eq!(format_token_count(1_000), "1K");
+        assert_eq!(format_token_count(200_000), "200K");
+        assert_eq!(format_token_count(1_500), "1.5K");
+        assert_eq!(format_token_count(1_000_000), "1M");
+        assert_eq!(format_token_count(1_500_000), "1.5M");
+    }
+
+    #[test]
+    fn one_shot_join_is_upstream_order() {
+        // [piped stdin, @file text, first message] joined with no separator.
+        let d = tmpdir();
+        std::fs::write(d.join("f.txt"), "file body").unwrap();
+        let runs = build_one_shot_runs(&["msg".into()], &["f.txt".into()], Some("stdin"), &d, &[])
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].text,
+            format!(
+                "stdin<file name=\"{}\">\nfile body\n</file>\nmsg",
+                d.join("f.txt").display()
+            )
+        );
+    }
+
+    #[test]
+    fn one_shot_extra_messages_become_own_runs() {
+        let d = tmpdir();
+        let runs = build_one_shot_runs(&["a".into(), "b".into()], &[], None, &d, &[]).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "a");
+        assert_eq!(runs[1].text, "b");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn one_shot_missing_file_is_a_typed_error() {
+        let d = tmpdir();
+        let err = build_one_shot_runs(&[], &["nope.txt".into()], None, &d, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("file not found"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn one_shot_empty_file_is_skipped() {
+        let d = tmpdir();
+        std::fs::write(d.join("empty.txt"), "").unwrap();
+        let runs =
+            build_one_shot_runs(&["m".into()], &["empty.txt".into()], None, &d, &[]).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "m"); // no <file> block for the empty file
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn model_scope_resolves_and_validates() {
+        let mj = crate::models_json::ModelsJson::default();
+        let plugins = crate::provider::plugin::PluginSet::default();
+        let scoped = resolve_model_scope(
+            &["openai/gpt-5.1".into(), "azure/gpt-5*".into()],
+            &mj,
+            &plugins,
+        )
+        .unwrap();
+        assert!(scoped
+            .iter()
+            .any(|s| s.provider == "openai" && s.model == "gpt-5.1"));
+        // Provider-qualified patterns stay in their provider.
+        assert!(scoped
+            .iter()
+            .all(|s| s.provider == "openai" || s.provider == "azure"));
+        // A bare (provider-less) pattern matches the id across providers.
+        let bare = resolve_model_scope(&["gpt-5*".into()], &mj, &plugins).unwrap();
+        let bare_providers = bare
+            .iter()
+            .map(|s| &s.provider)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(bare_providers.len() > 1, "bare glob should cross providers");
+        // The `:<thinking>` suffix rides along and is validated.
+        let with_level =
+            resolve_model_scope(&["openai/gpt-5.1:high".into()], &mj, &plugins).unwrap();
+        assert_eq!(with_level[0].thinking.as_deref(), Some("high"));
+        let err = resolve_model_scope(&["no/such-model".into()], &mj, &plugins)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no model matches"), "{err}");
+        let err = resolve_model_scope(&["gpt-5:bogus".into()], &mj, &plugins)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid thinking level"), "{err}");
+    }
+
+    #[test]
+    fn select_scoped_model_prefers_in_scope_default() {
+        let scoped = vec![ScopedModel {
+            provider: "openai".into(),
+            model: "gpt-5.1".into(),
+            thinking: Some("high".into()),
+        }];
+        // In scope: kept, the pattern's level rides along.
+        let (p, m, t) = select_scoped_model("openai", Some("gpt-5.1".into()), &scoped);
+        assert_eq!(
+            (p, m, t),
+            ("openai".into(), Some("gpt-5.1".into()), Some("high".into()))
+        );
+        // Out of scope (the fake default): the first scoped model wins.
+        let (p, m, _) = select_scoped_model("fake", None, &scoped);
+        assert_eq!((p, m), ("openai".into(), Some("gpt-5.1".into())));
+    }
+}
+
 #[cfg(test)]
 mod image_tests {
     use super::*;
@@ -2451,33 +3321,18 @@ mod ext_flag_tests {
     }
 
     #[test]
-    fn double_dash_ends_the_scan() {
-        // `--` at the end: the scan stops, nothing is collected after.
+    fn double_dash_reaches_defensive_error() {
+        // The main parse loop owns `--` (positional collection); if it
+        // ever leaks into the extension-flag step, fail loudly.
         let a = args(&["--plan", "--"]);
         let mut i = 0;
         let mut f = BTreeMap::new();
         assert!(!ext_flag_step(&a, &mut i, &mut f).unwrap()); // --plan
         i += 1;
-        assert!(ext_flag_step(&a, &mut i, &mut f).unwrap()); // -- -> stop
-        assert_eq!(
-            f,
-            std::collections::BTreeMap::from([("plan".to_string(), serde_json::json!(true))])
-        );
-    }
-
-    #[test]
-    fn double_dash_with_remainder_is_an_error() {
-        // Everything after `--` is positional upstream; pi-rust has no
-        // positional input, so the first remainder is an error.
-        let a = args(&["--", "hello", "--plan"]);
-        let mut i = 0;
-        let mut f = BTreeMap::new();
         let err = ext_flag_step(&a, &mut i, &mut f).unwrap_err().to_string();
         assert!(
-            err.contains("unexpected positional argument 'hello'"),
+            err.contains("must be handled by the main parse loop"),
             "{err}"
         );
-        // The positional is never collected as a flag.
-        assert!(f.is_empty());
     }
 }

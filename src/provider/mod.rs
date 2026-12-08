@@ -412,11 +412,32 @@ pub fn build_provider(
     model: Option<&str>,
     agent_dir: &std::path::Path,
 ) -> Result<Option<ProviderDriver>> {
+    build_provider_keyed(name, model, agent_dir, None)
+}
+
+/// E5S12: `--api-key` — the non-persistent API-key override (upstream
+/// `setRuntimeApiKey`): for THIS run only, it replaces the resolved key
+/// (auth.json → env) at every api-key seam; it is never written to
+/// auth.json. Providers without an api-key seam (amazon-bedrock's env
+/// credentials, plugin drivers) ignore the override.
+pub fn build_provider_keyed(
+    name: &str,
+    model: Option<&str>,
+    agent_dir: &std::path::Path,
+    api_key_override: Option<&str>,
+) -> Result<Option<ProviderDriver>> {
+    // E5S12: the key seam behind `--api-key` (see `build_provider_keyed`).
+    let key_for = |provider: &str| -> Result<String> {
+        match api_key_override {
+            Some(k) => Ok(k.to_string()),
+            None => crate::auth::resolve_api_key(provider, agent_dir),
+        }
+    };
     match name {
 		"fake" => Ok(None),
 		"anthropic" => {
 			let model = model.context("--provider anthropic requires --model <id>")?;
-			let key = crate::auth::resolve_api_key("anthropic", agent_dir)?;
+			let key = key_for("anthropic")?;
 			let base = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into());
 			Ok(Some(ProviderDriver::Anthropic(Arc::new(
 				AnthropicDriver::new(base, key, model.to_string())
@@ -443,7 +464,7 @@ pub fn build_provider(
 							"no credential for kimi-coding — run `pi-rust auth login kimi-coding` (account sign-in) or set KIMI_API_KEY"
 						)
 					}
-					crate::auth::resolve_api_key("kimi-coding", agent_dir)?
+					key_for("kimi-coding")?
 				}
 			};
 			// Upstream baseUrl (https://api.kimi.com/coding/v1); KIMI_BASE_URL
@@ -457,7 +478,7 @@ pub fn build_provider(
 		}
 		p if compat_family_base(p).is_some() => {
 			let model = model.with_context(|| format!("--provider {p} requires --model <id>"))?;
-			let key = crate::auth::resolve_api_key(p, agent_dir)?;
+			let key = key_for(p)?;
 			let env_name = format!("{p}_BASE_URL").to_uppercase();
 			let base = std::env::var(env_name.as_str())
 				.unwrap_or_else(|_| compat_family_base(p).unwrap().to_string());
@@ -469,7 +490,7 @@ pub fn build_provider(
 		"azure" | "azure-openai" => {
 			let name = "azure";
 			let model = model.context("--provider azure requires --model <id>")?;
-			let key = crate::auth::resolve_api_key(name, agent_dir)?;
+			let key = key_for(name)?;
 			// base: AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME ->
 			// https://{resource}.openai.azure.com/openai/v1 (upstream
 			// azure-openai-config.ts: azure hosts get /openai/v1 as base path).
@@ -532,7 +553,7 @@ pub fn build_provider(
 		"cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
 			let model = model
 				.with_context(|| format!("--provider {name} requires --model <id>"))?;
-			let key = crate::auth::resolve_api_key(name, agent_dir)?;
+			let key = key_for(name)?;
 			let account = std::env::var("CLOUDFLARE_ACCOUNT_ID")
 				.with_context(|| format!("{name} requires CLOUDFLARE_ACCOUNT_ID"))?;
 			// Upstream catalog baseUrl placeholders, materialized from env:
@@ -555,7 +576,7 @@ pub fn build_provider(
 		}
 		"google" => {
 			let model = model.context("--provider google requires --model <id>")?;
-			let key = crate::auth::resolve_api_key("google", agent_dir)?;
+			let key = key_for("google")?;
 			let base = std::env::var("GOOGLE_BASE_URL")
 				.unwrap_or_else(|_| "https://generativelanguage.googleapis.com/v1beta".into());
 			Ok(Some(ProviderDriver::Google(Arc::new(
@@ -565,7 +586,7 @@ pub fn build_provider(
 		}
 		"google-vertex" => {
 			let model = model.context("--provider google-vertex requires --model <id>")?;
-			let key = crate::auth::resolve_api_key("google-vertex", agent_dir)?;
+			let key = key_for("google-vertex")?;
 			// v0: explicit API key only (x-goog-api-key). ADC/bearer needs the
 			// gcloud token flow, which is a typed rejection here.
 			let project = std::env::var("GOOGLE_CLOUD_PROJECT")
@@ -585,7 +606,7 @@ pub fn build_provider(
 			// it, pinned by the e5s6b table test), the driver appends
 			// /v1/messages.
 			let model = model.with_context(|| format!("--provider {name} requires --model <id>"))?;
-			let key = crate::auth::resolve_api_key(name, agent_dir)?;
+			let key = key_for(name)?;
 			let env_name = format!("{name}_BASE_URL").to_uppercase();
 			let base = std::env::var(env_name.as_str()).unwrap_or_else(|_| match name {
 				"minimax" => "https://api.minimax.io/anthropic",
@@ -596,7 +617,7 @@ pub fn build_provider(
 					.with_thinking(ThinkingMeta::for_model(name, model), None),
 			))))
 		}
-		p if is_gateway_provider(p) => build_gateway_provider(p, model, agent_dir),
+		p if is_gateway_provider(p) => build_gateway_provider(p, model, agent_dir, api_key_override),
 		"openai-codex" => {
 			// E5S6 slice c: the codex-backend (openai-codex-responses shape
 			// against chatgpt.com/backend-api). Auth seam: the stored
@@ -610,7 +631,7 @@ pub fn build_provider(
 			let (token, account_id) = match crate::oauth::resolve_openai_codex(agent_dir)? {
 				Some(pair) => pair,
 				None => {
-					let key = crate::auth::resolve_api_key("openai-codex", agent_dir)?;
+					let key = key_for("openai-codex")?;
 					let account_id = crate::oauth::jwt_chatgpt_account(&key).ok_or_else(|| {
 						anyhow::anyhow!(
 							"the openai-codex credential must be a ChatGPT sign-in token (a JWT carrying the chatgpt_account_id claim), not an OpenAI API key — run `pi-rust auth login openai-codex` (ChatGPT subscription sign-in) or set OPENAI_API_KEY to the ChatGPT sign-in token"
@@ -631,7 +652,7 @@ pub fn build_provider(
 			// E5S6 slice c: the Mistral `conversations` wire — the committed
 			// catalog base URL (D14; the driver appends /v1/chat/completions).
 			let model = model.context("--provider mistral requires --model <id>")?;
-			let key = crate::auth::resolve_api_key("mistral", agent_dir)?;
+			let key = key_for("mistral")?;
 			let base = std::env::var("MISTRAL_BASE_URL")
 				.unwrap_or_else(|_| "https://api.mistral.ai".into());
 			Ok(Some(ProviderDriver::Mistral(Arc::new(
@@ -1264,7 +1285,15 @@ fn build_gateway_provider(
     provider: &str,
     model: Option<&str>,
     agent_dir: &std::path::Path,
+    api_key_override: Option<&str>,
 ) -> Result<Option<ProviderDriver>> {
+    // E5S12: the `--api-key` seam (same rule as `build_provider_keyed`).
+    let key_for = |provider: &str| -> Result<String> {
+        match api_key_override {
+            Some(k) => Ok(k.to_string()),
+            None => crate::auth::resolve_api_key(provider, agent_dir),
+        }
+    };
     let model = model.with_context(|| format!("--provider {provider} requires --model <id>"))?;
     let entry = crate::registry::ModelRegistry::bundled()
         .resolve(provider, model)
@@ -1273,7 +1302,7 @@ fn build_gateway_provider(
                 "model {provider}/{model} is not in the bundled catalog — the gateway's per-model wire API is unknown"
             )
         })?;
-    let key = crate::auth::resolve_api_key(provider, agent_dir)?;
+    let key = key_for(provider)?;
     let env_name = format!("{provider}_BASE_URL").to_uppercase();
     let base = std::env::var(env_name).unwrap_or_else(|_| gateway_base(provider, entry));
     let meta = ThinkingMeta::for_model(provider, model);
