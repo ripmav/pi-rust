@@ -170,6 +170,34 @@ Pfad-Assertions kanonisieren jetzt beide Seiten; Windows-E2E: alle
 geflippter v2-Assert in `hostile_files_…`) + E2E `e5s5_rpc_import_
 old_versions`. Commit e6c85a7.
 
+**Bug Round 1 (2026-12-08):** HIGH HTML-metadata-XSS gefixt — `esc()`
+jetzt auf den drei Metadata-Interpolationen in `src/session_io.rs`
+(`id8` im `<title>`, Entry-`timestamp` in `ts_line`, Provider/Model-
+Zeile der Assistant-Messages); der Transcript-Body war bereits escaped,
+das `Created:`-Header-Timestamp auch (die Lücke war versehentlich).
+Hostile Session-Metadaten (realistisch via `/import` oder `--resume`
+einer Fremd-Datei) + `/export`/`/share` erzeugen keine rohen Tags mehr
+im exportierten/geteilten HTML. Regression-Test
+`session_io::wp4b_tests::render_html_escapes_hostile_session_metadata`
+(hostile Header-ID/Entry-Timestamps/Provider-Model mit
+`</div><script>alert(N)</script>` — Reviewer-Repro; ohne Fix rot:
+„raw `<script>` in the HTML“, mit Fix grün). Windows-`e5s5_rpc_
+export_jsonl`: die Header-CWD-Assertion kanonisiert jetzt BEIDE Seiten
+(Process-CWD auf Windows ist die 8.3-Kurzform `RUNNER~1` aus
+`%TEMP%`, `canonicalize` die Langform `runner` — Produkt-Verhalten
+unverändert, die Header-CWD bleibt der Process-CWD). Deferred
+Questions aus dem Review (KEINE Findings — Verhalten bewusst
+unverändert): (a) nicht-integrale `version`-Header (`"4"`/`3.0`)
+divergieren von Upstream — `as_u64().unwrap_or(1)` → destruktive
+v1-Migration statt Upstream-JS-Coercion (lädt unverändert);
+nur Malformed-Input (niemand schreibt String/Float-Versionen);
+(b) In-place-Import (Quelle bereits im Store-Dir) einer v2-Datei mit
+gebrochener Parent-Kette: die Migration schreibt die Quelle auf v3 um,
+BEVOR der Ketten-Walk fehlschlägt — Import fehlschlägt („unknown
+parent“), Quelle bleibt modifiziert (verlustfrei, nach Reparatur
+wieder importierbar; Upstream rewrites ebenfalls in-place beim Open).
+Commit bfb5ab8.
+
 **Offen (mit E5S3 — RPC-Fläche, kein E5S5-Acceptance-Teil):**
 
 | Offener Teil | Status |
