@@ -1889,19 +1889,43 @@ fn e5s12b_auth_check() {
         "openai has the oauth credential here"
     );
     assert_eq!(stdout_of(&out), "ready\n");
+    // An unresolvable --model: the upstream INNER-catch path — the invalid
+    // result goes to stdout (exit 2), stderr carries no Error line.
     let out = auth_spawn(&agent, &["auth", "check", "--model", "nosuch/model"]);
     assert_eq!(
         out.status.code(),
         Some(2),
-        "an unknown model is a check error"
+        "an unknown model is an invalid check result"
     );
-    assert!(stderr_of(&out).contains("not found"), "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "invalid\n");
+    assert!(!stderr_of(&out).contains("Error"), "{}", stderr_of(&out));
+    // --json: exactly the upstream AuthCheckResult keys; the provider is
+    // the raw --model string (upstream requestedAuth.provider ?? model).
+    let out = auth_spawn(
+        &agent,
+        &["auth", "check", "--model", "nosuch/model", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"status":"invalid","provider":"nosuch/model","reason":"invalid_state"})
+    );
 
     // A malformed auth.json: invalid / exit 2.
     std::fs::write(agent.join("auth.json"), "{broken").unwrap();
     let out = auth_spawn(&agent, &["auth", "check", "--provider", "groq"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(stdout_of(&out), "invalid\n");
+    // --json invalid output: exactly {status, provider, reason} — no extra
+    // "error" key (upstream AuthCheckResult).
+    let out = auth_spawn(&agent, &["auth", "check", "--provider", "groq", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"status":"invalid","provider":"groq","reason":"invalid_state"})
+    );
 
     // Missing --provider/--model: the typed error (check errors exit 2).
     let out = auth_spawn(&agent, &["auth", "check"]);

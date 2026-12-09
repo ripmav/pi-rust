@@ -99,6 +99,7 @@ fn resolve_model_provider(model: &str) -> Option<String> {
 
 /// The parsed `--provider`/`--model` (+ the check/print flags) of an auth
 /// subcommand (upstream parseAuthCommand + validateAuthCommandArgs).
+#[derive(Debug)]
 struct AuthCmdArgs {
     provider: Option<String>,
     model: Option<String>,
@@ -128,10 +129,15 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
                     .get(i + 1)
                     .ok_or_else(|| format!("{arg} requires a value"))?
                     .clone();
+                // Upstream validateAuthCommandArgs: `args.provider?.trim()
+                // || undefined` — an empty value counts as absent (a bare
+                // `--provider ""` is the "require" usage error).
+                let value = value.trim().to_string();
+                let slot = (!value.is_empty()).then_some(value);
                 if arg == "--provider" {
-                    out.provider = Some(value);
+                    out.provider = slot;
                 } else {
-                    out.model = Some(value);
+                    out.model = slot;
                 }
                 i += 2;
             }
@@ -143,8 +149,9 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
                     .get(i + 1)
                     .ok_or_else(|| "--min-expiry requires a value".to_string())?
                     .clone();
-                // Upstream: ^(\d+)(ms|s|m|h)$ — split at the first
-                // non-digit (NOT split_once: it consumes the delimiter).
+                // Upstream: ^(\d+)(ms|s|m|h)$/iu — split at the first
+                // non-digit (NOT split_once: it consumes the delimiter);
+                // the unit is case-insensitive (30M/1H/500MS work).
                 let cut = value
                     .find(|c: char| !c.is_ascii_digit())
                     .unwrap_or(value.len());
@@ -152,7 +159,7 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
                 if num.is_empty() {
                     return Err("--min-expiry must use a duration such as 30m or 1h".to_string());
                 }
-                let mult = match unit {
+                let mult = match unit.to_ascii_lowercase().as_str() {
                     "ms" => 1,
                     "s" => 1_000,
                     "m" => 60_000,
@@ -205,14 +212,12 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
 /// as-is; `--model` resolved through the model registry). `Err(msg)` =
 /// the AuthCommandError.
 fn resolve_provider(args: &AuthCmdArgs) -> std::result::Result<String, String> {
+    // parse_auth_args already trimmed and dropped empty values (the
+    // upstream validate semantics).
     if let Some(p) = &args.provider {
-        let p = p.trim();
-        if p.is_empty() {
-            return Err("Unable to resolve an auth provider".into());
-        }
-        return Ok(p.to_string());
+        return Ok(p.clone());
     }
-    let model = args.model.as_deref().unwrap().trim();
+    let model = args.model.as_deref().unwrap();
     resolve_model_provider(model).ok_or_else(|| {
         format!("Model \"{model}\" not found. Use --list-models to see available models.")
     })
@@ -303,13 +308,27 @@ pub fn check(args: &[String]) -> i32 {
         }
     };
     let agent_dir = agent_dir();
-    // A resolution failure is the AuthCommandError path (upstream: the
-    // `Error: <msg>` stderr line, exit 2 for check) — NOT the invalid
-    // check result.
+    // Upstream main.ts: provider resolution runs in the INNER try
+    // (checkProviderAuth throws AuthCommandError); a resolution failure
+    // is the invalid check result on stdout (exit 2) — the `Error: <msg>`
+    // line above only covers validateAuthCommandArgs failures. The JSON
+    // provider is --provider ?? --model (upstream
+    // `requestedAuth.provider ?? requestedAuth.model`).
+    let raw_provider = parsed
+        .provider
+        .clone()
+        .or_else(|| parsed.model.clone())
+        .expect("parse_auth_args requires one of --provider/--model");
     let provider = match resolve_provider(&parsed) {
         Ok(p) => p,
-        Err(msg) => {
-            eprintln!("Error: {msg}");
+        Err(_) => {
+            let value =
+                json!({"status":"invalid","provider":raw_provider,"reason":"invalid_state"});
+            if parsed.json {
+                println!("{value}");
+            } else {
+                println!("invalid");
+            }
             return 2;
         }
     };
@@ -363,10 +382,9 @@ pub fn check(args: &[String]) -> i32 {
     })();
     let value = match result {
         Ok(v) => v,
-        Err(e) => {
-            // Upstream: a resolution failure is invalid/invalid_state.
-            json!({"status":"invalid","provider":provider,"reason":"invalid_state","error":format!("{e:#}")})
-        }
+        // Upstream: a read/resolution failure is invalid/invalid_state;
+        // AuthCheckResult carries no extra keys (no "error" key).
+        Err(_) => json!({"status":"invalid","provider":provider,"reason":"invalid_state"}),
     };
     let status = value
         .get("status")
@@ -486,6 +504,10 @@ mod tests {
         assert_eq!(ok("1h").unwrap().min_expiry_ms, Some(3_600_000));
         assert_eq!(ok("500ms").unwrap().min_expiry_ms, Some(500));
         assert_eq!(ok("90s").unwrap().min_expiry_ms, Some(90_000));
+        // The upstream regex is case-insensitive (`/iu`).
+        assert_eq!(ok("30M").unwrap().min_expiry_ms, Some(30 * 60_000));
+        assert_eq!(ok("1H").unwrap().min_expiry_ms, Some(3_600_000));
+        assert_eq!(ok("500MS").unwrap().min_expiry_ms, Some(500));
         for bad in ["30", "m", "30x", ""] {
             assert!(
                 parse_auth_args(
@@ -528,6 +550,21 @@ mod tests {
         assert_eq!(p.provider.as_deref(), Some("openai"));
         // Positional junk is rejected (upstream: only --provider/--model).
         assert!(parse_auth_args("check", &["openai".into()]).is_err());
+        // Upstream validate trims: an empty value counts as absent.
+        let err = parse_auth_args("check", &["--provider".into(), "  ".into()]).unwrap_err();
+        assert!(err.contains("require --provider"), "{err}");
+        let p = parse_auth_args(
+            "check",
+            &[
+                "--provider".into(),
+                "".into(),
+                "--model".into(),
+                "openai/gpt-5.1".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(p.provider, None);
+        assert_eq!(p.model.as_deref(), Some("openai/gpt-5.1"));
     }
 
     #[test]

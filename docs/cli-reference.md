@@ -317,7 +317,9 @@ before any option; `--offline` is accepted and filtered):
   resolution degrades to `not_ready`/`credential_not_available`);
   `--no-refresh` is accepted (v0: check never refreshes). A malformed
   `auth.json` is `invalid` (exit 2); an unknown provider is
-  `not_ready`/`provider_not_found` (exit 1).
+  `not_ready`/`provider_not_found` (exit 1); an unresolvable `--model`
+  is `invalid` (exit 2 — upstream's inner-catch path; the `--json`
+  `provider` field carries the raw model string).
 - `auth print-api-key [--provider <p> | --model <m>]`: prints the
   resolved API key + newline on stdout (stored credential owns the
   provider, then the env var — the `auth.rs` resolution order). An
@@ -325,7 +327,8 @@ before any option; `--offline` is accepted and filtered):
   stderr as `Error: <msg>` (exit 1).
 - `auth print-bearer-token [--provider <p> | --model <m>]
   [--min-expiry <duration>]`: prints a resolved OAuth bearer token +
-  newline (`--min-expiry`: `ms|s|m|h`, e.g. `30m`, default 30m).
+  newline (`--min-expiry`: `ms|s|m|h`, case-insensitive, e.g. `30m`,
+  default 30m).
   v0 divergences: no refresh — an expired token (or one below the
   requested minimum lifetime) is a typed error naming `auth login`;
   the core refreshes OAuth only in its kimi-coding driver build.
