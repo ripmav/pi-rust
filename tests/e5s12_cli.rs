@@ -2196,6 +2196,79 @@ fn e5s12b_auth_check_exit_phases() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Bug round 2 (WP5b): a single-dash unknown option is an upstream
+/// parseArgs *diagnostic* (thrown inside the try → outer catch →
+/// `check ? 2 : 1`), and `--` is end-of-options (cli/args.ts:83-91:
+/// skip it, the rest becomes positional junk) — not the uniform
+/// parse-phase exit 1 the round-1 tag produced.
+#[test]
+fn e5s12b_auth_check_single_dash_and_end_of_options() {
+    let tmp = home("authdash");
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+
+    // Single-dash unknown option: the parseArgs diagnostic → exit 2 for
+    // check (upstream binary: "Error: Unknown option: -z").
+    for args in [
+        vec!["auth", "check", "-z"],
+        vec!["auth", "check", "--provider", "openai", "-z"],
+    ] {
+        let out = auth_spawn(&agent, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = stderr_of(&out);
+        assert!(err.contains("Unknown option -z"), "{args:?}: {err}");
+        assert_eq!(stdout_of(&out), "", "{args:?}: nothing on stdout");
+    }
+    // Double-dash stays the parse phase → exit 1 (unchanged).
+    let out = auth_spawn(&agent, &["auth", "check", "--bogus"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_of(&out).contains("Unknown option"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(stdout_of(&out), "");
+
+    // Bare `--`: end-of-options; no provider → the require error
+    // (validate phase) → exit 2.
+    let out = auth_spawn(&agent, &["auth", "check", "--"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_of(&out).contains("require --provider"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(stdout_of(&out), "");
+    // Args after `--` are positional junk → exit 2 (upstream
+    // validateAuthCommandArgs: `messages.length > 0`).
+    let out = auth_spawn(&agent, &["auth", "check", "--", "--provider", "openai"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_of(&out).contains("only accept --provider"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(stdout_of(&out), "");
+
+    // `--` after a valid flag: the check RUNS — no credential for the
+    // provider → stdout `not_ready`, exit 1.
+    let out = auth_spawn(&agent, &["auth", "check", "--provider", "openai", "--"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout_of(&out), "not_ready\n");
+
+    // Print kind: the same single-dash diagnostic exits 1 (unchanged).
+    let out = auth_spawn(&agent, &["auth", "print-api-key", "-z"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_of(&out).contains("Unknown option -z"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(stdout_of(&out), "");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn e5s12b_auth_help_and_unknown_command() {
     let tmp = home("authhelp");

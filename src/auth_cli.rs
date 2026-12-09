@@ -110,9 +110,10 @@ struct AuthCmdArgs {
 }
 
 /// An auth-arg failure, tagged with the upstream phase that produced it
-/// (main.ts:189-204): a parse failure (unknown option, wrong-kind or
-/// malformed `--min-expiry`) exits 1, a `validateAuthCommandArgs` failure
-/// (missing `--provider`/`--model`, positional junk) exits 2 for check.
+/// (main.ts:189-204): a parse failure (unknown `--flag`, wrong-kind or
+/// malformed `--min-expiry`) exits 1; a validate failure (missing
+/// `--provider`/`--model`, positional junk, a single-dash parseArgs
+/// diagnostic) exits 2 for check.
 #[derive(Debug)]
 enum AuthArgError {
     Parse(String),
@@ -143,8 +144,10 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
         let arg = args[i].as_str();
         match arg {
             "--provider" | "--model" => {
-                // Upstream parseArgs treats a trailing flag as an absent
-                // value → the validate-phase "require" error (exit 2).
+                // NOTE (deviation kept from base): upstream cli/args.ts
+                // sends a trailing flag to unknownFlags (exit 1);
+                // pi-rust keeps the base validate-phase "requires a
+                // value" error (exit 2).
                 let value = match args.get(i + 1) {
                     Some(v) => v.clone(),
                     None => return Err(AuthArgError::Validate(format!("{arg} requires a value"))),
@@ -214,15 +217,36 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
                 }
                 i += 1;
             }
+            // Upstream cli/args.ts:83-91: `--` ends option parsing —
+            // skip it and the remaining args become positional (which
+            // validateAuthCommandArgs rejects as junk); a bare trailing
+            // `--` simply ends the flags.
+            "--" => {
+                if i + 1 < args.len() {
+                    return Err(AuthArgError::Validate(
+                        "Auth commands only accept --provider and --model".to_string(),
+                    ));
+                }
+                break;
+            }
             other if other.starts_with('-') => {
-                return Err(AuthArgError::Parse(format!(
+                let msg = format!(
                     "Unknown option {other} for \"{}\".",
                     match kind {
                         "check" => "auth check",
                         "api_key" => "auth print-api-key",
                         _ => "auth print-bearer-token",
                     }
-                )));
+                );
+                // Upstream cli/args.ts splits two ways: `--xyz` →
+                // unknownFlags → the parse-phase exit 1 (main.ts, before
+                // the try); a single-dash `-z` → a parseArgs diagnostic
+                // thrown inside the try → the outer catch →
+                // `check ? 2 : 1` — the validate tag.
+                if other.starts_with("--") {
+                    return Err(AuthArgError::Parse(msg));
+                }
+                return Err(AuthArgError::Validate(msg));
             }
             _ => {
                 return Err(AuthArgError::Validate(

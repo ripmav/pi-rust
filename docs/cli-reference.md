@@ -324,7 +324,10 @@ before any option; `--offline` is accepted and filtered):
   a parse-phase failure (unknown option, wrong-kind or malformed
   `--min-expiry`) and a `validateAuthCommandArgs` failure (missing
   `--provider`/`--model`, positional junk) exit 1 and 2 respectively
-  (upstream `main.ts`).
+  (upstream `main.ts`). A single-dash unknown option (`-z`) is an
+  upstream parseArgs diagnostic rather than an unknown flag, so it
+  exits 2 for check (1 for print); `--` is end-of-options — the
+  remaining args are positional junk (exit 2 for check).
 - `auth print-api-key [--provider <p> | --model <m>]`: prints the
   resolved API key + newline on stdout (stored credential owns the
   provider, then the env var — the `auth.rs` resolution order). An
