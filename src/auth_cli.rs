@@ -109,9 +109,27 @@ struct AuthCmdArgs {
     min_expiry_ms: Option<u64>,
 }
 
-/// Parses the args after the subcommand name. `Err(msg)` = the upstream
-/// AuthCommandError (printed as `Error: <msg>`, exit per kind).
-fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdArgs, String> {
+/// An auth-arg failure, tagged with the upstream phase that produced it
+/// (main.ts:189-204): a parse failure (unknown option, wrong-kind or
+/// malformed `--min-expiry`) exits 1, a `validateAuthCommandArgs` failure
+/// (missing `--provider`/`--model`, positional junk) exits 2 for check.
+#[derive(Debug)]
+enum AuthArgError {
+    Parse(String),
+    Validate(String),
+}
+
+impl std::fmt::Display for AuthArgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(m) | Self::Validate(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Parses the args after the subcommand name. `Err` = the upstream
+/// AuthCommandError (printed as `Error: <msg>`, exit per phase).
+fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdArgs, AuthArgError> {
     let mut out = AuthCmdArgs {
         provider: None,
         model: None,
@@ -125,10 +143,12 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
         let arg = args[i].as_str();
         match arg {
             "--provider" | "--model" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("{arg} requires a value"))?
-                    .clone();
+                // Upstream parseArgs treats a trailing flag as an absent
+                // value → the validate-phase "require" error (exit 2).
+                let value = match args.get(i + 1) {
+                    Some(v) => v.clone(),
+                    None => return Err(AuthArgError::Validate(format!("{arg} requires a value"))),
+                };
                 // Upstream validateAuthCommandArgs: `args.provider?.trim()
                 // || undefined` — an empty value counts as absent (a bare
                 // `--provider ""` is the "require" usage error).
@@ -143,12 +163,18 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
             }
             "--min-expiry" => {
                 if kind != "bearer_token" {
-                    return Err("--min-expiry is only supported by print-bearer-token".into());
+                    return Err(AuthArgError::Parse(
+                        "--min-expiry is only supported by print-bearer-token".into(),
+                    ));
                 }
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--min-expiry requires a value".to_string())?
-                    .clone();
+                let value = match args.get(i + 1) {
+                    Some(v) => v.clone(),
+                    None => {
+                        return Err(AuthArgError::Parse(
+                            "--min-expiry requires a value".to_string(),
+                        ))
+                    }
+                };
                 // Upstream: ^(\d+)(ms|s|m|h)$/iu — split at the first
                 // non-digit (NOT split_once: it consumes the delimiter);
                 // the unit is case-insensitive (30M/1H/500MS work).
@@ -156,25 +182,30 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
                     .find(|c: char| !c.is_ascii_digit())
                     .unwrap_or(value.len());
                 let (num, unit) = value.split_at(cut);
+                let bad_duration = || {
+                    AuthArgError::Parse(
+                        "--min-expiry must use a duration such as 30m or 1h".to_string(),
+                    )
+                };
                 if num.is_empty() {
-                    return Err("--min-expiry must use a duration such as 30m or 1h".to_string());
+                    return Err(bad_duration());
                 }
                 let mult = match unit.to_ascii_lowercase().as_str() {
                     "ms" => 1,
                     "s" => 1_000,
                     "m" => 60_000,
                     "h" => 3_600_000,
-                    _ => return Err("--min-expiry must use a duration such as 30m or 1h".into()),
+                    _ => return Err(bad_duration()),
                 };
-                let amount: u64 = num.parse().map_err(|_| {
-                    "--min-expiry must use a duration such as 30m or 1h".to_string()
-                })?;
+                let amount: u64 = num.parse().map_err(|_| bad_duration())?;
                 out.min_expiry_ms = Some(amount.saturating_mul(mult));
                 i += 2;
             }
             "--json" | "--credentials" | "--no-refresh" => {
                 if kind != "check" {
-                    return Err(format!("{arg} is only supported by auth check"));
+                    return Err(AuthArgError::Parse(format!(
+                        "{arg} is only supported by auth check"
+                    )));
                 }
                 match arg {
                     "--json" => out.json = true,
@@ -184,26 +215,28 @@ fn parse_auth_args(kind: &str, args: &[String]) -> std::result::Result<AuthCmdAr
                 i += 1;
             }
             other if other.starts_with('-') => {
-                return Err(format!(
+                return Err(AuthArgError::Parse(format!(
                     "Unknown option {other} for \"{}\".",
                     match kind {
                         "check" => "auth check",
                         "api_key" => "auth print-api-key",
                         _ => "auth print-bearer-token",
                     }
-                ))
+                )));
             }
             _ => {
-                return Err("Auth commands only accept --provider and --model".to_string());
+                return Err(AuthArgError::Validate(
+                    "Auth commands only accept --provider and --model".to_string(),
+                ));
             }
         }
     }
     if out.provider.is_none() && out.model.is_none() {
-        return Err(if kind == "check" {
+        return Err(AuthArgError::Validate(if kind == "check" {
             "Auth checks require --provider <provider> or --model <model>".into()
         } else {
             "Credential printing requires --provider <provider> or --model <model>".into()
-        });
+        }));
     }
     Ok(out)
 }
@@ -300,9 +333,17 @@ pub fn logout(args: &[String]) -> i32 {
 /// [--no-refresh]` (upstream auth-check.ts + main.ts): prints
 /// `ready`/`not_ready`/`invalid`, exit 0/1/2.
 pub fn check(args: &[String]) -> i32 {
+    // Upstream splits two phases (main.ts:189-204): a parse failure
+    // (unknown option, wrong-kind/malformed --min-expiry) exits 1, while
+    // validateAuthCommandArgs failures (missing --provider/--model,
+    // positional junk) fall into the outer catch → exit 2 for check.
     let parsed = match parse_auth_args("check", args) {
         Ok(p) => p,
-        Err(msg) => {
+        Err(AuthArgError::Parse(msg)) => {
+            eprintln!("Error: {msg}");
+            return 1;
+        }
+        Err(AuthArgError::Validate(msg)) => {
             eprintln!("Error: {msg}");
             return 2;
         }
@@ -461,8 +502,11 @@ fn print_credential(args: &[String], kind: &str) -> i32 {
         // driver build) — an expired token (or one below --min-expiry)
         // is a typed error.
         let now = crate::session::now_ms() as i64;
-        let min = parsed.min_expiry_ms.unwrap_or(30 * 60_000) as i64;
-        if now + min >= cred.expires {
+        if below_min_expiry(
+            cred.expires,
+            now,
+            parsed.min_expiry_ms.unwrap_or(30 * 60_000),
+        ) {
             anyhow::bail!(
                 "the OAuth bearer token for {provider} expires in under the requested minimum lifetime (v0: print does not refresh — re-login with `pi-rust auth login {provider}`)"
             );
@@ -482,9 +526,36 @@ fn print_credential(args: &[String], kind: &str) -> i32 {
     }
 }
 
+/// The v0 minimum-lifetime rule: reject when less than `min` ms of the
+/// token's lifetime is left. `saturating_sub` (not `now + min`) keeps the
+/// compare overflow-free — a huge `--min-expiry` must reject, not wrap.
+fn below_min_expiry(expires: i64, now: i64, min: u64) -> bool {
+    let min = i64::try_from(min).unwrap_or(i64::MAX);
+    expires.saturating_sub(now) <= min
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_expiry_compare_never_overflows() {
+        let now = 1_700_000_000_000;
+        // A far-future token passes a sane minimum ...
+        assert!(!below_min_expiry(now + 86_400_000, now, 30 * 60_000));
+        // ... and the exact boundary (lifetime == min) rejects, as does an
+        // already-expired token (the pre-fix `>=` semantics).
+        assert!(below_min_expiry(now + 30 * 60_000, now, 30 * 60_000));
+        assert!(below_min_expiry(now - 1, now, 30 * 60_000));
+        // 3e12 h and 5.184e15 h multiply past i64::MAX: the old `now + min`
+        // wrapped negative and printed the token.
+        for huge in [3_000_000_000_000u64, 5_184_000_000_000_000, u64::MAX] {
+            assert!(
+                below_min_expiry(i64::MAX, now, huge.saturating_mul(3_600_000)),
+                "{huge}h must reject"
+            );
+        }
+    }
 
     #[test]
     fn min_expiry_parsing_matches_upstream() {
@@ -551,7 +622,9 @@ mod tests {
         // Positional junk is rejected (upstream: only --provider/--model).
         assert!(parse_auth_args("check", &["openai".into()]).is_err());
         // Upstream validate trims: an empty value counts as absent.
-        let err = parse_auth_args("check", &["--provider".into(), "  ".into()]).unwrap_err();
+        let err = parse_auth_args("check", &["--provider".into(), "  ".into()])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("require --provider"), "{err}");
         let p = parse_auth_args(
             "check",

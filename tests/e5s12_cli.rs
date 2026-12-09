@@ -2057,6 +2057,145 @@ fn e5s12b_auth_print_credentials() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Bug round 1 (WP5b): a `--min-expiry` whose millisecond product exceeds
+/// i64::MAX must reject (the old `now + min` wrapped negative and printed
+/// the token), and the boundary/expired semantics stay as before.
+#[test]
+fn e5s12b_auth_min_expiry_overflow_and_boundaries() {
+    let tmp = home("authexpiry");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    // A token with 45 min of life left.
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let write = |expires: i64| {
+        let cred = serde_json::json!({"openai":{"type":"oauth","access":"acc-1","refresh":"ref","expires":expires}});
+        std::fs::write(agent.join("auth.json"), cred.to_string()).unwrap();
+    };
+    write(now + 45 * 60_000);
+
+    // Above the requested minimum: the token prints.
+    let out = auth_spawn(
+        &agent,
+        &[
+            "auth",
+            "print-bearer-token",
+            "--provider",
+            "openai",
+            "--min-expiry",
+            "30m",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "acc-1\n");
+
+    // Below it (46 min > the 45 min left): the typed error.
+    let out = auth_spawn(
+        &agent,
+        &[
+            "auth",
+            "print-bearer-token",
+            "--provider",
+            "openai",
+            "--min-expiry",
+            "46m",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_of(&out).contains("minimum lifetime"),
+        "{}",
+        stderr_of(&out)
+    );
+
+    // The overflow cases: both parse as u64, both multiply past i64::MAX.
+    for value in ["3000000000000h", "5184000000000000h"] {
+        let out = auth_spawn(
+            &agent,
+            &[
+                "auth",
+                "print-bearer-token",
+                "--provider",
+                "openai",
+                "--min-expiry",
+                value,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "--min-expiry {value}");
+        assert!(
+            stderr_of(&out).contains("minimum lifetime"),
+            "--min-expiry {value}: {}",
+            stderr_of(&out)
+        );
+        assert_eq!(stdout_of(&out), "", "--min-expiry {value}: no token");
+    }
+
+    // An expired token stays a typed error (no minimum requested).
+    write(now - 60_000);
+    let out = auth_spawn(
+        &agent,
+        &["auth", "print-bearer-token", "--provider", "openai"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_of(&out).contains("minimum lifetime"),
+        "{}",
+        stderr_of(&out)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Bug round 1 (WP5b): `auth check` splits the upstream exit phases — a
+/// parse failure exits 1, a `validateAuthCommandArgs` failure exits 2.
+#[test]
+fn e5s12b_auth_check_exit_phases() {
+    let tmp = home("authphases");
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("auth.json"),
+        r#"{"groq":{"type":"api_key","key":"gsk-test"}}"#,
+    )
+    .unwrap();
+
+    // Parse phase (upstream main.ts:189-204 → exit 1, NOT "invalid").
+    for (args, needle) in [
+        (&["--provider", "groq", "--bogus"][..], "Unknown option"),
+        (
+            &["--provider", "groq", "--min-expiry", "30m"][..],
+            "only supported by print-bearer-token",
+        ),
+        (
+            &["--provider", "groq", "--no-refresh", "--bogus"][..],
+            "Unknown option",
+        ),
+    ] {
+        let mut full = vec!["auth", "check"];
+        full.extend(args);
+        let out = auth_spawn(&agent, &full);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = stderr_of(&out);
+        assert!(err.contains(needle), "{args:?}: {err}");
+        assert_eq!(stdout_of(&out), "", "{args:?}: nothing on stdout");
+    }
+
+    // Validate phase → exit 2 (unchanged).
+    for args in [
+        vec!["auth", "check"],
+        vec!["auth", "check", "--provider", ""],
+        vec!["auth", "check", "--provider", "groq", "junk"],
+    ] {
+        let out = auth_spawn(&agent, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(stderr_of(&out).starts_with("Error: "), "{args:?}");
+        assert_eq!(stdout_of(&out), "", "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn e5s12b_auth_help_and_unknown_command() {
     let tmp = home("authhelp");

@@ -319,7 +319,12 @@ before any option; `--offline` is accepted and filtered):
   `auth.json` is `invalid` (exit 2); an unknown provider is
   `not_ready`/`provider_not_found` (exit 1); an unresolvable `--model`
   is `invalid` (exit 2 — upstream's inner-catch path; the `--json`
-  `provider` field carries the raw model string).
+  `provider` field carries the raw model string. A *usage* error exits
+  1 (`Error: <msg>` on stderr, nothing on stdout), never `invalid`:
+  a parse-phase failure (unknown option, wrong-kind or malformed
+  `--min-expiry`) and a `validateAuthCommandArgs` failure (missing
+  `--provider`/`--model`, positional junk) exit 1 and 2 respectively
+  (upstream `main.ts`).
 - `auth print-api-key [--provider <p> | --model <m>]`: prints the
   resolved API key + newline on stdout (stored credential owns the
   provider, then the env var — the `auth.rs` resolution order). An
@@ -328,7 +333,10 @@ before any option; `--offline` is accepted and filtered):
 - `auth print-bearer-token [--provider <p> | --model <m>]
   [--min-expiry <duration>]`: prints a resolved OAuth bearer token +
   newline (`--min-expiry`: `ms|s|m|h`, case-insensitive, e.g. `30m`,
-  default 30m).
+  default 30m). The lifetime check is overflow-free: a `--min-expiry`
+  larger than any token's life (even one whose millisecond product
+  exceeds `i64::MAX`, e.g. `3000000000000h`) is a typed error, never a
+  printed token.
   v0 divergences: no refresh — an expired token (or one below the
   requested minimum lifetime) is a typed error naming `auth login`;
   the core refreshes OAuth only in its kimi-coding driver build.
