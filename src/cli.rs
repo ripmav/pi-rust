@@ -203,6 +203,23 @@ pub const USAGE: &str = "usage: pi-rust [options] [--] [@files...] [messages...]
   --exclude-tools, -xt <list>  remove tools by name or * pattern (applies to built-ins, MCP, extension tools)
   --no-builtin-tools, -nbt  start with all built-in tools disabled (MCP/extension tools kept)
   --no-tools, -nt           start with all tools disabled (built-ins, extension, MCP)
+  --system-prompt <text>    replace the system prompt (text or an existing file path)
+  --append-system-prompt <text>  append text or a file to the system prompt (repeatable)
+  -e, --extension <path>    load an extension file or directory (repeatable; joins --extension-dir)
+  -ne, --no-extensions      skip discovered/configured extensions (explicit -e paths still load)
+  --no-mcp                  disable built-in MCP support (no servers connect, no MCP tools)
+  --skill <path>            load a skill file or directory (repeatable)
+  -ns, --no-skills          skip discovered/configured skills (explicit --skill paths still load)
+  --prompt-template <path>  load a prompt template file or directory (repeatable)
+  -np, --no-prompt-templates  skip discovered/configured templates (explicit paths still load)
+  --theme <path>            load a theme file or directory (repeatable)
+  --use-theme <name[/name]> select the initial interactive theme for this run
+  --no-themes               skip discovered/configured themes (explicit --theme paths still load)
+  -nc, --no-context-files   skip AGENTS.md/CLAUDE.md discovery
+  --verbose                 verbose startup info on the core log
+  --offline                 no startup network activity (pi-rust is already network-free: the catalog is the bundled snapshot; sets PI_OFFLINE for children)
+  --tui-mode <mode>         regular|fullscreen (v0: fullscreen only — regular warns)
+  --export <input> [output] export a session file to HTML and exit (output = the first positional message or a derived name)
   --version                 print the version and exit
   -h, --help                show this help and exit
 
@@ -210,9 +227,16 @@ positional input: messages and @files (a message may follow -- so it can begin w
 
 subcommands:
   auth login <provider>     log in to a provider (account or --api-key); --no-browser prints URLs
+  auth logout <provider>    remove the stored credentials for a provider
+  auth check [--provider|--model] [--json] [--credentials] [--no-refresh]
+                            print ready/not_ready/invalid (exit 0/1/2)
+  auth print-api-key [--provider|--model]
+                            print the resolved API key
+  auth print-bearer-token [--provider|--model] [--min-expiry <duration>]
+                            print a resolved OAuth bearer token (v0: no refresh)
   ext new <name>            scaffold a new Rust extension into <name>/ (--dir, --pi-ext; see docs/ext-authoring.md)
 
-env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
+env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_OFFLINE (offline mode marker), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
 ";
 
@@ -247,11 +271,31 @@ fn ext_flag_step(
     Ok(false)
 }
 
+/// Upstream `isTruthyEnvFlag` (1/true/yes, case-insensitive) — the
+/// PI_OFFLINE truthiness.
+fn is_truthy_env(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+}
+
 pub async fn run() -> Result<i32> {
     // WP-905: cold-start anchor (arg parsing is negligible; sidecar spawn,
     // node startup and init dominate).
     let t0 = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // E5S12 slice B (`--offline`, upstream main.ts): pi-rust startup is
+    // ALREADY network-free — the model catalog is the bundled snapshot
+    // (D14; there is no catalog refresh to disable). The flag (or the
+    // PI_OFFLINE env) sets the upstream env markers for child processes
+    // and is accepted for parity; `--list-models` lists the local
+    // snapshot either way.
+    if args.iter().any(|a| a == "--offline")
+        || std::env::var("PI_OFFLINE")
+            .ok()
+            .is_some_and(|v| is_truthy_env(&v))
+    {
+        std::env::set_var("PI_OFFLINE", "1");
+        std::env::set_var("PI_SKIP_VERSION_CHECK", "1");
+    }
     // WP-1007: subcommand before option parsing — `pi-rust auth login <provider>`.
     if args.first().map(String::as_str) == Some("auth") {
         let cwd = std::env::current_dir().context("cwd")?;
@@ -302,6 +346,24 @@ pub async fn run() -> Result<i32> {
     let mut models_flag: Option<Vec<String>> = None;
     // `--list-models [search]`: outer = flag present, inner = search pattern.
     let mut list_models: Option<Option<String>> = None;
+    // E5S12 slice B: the resource/tool flags, verbosity and --export
+    // (upstream cli.md/args.ts names; see docs/cli-reference.md).
+    let mut system_prompt_flag: Option<String> = None;
+    let mut append_system_prompt: Vec<String> = Vec::new();
+    let mut extensions_flag: Vec<String> = Vec::new();
+    let mut no_extensions = false;
+    let mut no_mcp = false;
+    let mut skills_flag: Vec<String> = Vec::new();
+    let mut no_skills = false;
+    let mut prompt_templates_flag: Vec<String> = Vec::new();
+    let mut no_prompt_templates = false;
+    let mut themes_flag: Vec<String> = Vec::new();
+    let mut use_theme_flag: Option<String> = None;
+    let mut no_themes = false;
+    let mut no_context_files = false;
+    let mut verbose = false;
+    let mut tui_mode_flag: Option<String> = None;
+    let mut export_ref: Option<String> = None;
     // Positional input (upstream parseArgs): `[message...]` + `@file...`
     // (a message may follow `--`, so a prompt can begin with `-`).
     let mut messages: Vec<String> = Vec::new();
@@ -372,6 +434,44 @@ pub async fn run() -> Result<i32> {
             }
             "--provider" => provider_flag = Some(val(&args, &mut i)?),
             "--model" => model_id = Some(val(&args, &mut i)?),
+            // E5S12 slice B: the resource/tool flags (upstream args.ts
+            // names/aliases — exact parity).
+            "--system-prompt" => system_prompt_flag = Some(val(&args, &mut i)?),
+            "--append-system-prompt" => append_system_prompt.push(val(&args, &mut i)?),
+            "-e" | "--extension" => {
+                let v = val(&args, &mut i)?;
+                if let Some(b) = v.strip_prefix("builtin:") {
+                    bail!("--extension: builtin:{b} is not supported in v0 — the built-in extensions load automatically (--no-mcp disables the built-in MCP support)");
+                }
+                extensions_flag.push(v);
+            }
+            "-ne" | "--no-extensions" => no_extensions = true,
+            "--no-mcp" => no_mcp = true,
+            "--skill" => skills_flag.push(val(&args, &mut i)?),
+            "-ns" | "--no-skills" => no_skills = true,
+            "--prompt-template" => prompt_templates_flag.push(val(&args, &mut i)?),
+            "-np" | "--no-prompt-templates" => no_prompt_templates = true,
+            "--theme" => themes_flag.push(val(&args, &mut i)?),
+            "--use-theme" => {
+                let v = val(&args, &mut i)?;
+                // Upstream: a flag-shaped value is an error, not the theme.
+                if v.starts_with('-') {
+                    bail!("--use-theme requires a theme name");
+                }
+                use_theme_flag = Some(v);
+            }
+            "--no-themes" => no_themes = true,
+            "-nc" | "--no-context-files" => no_context_files = true,
+            "--verbose" => verbose = true,
+            "--offline" => {} // consumed here; the env markers are set at the top of run()
+            "--tui-mode" => {
+                let v = val(&args, &mut i)?;
+                match v.as_str() {
+                    "regular" | "fullscreen" => tui_mode_flag = Some(v),
+                    other => bail!("invalid --tui-mode '{other}' (valid: regular, fullscreen)"),
+                }
+            }
+            "--export" => export_ref = Some(val(&args, &mut i)?),
             "--prompt" => prompt = Some(val(&args, &mut i)?),
             // WP-905: perf baseline run (no prompt/scenario; exits after
             // measuring cold start, idle RSS and bridge throughput).
@@ -457,6 +557,26 @@ pub async fn run() -> Result<i32> {
         }
         i += 1;
     }
+    // E5S12 slice B (`--export <input> [output]`, upstream main.ts): a
+    // PRE-run metadata command — export an existing session file to HTML
+    // and exit. Upstream runs it right after the version check, BEFORE
+    // the flag validations (validateForkFlags & co.), the mode resolution,
+    // the session manager and the stdin read — so it lands here, before
+    // the conflict block below. The output = the first positional message
+    // (upstream `messages[0]`), else the derived default name. HTML-only,
+    // like upstream `exportFromFile` (systemPrompt/tools undefined); the
+    // session file is loaded through the validating `Session::load`
+    // (v1/v2 migrate).
+    if let Some(input) = &export_ref {
+        let session = Session::load(Path::new(input))
+            .with_context(|| format!("--export: loading {input}"))?;
+        let out = messages.first().map(PathBuf::from);
+        let path = crate::session_io::export_html(&session, out.as_deref(), None)
+            .context("--export: writing the HTML export")?;
+        println!("Exported to: {}", path.display());
+        return Ok(0);
+    }
+
     // E5S12: flag conflicts (upstream cli.md constraints +
     // validateForkFlags/validateSessionIdFlags; pi-rust adds a typed
     // --no-session conflict instead of silently ignoring the resume flags).
@@ -707,11 +827,71 @@ pub async fn run() -> Result<i32> {
     // WP-801: discover skills (<agentDir>/skills + <cwd>/.pi/skills); invalid
     // skills are skipped with a core-log warning (upstream diagnostics).
     // WP-1102 (D8): the project skill dir is scanned only when trusted.
+    // E5S12 slice B: `-ns/--no-skills` skips the discovery; the explicit
+    // `--skill` paths always load (upstream: "Explicit --skill paths
+    // still load").
     let mut skill_warnings: Vec<String> = Vec::new();
-    let skills = crate::skills::load(&agent_dir, &cwd, project_trusted, &mut skill_warnings);
+    let mut skills = if no_skills {
+        Vec::new()
+    } else {
+        crate::skills::load(&agent_dir, &cwd, project_trusted, &mut skill_warnings)
+    };
+    if !skills_flag.is_empty() {
+        let mut names: std::collections::HashSet<String> =
+            skills.iter().map(|s| s.name.clone()).collect();
+        for p in resolve_resource_paths(&cwd, &skills_flag) {
+            for s in crate::skills::load_explicit(&p, &mut skill_warnings) {
+                if names.insert(s.name.clone()) {
+                    skills.push(s);
+                }
+            }
+        }
+    }
     for w in &skill_warnings {
         crate::corelog::line(&format!("[core] skill: {w}"));
     }
+
+    // E5S12 slice B (`--theme <path>`, repeatable): the run-scoped extra
+    // themes — a file (the name is its stem) or a directory (its *.json
+    // files). A missing path is a warning (the skills pattern); the
+    // explicit themes resolve ahead of the agent-dir ones for
+    // `--use-theme`/the `theme` setting, and they still load under
+    // `--no-themes` (upstream).
+    let mut extra_themes: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for p in resolve_resource_paths(&cwd, &themes_flag) {
+        let files: Vec<PathBuf> = if p.is_dir() {
+            let entries: Vec<PathBuf> = match std::fs::read_dir(&p) {
+                Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+                Err(_) => Vec::new(),
+            };
+            entries
+                .into_iter()
+                .filter(|f| f.is_file() && f.extension().is_some_and(|x| x == "json"))
+                .collect()
+        } else if p.is_file() {
+            vec![p.clone()]
+        } else {
+            crate::corelog::line(&format!(
+                "[core] theme: path does not exist: {}",
+                p.display()
+            ));
+            continue;
+        };
+        for f in files {
+            if let Some(name) = f
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+            {
+                extra_themes.insert(name, f);
+            }
+        }
+    }
+    // E5S12 slice B: the effective prompt-template list — the discovery
+    // (skipped under `-np`) plus the explicit `--prompt-template` paths
+    // (a file or a directory; the explicit paths always load).
+    let template_paths = resolve_resource_paths(&cwd, &prompt_templates_flag);
 
     // --scenario/--prompt/--template are mutually exclusive (original flags).
     if scenario_path.is_some() && (prompt.is_some() || template_name.is_some())
@@ -723,15 +903,17 @@ pub async fn run() -> Result<i32> {
         bail!("--image requires --prompt, --template, or a positional message (v0: no scenario attachments)");
     }
     // --template expands to the prompt (S7); discovery reads
-    // <agentDir>/prompts + .pi/prompts.
+    // <agentDir>/prompts + .pi/prompts — E5S12 slice B: plus the
+    // explicit --prompt-template paths, minus the discovery under -np.
     if let Some(name) = &template_name {
-        let text = crate::templates::apply(
+        let templates = crate::templates::discover_with(
             &agent_dir,
             &cwd,
             project_trusted,
-            name,
-            &template_args.join(" "),
-        )?;
+            no_prompt_templates,
+            &template_paths,
+        );
+        let text = crate::templates::apply_list(&templates, name, &template_args.join(" "))?;
         prompt = Some(text);
     }
 
@@ -823,8 +1005,18 @@ pub async fn run() -> Result<i32> {
     }
 
     // WP-702/702c: agent-dir MCP server config (absent file = no servers).
-    let mcp_config =
-        crate::config::load_mcp_config(&agent_dir).with_context(|| "loading agent mcp config")?;
+    // E5S12 slice B (`--no-mcp`, upstream: "no servers connect, and there
+    // are no MCP tools or /mcp"): the config is not loaded at all — the
+    // core hosts every MCP server itself (D13/E3S5), so this disables the
+    // built-in MCP support completely.
+    let mcp_config = if no_mcp {
+        crate::corelog::line(
+            "[core] --no-mcp: built-in MCP support disabled (no servers connect, no MCP tools)",
+        );
+        None
+    } else {
+        crate::config::load_mcp_config(&agent_dir).with_context(|| "loading agent mcp config")?
+    };
     // WP-1103: project `.pi/` config under the trust gate — settings
     // merged over the agent-dir settings, project MCP merged into the
     // host-fed config (both no-ops for untrusted projects). Invalid
@@ -863,8 +1055,11 @@ pub async fn run() -> Result<i32> {
             agent_dir.display()
         );
     }
-    let (mcp_config, mcp_warnings) =
-        crate::config::merge_project_mcp(mcp_config.clone(), &cwd, project_trusted);
+    let (mcp_config, mcp_warnings) = if no_mcp {
+        (None, Vec::new())
+    } else {
+        crate::config::merge_project_mcp(mcp_config.clone(), &cwd, project_trusted)
+    };
     for w in mcp_warnings {
         crate::corelog::line(&format!("[core] {w}"));
     }
@@ -1188,7 +1383,22 @@ pub async fn run() -> Result<i32> {
     // diagnostic + skip (the other extensions still load); project-scope
     // Rust peers are inert unless the project is trusted (the WP-1102
     // resolution, reused — no fork of the trust gate).
-    let discovery = crate::discovery::discover(&cwd, &agent_dir, &ext_dirs, project_trusted);
+    // E5S12 slice B: the `-e/--extension` paths join the CLI scope (after
+    // the `--extension-dir` values); `-ne/--no-extensions` skips the
+    // project + agent discovery (the explicit CLI paths still load).
+    let mut cli_ext_dirs = ext_dirs.clone();
+    cli_ext_dirs.extend(
+        resolve_resource_paths(&cwd, &extensions_flag)
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned()),
+    );
+    let discovery = crate::discovery::discover_scoped(
+        &cwd,
+        &agent_dir,
+        &cli_ext_dirs,
+        project_trusted,
+        no_extensions,
+    );
     for d in &discovery.diagnostics {
         crate::corelog::line(&format!("[core] extension discovery: {d}"));
     }
@@ -1262,6 +1472,32 @@ pub async fn run() -> Result<i32> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(skipped: Rust-only run — no TS extensions)".into())
     ));
+    // E5S12 slice B (`--verbose`): the resolved startup configuration on
+    // the core log (pi-rust has no quietStartup setting to override — the
+    // headless corelog is always on; this is the extra detail the flag
+    // asks for). `--tui-mode regular`: the pi-rust TUI is fullscreen-only
+    // in v0 (a warning, not a failure).
+    if verbose {
+        let mode = format!("{:?}", out_mode.unwrap_or(crate::agent::OutputMode::Ndjson));
+        crate::corelog::line(&format!(
+            "[core] verbose: agent dir {} | sidecar {} | model {} | extensions: {} TS + {} Rust | mode {} | session {}",
+            agent_dir.display(),
+            sidecar
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(skipped)".into()),
+            model_label,
+            discovery.ts.len(),
+            discovery.rust.len(),
+            mode,
+            session.path().display(),
+        ));
+    }
+    if tui_mode_flag.as_deref() == Some("regular") {
+        crate::corelog::line(
+            "[core] warning: --tui-mode regular is not supported (the pi-rust TUI is fullscreen-only in v0) — using fullscreen",
+        );
+    }
 
     // WP-610: the NDJSON-on-stdout contract applies to the default headless
     // mode only; --print/--mode json keep stdout clean (their own streams).
@@ -1512,6 +1748,12 @@ pub async fn run() -> Result<i32> {
         compaction_settings: agent_config.compaction.clone(),
         shell_path: crate::config::expand_tilde(agent_config.shell_path.as_deref()),
         active_tools: Mutex::new(None),
+        // E5S12 slice B: the CLI prompt/context overrides (run_prompt_parts
+        // resolves them per run — the same seam as the SYSTEM.md discovery
+        // they replace).
+        system_prompt_override: system_prompt_flag,
+        append_system_prompt,
+        no_context_files,
         tool_selection,
         out_mode: out_mode.unwrap_or(crate::agent::OutputMode::Ndjson),
         text_final: Arc::default(),
@@ -1884,7 +2126,13 @@ pub async fn run() -> Result<i32> {
                 source: crate::tui::commands::Source::Extension,
             })
             .collect();
-        let tui_templates = crate::templates::discover(&agent_dir, &cwd, project_trusted);
+        let tui_templates = crate::templates::discover_with(
+            &agent_dir,
+            &cwd,
+            project_trusted,
+            no_prompt_templates,
+            &template_paths,
+        );
         let mut app = crate::tui::TuiApp::with_kb(
             kb,
             model_label,
@@ -1898,16 +2146,35 @@ pub async fn run() -> Result<i32> {
         if let Some(e) = kb_error {
             app.last_error = Some(format!("keybindings: {e}"));
         }
-        // WP-607: the `theme` setting selects the starting theme (a
-        // `light/dark` auto pair takes its dark side in v0). An invalid name
+        // WP-607 + E5S12 slice B: the starting theme — `--use-theme`
+        // wins over the `theme` setting for this run (upstream
+        // applyOverrides); `--no-themes` skips the setting (the explicit
+        // `--theme` paths still resolve — upstream). An invalid name
         // keeps the built-in dark theme and reports in the status bar.
-        if let Some(setting) = agent_config.theme.as_deref() {
+        let theme_setting = if no_themes {
+            use_theme_flag.clone()
+        } else {
+            use_theme_flag
+                .clone()
+                .or_else(|| agent_config.theme.clone())
+        };
+        if let Some(setting) = theme_setting.as_deref() {
             if let Some(name) = crate::tui::theme::resolve_theme_setting(Some(setting)) {
-                match crate::tui::theme::Theme::load(&agent_dir, &name) {
-                    Ok(t) => {
+                // The explicit `--theme` paths first (the CLI scope wins),
+                // then the built-ins + the agent dir.
+                let loaded = extra_themes
+                    .get(&name)
+                    .and_then(|f| std::fs::read_to_string(f).ok())
+                    .and_then(|c| crate::tui::theme::Theme::from_json(&name, &c).ok())
+                    .or_else(|| crate::tui::theme::Theme::load(&agent_dir, &name).ok());
+                match loaded {
+                    Some(t) => {
                         app.theme = t;
                     }
-                    Err(e) => {
+                    None => {
+                        let e = crate::tui::theme::Theme::load(&agent_dir, &name)
+                            .err()
+                            .unwrap_or_else(|| format!("theme not found: {name:?}"));
                         crate::corelog::line(&format!("[core] theme: {e}"));
                         app.last_error = Some(format!("theme: {e}"));
                     }
@@ -2819,6 +3086,23 @@ fn read_file_capped(path: &Path) -> Result<Vec<u8>> {
         );
     }
     Ok(buf)
+}
+
+/// E5S12 slice B: resolve the CLI resource paths (`-e`, `--skill`,
+/// `--prompt-template`, `--theme`) — upstream `resolveCliPaths`: `~`
+/// expansion, then resolve from the cwd.
+fn resolve_resource_paths(cwd: &Path, raw: &[String]) -> Vec<PathBuf> {
+    raw.iter()
+        .map(|p| {
+            let path =
+                PathBuf::from(crate::config::expand_tilde(Some(p)).unwrap_or_else(|| p.clone()));
+            if path.is_absolute() {
+                path
+            } else {
+                cwd.join(&path)
+            }
+        })
+        .collect()
 }
 
 fn build_one_shot_runs(

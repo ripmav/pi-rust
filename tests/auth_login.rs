@@ -40,12 +40,17 @@ fn args_error(args: &[&str]) -> (i32, String) {
 
 #[test]
 fn auth_login_rejects_bad_arg_shapes() {
-    // No subcommand / no provider / both flags: all exit 1 with usage or a
-    // precise error, and never spawn the helper (no TTY in the test).
+    // No subcommand: the upstream help block (isAuthCommandHelp), exit 0
+    // (E5S12 slice B — was the login usage, exit 1).
     let (code, out) = args_error(&["auth"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("usage: pi-rust auth login"), "{out}");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("pi-rust auth login <provider>"),
+        "the auth help block\n{out}"
+    );
 
+    // No provider / both flags: exit 1 with usage or a precise error, and
+    // never spawn the helper (no TTY in the test).
     let (code, out) = args_error(&["auth", "login"]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("usage: pi-rust auth login"), "{out}");

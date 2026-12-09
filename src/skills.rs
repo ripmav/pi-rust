@@ -268,6 +268,24 @@ pub fn load_from_dir(dir: &Path, warnings: &mut Vec<String>) -> Vec<Skill> {
     load_from_dir_internal(dir, true, warnings)
 }
 
+/// E5S12 slice B (`--skill <path>`): load the explicit skill path — a
+/// skill file (loaded as-is) or a directory (the [`load_from_dir`
+/// semantics). Upstream: explicit skill paths always load, even under
+/// `--no-skills`.
+pub fn load_explicit(path: &Path, warnings: &mut Vec<String>) -> Vec<Skill> {
+    if path.is_file() {
+        return match load_skill_from_file(path, warnings) {
+            Some(s) => vec![s],
+            None => Vec::new(),
+        };
+    }
+    if path.is_dir() {
+        return load_from_dir(path, warnings);
+    }
+    warnings.push(format!("skill path does not exist: {}", path.display()));
+    Vec::new()
+}
+
 /// Upstream `loadSkills` core: agent dir first, then project dir;
 /// first-loaded name wins (collisions are warned).
 ///
@@ -712,5 +730,36 @@ mod tests {
             expand_skill(&s, "extra args").unwrap(),
             format!("{base}\n\nextra args")
         );
+    }
+
+    #[test]
+    fn load_explicit_file_and_dir() {
+        let d = dir();
+        let mut w = Vec::new();
+        // A single skill file.
+        let f = skill(
+            &d,
+            "one.md",
+            "---\nname: one\ndescription: d\n---\nbody one\n",
+        );
+        let s = load_explicit(&f, &mut w);
+        assert_eq!(s.len(), 1, "{w:?}");
+        assert_eq!(s[0].name, "one");
+        // A directory (the load_from_dir semantics: root *.md files).
+        let dirp = d.join("skdir");
+        std::fs::create_dir_all(&dirp).unwrap();
+        std::fs::write(
+            dirp.join("two.md"),
+            "---\nname: two\ndescription: d\n---\nbody two\n",
+        )
+        .unwrap();
+        let s = load_explicit(&dirp, &mut w);
+        assert_eq!(s.len(), 1, "{w:?}");
+        assert_eq!(s[0].name, "two");
+        // A missing path warns and loads nothing.
+        let s = load_explicit(&d.join("missing"), &mut w);
+        assert!(s.is_empty());
+        assert!(w.iter().any(|x| x.contains("does not exist")), "{w:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
