@@ -66,7 +66,14 @@ positional args (upstream cli.md `pi [@files...] [messages...]`):
   files skipped, a missing file is a typed error); `@file` images
   (png/jpeg/gif/webp) become image attachments, and every `@file`
   contributes its `<file name="...">` marker to the prompt (upstream
-  `processFileArguments`/`buildInitialMessage`).
+  `processFileArguments`/`buildInitialMessage`). Two pi-rust caps
+  diverge from upstream (which has neither): every `@file` read is
+  capped at **1 MiB** (`MAX_INLINE_FILE_BYTES`, text and images alike)
+  — a larger file is a typed error, not a full buffer into the prompt,
+  the session file and the sidecar (a multi-GB file OOMs the process);
+  and a **binary** file (a NUL byte in the first 8 KiB, the git
+  heuristic; images are checked first, so they are unaffected) is a
+  typed error instead of lossy replacement-char garbage.
 - **piped stdin** — a non-TTY stdin with no positional message (or
   alongside `@file`s) is read whole and prepended to the first prompt
   (upstream `readPipedStdin`).
@@ -114,9 +121,17 @@ exit; upstream `isPlainRuntimeMetadataCommand`).
   `-c` honor the same effective dir.
 - `--no-session`: run without writing a session file (upstream:
   no session persistence at all — no file is created or resumed).
+  Runtime session swaps (`/new`, `/fork`, `/clone`, RPC `new_session`,
+  …) under `--no-session` are refused with a typed error: they write a
+  new session file, which the contract forbids (upstream keeps
+  in-memory sessions file-less across swaps too; pi-rust's swap paths
+  are file-based, so they refuse instead of deriving the new file's dir
+  from the `:memory:` sentinel — whose parent is the process CWD).
 - `-n, --name <name>`: set the session name at start (a
   `session_info` entry; the TUI title bar and the session listing show
-  it).
+  it). An empty/whitespace name is a typed error raised BEFORE the
+  session block — a failed run never leaves a session file behind (it
+  would hijack the next `-c`, which picks the most recent by mtime).
 - `--session-file <path>`: explicit session file location (WP-1001) —
   wins over everything above (it IS the file).
 - `--resume <file|id>`: resume an existing session (a file path, or a
@@ -139,7 +154,10 @@ Conflicts are typed errors: `--session-id` with `--resume`/`--session`/
   `setRuntimeApiKey`): it overrides the `auth.json`/env key at driver
   build and is never written anywhere. Needs a model (the fake driver
   has no key); with provider plugins it is not applied (they own their
-  credentials — a note is logged).
+  credentials — a note is logged). An empty/whitespace key is a typed
+  parse error (it would otherwise reach the provider and fail with a
+  401 at runtime); with the `fake` provider the key is ignored with a
+  logged warning (the fake driver has no key seam).
 - `--thinking <level>`: `off|minimal|low|medium|high|xhigh|max`. Wins
   over a `--models` pattern's `:<level>` and the settings
   `defaultThinkingLevel`; the level is pushed to the provider driver

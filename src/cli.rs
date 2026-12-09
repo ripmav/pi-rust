@@ -480,6 +480,14 @@ pub async fn run() -> Result<i32> {
     {
         bail!("--no-session cannot be combined with --session-file, --session, --continue, --resume, --session-id, or --fork");
     }
+    // E5S12 bug round 1: validate --name HERE, before the session block
+    // below creates anything — an empty/whitespace name used to bail only
+    // after session creation, leaving a stray header-only session file
+    // that the next `-c` would resume (most_recent_for_cwd picks by
+    // mtime). Flags are validated before any resource is created.
+    if name_flag.as_deref().is_some_and(|n| n.trim().is_empty()) {
+        bail!("--name requires a non-empty value");
+    }
     if session_ref.is_some() && continue_flag {
         // Upstream: --session is resolved before --continue (it wins) —
         // say so instead of silently dropping -c.
@@ -927,6 +935,12 @@ pub async fn run() -> Result<i32> {
     // (upstream setRuntimeApiKey): it replaces the stored/env key at driver
     // build and is never written to auth.json. It needs a real model (the
     // fake driver has no api key).
+    // E5S12 bug round 1: an empty/whitespace key used to reach the driver
+    // and fail at runtime with a provider 401 — bail here with the typed
+    // parse error instead (before any session file or driver exists).
+    if api_key_flag.as_deref().is_some_and(|k| k.trim().is_empty()) {
+        bail!("--api-key requires a non-empty value");
+    }
     if api_key_flag.is_some() && model_id.is_none() {
         bail!("--api-key requires a model selected via --provider/--model or --models (the fake driver has no api key)");
     }
@@ -981,6 +995,15 @@ pub async fn run() -> Result<i32> {
         }
     }
     let fake_mode = builtin && provider.is_none();
+    // E5S12 bug round 1: the fake provider has no api-key seam at all
+    // (build_provider_keyed returns no driver for it), so --api-key was
+    // silently ignored — warn like the plugin path does instead of
+    // dropping the key without a word.
+    if api_key_flag.is_some() && fake_mode {
+        crate::corelog::line(
+            "[core] warning: --api-key is ignored for the fake provider (it has no api key)",
+        );
+    }
     // E5S2 + E5S12: the initial thinking level — the CLI --thinking wins,
     // then the --models pattern's :<thinking> level, then the config
     // defaultThinkingLevel; it must reach the driver (built without one) —
@@ -1149,11 +1172,10 @@ pub async fn run() -> Result<i32> {
     });
     // E5S12: -n/--name — the session display name at start (upstream
     // appendSessionInfo right after session creation; the same sanitized
-    // session_info entry the WP4a set-name path writes).
+    // session_info entry the WP4a set-name path writes). The
+    // empty/whitespace validation runs in the flag-conflict block above,
+    // BEFORE the session block — never after a session file exists.
     if let Some(name) = &name_flag {
-        if name.trim().is_empty() {
-            bail!("--name requires a non-empty value");
-        }
         session.set_name(Some(name.clone()));
     }
 
@@ -2760,11 +2782,45 @@ fn resolve_session_ref_partial(
 /// E5S12 (upstream file-processor.ts + initial-message.ts): expand the
 /// `@file` args into the first prompt — text files inline as
 /// `<file name="...">...</file>` blocks (BOM stripped, empty files
-/// skipped, missing files a typed error), images as attachments with a
+/// skipped, missing files a typed error, over-cap files a typed error,
+/// binary files a typed error), images as attachments with a
 /// `<file name="..."></file>` marker — then join
 /// [piped stdin, file text, first message] with no separator (upstream
 /// `parts.join("")`); the remaining messages become their own runs (upstream
 /// runPrintMode sends them in order). `--image` attachments ride along.
+///
+/// E5S12 bug round 1: the inline cap — upstream has no size cap, but
+/// `std::fs::read` buffered the WHOLE file into the prompt string, the
+/// session file and the sidecar (a 50 MB file was fine to buffer, a
+/// multi-GB file OOMs the process). Every `@file` read is capped at
+/// [`MAX_INLINE_FILE_BYTES`] (text AND images) with a typed error above
+/// it; non-image binary content is rejected instead of inlined as lossy
+/// replacement-char garbage. Documented in docs/cli-reference.md.
+const MAX_INLINE_FILE_BYTES: u64 = 1 << 20; // 1 MiB
+
+/// Reads at most `MAX_INLINE_FILE_BYTES + 1` bytes (the +1 detects the
+/// over-cap case WITHOUT buffering the whole file — bounded memory even
+/// if the file grows between open and read) and bails with a typed error
+/// above the cap.
+fn read_file_capped(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("@file: file not found: {}", path.display()))?;
+    let mut buf = Vec::new();
+    f.by_ref()
+        .take(MAX_INLINE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("@file: reading {}", path.display()))?;
+    if buf.len() as u64 > MAX_INLINE_FILE_BYTES {
+        bail!(
+            "@file: {} is larger than the {} KiB inline cap — pass a smaller file",
+            path.display(),
+            MAX_INLINE_FILE_BYTES / 1024
+        );
+    }
+    Ok(buf)
+}
+
 fn build_one_shot_runs(
     messages: &[String],
     file_args: &[String],
@@ -2782,8 +2838,7 @@ fn build_one_shot_runs(
         } else {
             cwd.join(&path)
         };
-        let bytes = std::fs::read(&abs)
-            .with_context(|| format!("@file: file not found: {}", abs.display()))?;
+        let bytes = read_file_capped(&abs)?;
         if bytes.is_empty() {
             continue; // upstream: empty files are skipped
         }
@@ -2793,6 +2848,17 @@ fn build_one_shot_runs(
                 file_text.push_str(&format!("<file name=\"{}\"></file>\n", abs.display()));
             }
             None => {
+                // E5S12 bug round 1: binary content used to be inlined as
+                // lossy replacement-char garbage — reject it with a typed
+                // error instead (NUL-byte heuristic, the same family as
+                // git's binary detection; images are attachments, checked
+                // above, so they are unaffected).
+                if bytes.iter().take(8192).any(|&b| b == 0) {
+                    bail!(
+                        "@file: {} looks like a binary file — only text files and images are inlined",
+                        abs.display()
+                    );
+                }
                 let text = String::from_utf8_lossy(&bytes);
                 let text = text.trim_start_matches('\u{feff}'); // upstream stripBom
                 file_text.push_str(&format!(

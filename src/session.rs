@@ -23,6 +23,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// E5S12 (`--no-session`): the sentinel path of an in-memory session —
+/// no file backs it. The session-swap paths must never derive a new
+/// file's dir from it: `Path::new(":memory:").parent()` is `""` (the
+/// process CWD), which would write `<ts>_<uuid>.jsonl` into the user's
+/// current directory. `Session::is_in_memory` checks it.
+pub const MEMORY_SENTINEL: &str = ":memory:";
+
 pub struct Session {
     /// WP-609: identity fields are lock-protected — the TUI's runtime
     /// resume (`resume_from`) swaps them in place.
@@ -977,7 +984,7 @@ impl Session {
     /// fields live only in memory (the path is the `:memory:` sentinel).
     pub fn in_memory(cwd: &str, id: &str) -> Self {
         let s = Self {
-            path: Mutex::new(PathBuf::from(":memory:")),
+            path: Mutex::new(PathBuf::from(MEMORY_SENTINEL)),
             id: Mutex::new(id.to_string()),
             cwd: Mutex::new(cwd.to_string()),
             parent_session: Mutex::new(None),
@@ -990,6 +997,12 @@ impl Session {
             }),
         };
         s
+    }
+
+    /// True when this session is the `--no-session` in-memory session
+    /// (the [`MEMORY_SENTINEL`] path — no file is ever written for it).
+    pub fn is_in_memory(&self) -> bool {
+        self.path.lock().unwrap().as_path() == Path::new(MEMORY_SENTINEL)
     }
 
     /// Loads an existing session file (v3 header + entries), resuming at the

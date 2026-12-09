@@ -388,6 +388,73 @@ fn e5s12_no_session_leaves_no_file() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Bug round 1 (bug 1): RPC `new_session` under `--no-session` must NOT
+/// write a session file into the process CWD. The in-memory session
+/// carries the `:memory:` sentinel path, whose `parent()` is `""` — the
+/// old code computed `dir=""` and created `<ts>_<uuid>.jsonl` in the
+/// user's current directory, then switched to it (the reviewer's
+/// hand-repro: `--mode rpc --no-session` + `{"type":"new_session"}`).
+/// Now: typed error, no file in the CWD or the agent dir.
+#[test]
+fn e5s12_no_session_new_session_rpc_writes_no_file() {
+    use std::io::{BufRead, Write as _};
+    let tmp = home("rpc-nosession");
+    let cwd = tmp.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let agent = tmp.join("agent");
+    let mut child = Command::new(bin())
+        .args(["--mode", "rpc", "--no-session"])
+        .arg("--agent-dir")
+        .arg(&agent)
+        .current_dir(&cwd)
+        .env("HOME", tmp.join("home"))
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawning pi-rust rpc");
+    let req = r#"{"id":"ns1","type":"new_session"}"#;
+    writeln!(child.stdin.take().unwrap(), "{req}").expect("sending new_session");
+    // Bounded read of stdout until the ns1 response (RPC mode may emit
+    // other events first; EOF or the bound ends the loop).
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut resp = None;
+    for _ in 0..100 {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => panic!("reading rpc stdout: {e}"),
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+            if v.get("id").and_then(Value::as_str) == Some("ns1") && v["type"] == "response" {
+                resp = Some(v);
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let resp = resp.expect("no new_session response on stdout");
+    assert_eq!(resp["success"], false, "typed error expected: {resp}");
+    assert!(
+        resp["error"].as_str().unwrap().contains("in-memory"),
+        "{resp}"
+    );
+    assert!(
+        session_files(&cwd).is_empty(),
+        "the CWD must not gain a session file: {:?}",
+        session_files(&cwd)
+    );
+    assert!(
+        session_files(&agent.join("sessions")).is_empty(),
+        "the agent dir must not gain a session file either"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn e5s12_session_dir_flag_lands_files_there() {
     let tmp = home("sessiondir");
@@ -522,12 +589,24 @@ fn e5s12_name_flag_sets_session_name_at_start() {
 #[test]
 fn e5s12_name_flag_empty_is_rejected() {
     let tmp = home("name-empty");
-    let out = spawn(&tmp.join("agent"), &["-n", "  ", "x"]);
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let agent = tmp.join("agent");
+    // Bug round 1 (bug 2): the empty/whitespace name must fail BEFORE
+    // any session file is created — the old code bailed only after the
+    // session block, leaving a header-only stray that the next `-c`
+    // resumed (most_recent_for_cwd picks by mtime).
+    for name in ["", "  "] {
+        let out = spawn(&agent, &["-n", name, "x"]);
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--name requires a non-empty value"),
+            "-n {name:?}: {stderr}"
+        );
+    }
     assert!(
-        stderr.contains("--name requires a non-empty value"),
-        "{stderr}"
+        session_files(&agent.join("sessions")).is_empty(),
+        "a failed -n run must not leave a session file behind: {:?}",
+        session_files(&agent.join("sessions"))
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -715,6 +794,127 @@ fn e5s12_api_key_overrides_for_run_only() {
         auth_before,
         "auth.json must be unchanged"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Bug round 1 (bug 3a): `--api-key ""` used to be accepted — the driver
+/// was built with the empty key and failed at runtime with a provider
+/// 401 (the reviewer reproduced it against the real endpoint). Now a
+/// typed parse error, before any session file or driver exists. The dead
+/// base URL keeps even a red run off the real network.
+#[test]
+fn e5s12_api_key_empty_is_rejected() {
+    let tmp = home("apikey-empty");
+    let agent = tmp.join("agent");
+    let home_dir = tmp.join("home");
+    let out = Command::new(bin())
+        .args([
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--api-key",
+            "",
+            "hi",
+        ])
+        .arg("--agent-dir")
+        .arg(&agent)
+        .env("HOME", &home_dir)
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:9")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .expect("spawning pi-rust");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--api-key requires a non-empty value"),
+        "{stderr}"
+    );
+    assert!(
+        session_files(&agent.join("sessions")).is_empty(),
+        "the failed run must not create a session file: {:?}",
+        session_files(&agent.join("sessions"))
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Bug round 1 (bug 3b): `--provider fake --model x --api-key k` passed
+/// the model guard, but the fake path builds NO driver — the key was
+/// silently ignored. Now: a logged warning (the run still completes,
+/// like the plugin path's note); documented in docs/cli-reference.md.
+#[test]
+fn e5s12_api_key_with_fake_provider_warns() {
+    let tmp = home("apikey-fake");
+    let agent = tmp.join("agent");
+    let out = spawn(
+        &agent,
+        &[
+            "--provider",
+            "fake",
+            "--model",
+            "fake-model",
+            "--api-key",
+            "k",
+            "hi",
+        ],
+    );
+    assert_ok(&out, "fake + --api-key run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--api-key is ignored for the fake provider"),
+        "{stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("echo: hi"),
+        "the fake run still completes"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Bug round 1 (bug 4): the @file inline cap — a >1 MiB file used to be
+/// fully buffered into the prompt string, the session file and the
+/// sidecar (multi-GB files OOM the process). Now a typed error, and the
+/// runs build BEFORE the session block, so no stray session file.
+#[test]
+fn e5s12_at_file_over_cap_is_typed_error() {
+    let tmp = home("atcap");
+    let big = tmp.join("big.txt");
+    // 1 MiB + 1 byte (the cap is MAX_INLINE_FILE_BYTES = 1 MiB).
+    std::fs::write(&big, vec![b'x'; (1 << 20) + 1]).unwrap();
+    let agent = tmp.join("agent");
+    let arg = format!("@{}", big.display());
+    let out = spawn(&agent, &[arg.as_str(), "hi"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("larger than the 1024 KiB inline cap"),
+        "{stderr}"
+    );
+    assert!(
+        session_files(&agent.join("sessions")).is_empty(),
+        "the failed run must not create a session file: {:?}",
+        session_files(&agent.join("sessions"))
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Bug round 1 (bug 4): binary @file content used to be inlined as lossy
+/// replacement-char garbage (only images were detected). Now a typed
+/// error (the NUL-byte heuristic; images are checked first and stay
+/// attachments — documented in docs/cli-reference.md).
+#[test]
+fn e5s12_at_file_binary_is_typed_error() {
+    let tmp = home("atbin");
+    let blob = tmp.join("blob.bin");
+    std::fs::write(&blob, b"\x00\x01\x02\xfePI-RUST\x00tail").unwrap();
+    let agent = tmp.join("agent");
+    let arg = format!("@{}", blob.display());
+    let out = spawn(&agent, &[arg.as_str(), "hi"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("looks like a binary file"), "{stderr}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
