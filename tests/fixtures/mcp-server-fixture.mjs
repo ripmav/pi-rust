@@ -13,6 +13,11 @@
  * `--spawn-log <path>`: append one line per process start — the e2e counts
  * spawns to pin that a configured server is connected exactly once (E3S3:
  * the core owns the connection; a live sidecar must not double-connect).
+ *
+ * E5S9: the server advertises the `resources` capability (two resources +
+ * one template + `resources/read`) and sends `notifications/message` at the
+ * initialize and tools/call lifecycle points — the core appends them to the
+ * agent dir's mcp.log (upstream extensions/mcp/log.ts).
  */
 import process from "node:process";
 import { appendFileSync } from "node:fs";
@@ -36,6 +41,37 @@ const TOOLS = [
 	},
 ];
 
+// E5S9: the resource surface (two resources + one template; read returns
+// text contents — the fixture has no binary resource to serve).
+const RESOURCES = [
+	{
+		uri: "file://notes/readme.md",
+		name: "readme",
+		title: "Fixture readme",
+		description: "The fixture server's readme",
+		mimeType: "text/markdown",
+		_meta: { "internal": true },
+	},
+	{
+		uri: "file://notes/todo.txt",
+		name: "todo",
+		mimeType: "text/plain",
+	},
+];
+const RESOURCE_TEMPLATES = [
+	{
+		uriTemplate: "file://notes/{path}",
+		name: "note",
+		title: "Fixture note",
+		description: "A fixture note by path",
+		mimeType: "text/plain",
+	},
+];
+const RESOURCE_TEXT = {
+	"file://notes/readme.md": "# Fixture notes\n\nE5S9 resource fixture text.",
+	"file://notes/todo.txt": "- buy milk",
+};
+
 function send(obj) {
 	process.stdout.write(JSON.stringify(obj) + "\n");
 }
@@ -47,11 +83,33 @@ function handleMessage(msg) {
 			id: msg.id,
 			result: {
 				protocolVersion: "2025-03-26",
-				capabilities: { tools: { listChanged: false } },
+				capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
 				serverInfo: { name: "pi-rust-mcp-fixture", version: "1.0.0" },
 				instructions: "Fixture MCP server for pi-rust e2e tests",
 			},
 		});
+		// E5S9: the initialize lifecycle log line (the core appends server
+		// notifications/message lines to the agent dir's mcp.log).
+		send({ jsonrpc: "2.0", method: "notifications/message", params: { level: "info", logger: "fixture", data: "initialized" } });
+		return;
+	}
+	if (msg.method === "resources/list") {
+		send({ jsonrpc: "2.0", id: msg.id, result: { resources: RESOURCES } });
+		return;
+	}
+	if (msg.method === "resources/templates/list") {
+		send({ jsonrpc: "2.0", id: msg.id, result: { resourceTemplates: RESOURCE_TEMPLATES } });
+		return;
+	}
+	if (msg.method === "resources/read") {
+		const uri = msg.params?.uri;
+		const text = RESOURCE_TEXT[uri];
+		if (text === undefined) {
+			send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `Unknown resource: ${uri}` } });
+			return;
+		}
+		send({ jsonrpc: "2.0", id: msg.id, result: { contents: [{ uri, mimeType: "text/plain", text }] } });
+		send({ jsonrpc: "2.0", method: "notifications/message", params: { level: "info", data: `read ${uri}` } });
 		return;
 	}
 	if (msg.method === "notifications/initialized") return; // notification: no response
@@ -76,6 +134,8 @@ function handleMessage(msg) {
 			send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: `Unknown tool: ${name}` } });
 			return;
 		}
+		// E5S9: the tools/call lifecycle log line.
+		send({ jsonrpc: "2.0", method: "notifications/message", params: { level: "info", data: `handled call ${name}` } });
 		calls += 1;
 		if (dieAfterFirstCall && calls >= 1) {
 			// Flush the answer, then die: the client observes the transport drop.

@@ -114,6 +114,14 @@ pub const BUILTIN_SLASH_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ("quit", "Quit pi-rust", None),
     // pi-rust addition (WP-607): runtime theme switch.
     ("theme", "Switch theme", Some("<name>")),
+    // E5S9: upstream registers `/mcp` from the built-in mcp extension
+    // ("Manage MCP servers: sign in, reconnect, enable or disable, and
+    // change exposure"); the v0 slice lists state, tools, and errors only.
+    (
+        "mcp",
+        "Manage MCP servers: list state, tools, and errors",
+        None,
+    ),
 ];
 
 /// The full command list for the menu, in the upstream order: built-ins,
@@ -211,7 +219,11 @@ mod tests {
 
     #[test]
     fn builtin_set_matches_upstream_plus_theme() {
-        assert_eq!(BUILTIN_SLASH_COMMANDS.len(), 25, "24 upstream + theme");
+        assert_eq!(
+            BUILTIN_SLASH_COMMANDS.len(),
+            26,
+            "24 upstream + theme + mcp"
+        );
         for (name, _, _) in BUILTIN_SLASH_COMMANDS {
             assert!(
                 [
@@ -239,7 +251,8 @@ mod tests {
                     "resume",
                     "reload",
                     "quit",
-                    "theme"
+                    "theme",
+                    "mcp"
                 ]
                 .contains(name),
                 "unexpected builtin: {name}"
@@ -263,10 +276,11 @@ mod tests {
         // Builtins first, template after them, extension last.
         assert_eq!(names[0], "settings");
         assert_eq!(names[24], "theme");
-        assert_eq!(names[25], "fix");
-        assert_eq!(names[26], "deploy");
-        assert_eq!(names.len(), 27, "conflicting extension `model` is skipped");
-        assert!(!names.iter().skip(25).any(|n| *n == "model"));
+        assert_eq!(names[25], "mcp");
+        assert_eq!(names[26], "fix");
+        assert_eq!(names[27], "deploy");
+        assert_eq!(names.len(), 28, "conflicting extension `model` is skipped");
+        assert!(!names.iter().skip(26).any(|n| *n == "model"));
     }
 
     #[test]

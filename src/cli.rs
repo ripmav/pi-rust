@@ -235,6 +235,13 @@ subcommands:
   auth print-bearer-token [--provider|--model] [--min-expiry <duration>]
                             print a resolved OAuth bearer token (v0: no refresh)
   ext new <name>            scaffold a new Rust extension into <name>/ (--dir, --pi-ext; see docs/ext-authoring.md)
+  mcp add <name> [--] <command...>
+                            add an MCP server to the agent-dir mcp.json (--url <url> for HTTP;
+                            --env/--cwd/--exposure/--description; pi mcp --help for all)
+  mcp remove <name>         remove an MCP server from mcp.json
+  mcp list                  show configured MCP servers + live state (exit 1 on failure)
+  mcp login <name>          typed rejection: OAuth sign-in ships with E3S6 (D17 backlog)
+  mcp logout <name>         typed rejection: OAuth sign-out ships with E3S6 (D17 backlog)
 
 env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_OFFLINE (offline mode marker), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
@@ -308,6 +315,13 @@ pub async fn run() -> Result<i32> {
     // (a standalone bridge-v6-speaking crate + pi-ext.toml + harness).
     if args.first().map(String::as_str) == Some("ext") {
         return crate::ext_new::run(&args[1..]);
+    }
+    // E5S9: `pi mcp add/remove/list[/login/logout]` — manage the agent-dir
+    // mcp.json without a session (upstream extensions/mcp/cli.ts; OAuth
+    // login/logout are typed rejections naming the E3S6 backlog).
+    if args.first().map(String::as_str) == Some("mcp") {
+        let cwd = std::env::current_dir().context("cwd")?;
+        return crate::mcp_cli::run(&args[1..], &cwd, None).await;
     }
     let mut ext_dirs: Vec<String> = Vec::new();
     let mut agent_dir: Option<PathBuf> = None;
@@ -1074,6 +1088,11 @@ pub async fn run() -> Result<i32> {
         crate::corelog::line(&format!("[core] {w}"));
     }
     let mcp_host = Arc::new(mcp_host);
+    // E5S9: server log messages (`notifications/message`) land in the agent
+    // dir's mcp.log (upstream mcp.md; extensions/mcp/log.ts).
+    if !no_mcp {
+        crate::mcp::set_log_file(agent_dir.join("mcp.log"));
+    }
     // The `mcp_servers_change` payload for the sidecar comes from the host
     // itself at fire time (`mcp_host.server_entries()`) — so it carries the
     // core's FULL set: the configured servers PLUS any extension-registered
@@ -2389,6 +2408,7 @@ pub async fn run() -> Result<i32> {
                 let c_import = ctx.clone();
                 let c_share = ctx.clone();
                 let c_bug = ctx.clone();
+                let c_mcp = ctx.mcp.clone();
                 crate::tui::SessionCmds {
                     new: Box::new(move || crate::agent::session_new_apply(&c_new)),
                     name: Box::new(move |args: &str| -> (String, Option<String>) {
@@ -2480,6 +2500,7 @@ pub async fn run() -> Result<i32> {
                             path.display()
                         ))
                     }),
+                    mcp_status: Box::new(move || c_mcp.status_lines().join("\n")),
                 }
             },
         )
