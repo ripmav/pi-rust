@@ -20,7 +20,7 @@
 | P1-1 Tools 4/8 + Tool-Selection | E5S4 | ✅ done | #220 |
 | P1-2 In-Session-Verwaltung + Output | E5S5 | ✅ **done** (alle Slices: `/compact`, `/new`, `/tree`+double-Esc, `/fork`, `/clone`, `/name`, `/session`-Stats, `/import`, `/export` (HTML/JSONL), `/share` + `/bug` (lokal — hosted-Upload dokumentierte v0-Lücke), RPC-Session-Commands inkl. `export_html`/`export_jsonl`/`import_session`/`share_session`/`bug_report`) | #226, WP4b |
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
-| P1-4 CLI-Fläche dünn | E5S12 | ❌ nicht angefangen | — |
+| P1-4 CLI-Fläche dünn | E5S12 | ✅ done (WP5a #237 + WP5b #239) | #237, #239 |
 | P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ❌ nicht angefangen | — |
 | P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | ❌ nicht angefangen | — |
 | P1-7 RPC 1/33, kein SDK | E5S3 + E5S14 | ❌ nicht angefangen | — |
@@ -270,18 +270,32 @@ Plugin-Namen `xai`/`meta`/`github-copilot`).
 
 ---
 
-## Nicht angefangen (9) — Code-geprüft
+## Nicht angefangen (8) — Code-geprüft
 
-### P1-4 — Model/Provider-CLI-Fläche dünn (E5S12, backlog)
+### P1-4 — Model/Provider-CLI-Fläche dünn (E5S12) — ✅ DONE (2026-12-09)
 
-Fehlt komplett (verifiziert: `docs/cli-reference.md`, `src/cli.rs`):
-positional prompt / `@file` / piped stdin; `-c/--continue`, `--session`,
-`--session-id`, `--session-dir`, `--no-session`, `-n/--name`; `--api-key`,
-`--models`/`--list-models`, `--thinking`, `--export`;
-`--system-prompt`/`--append-system-prompt`, `-e/-ne`, `--no-mcp`, `--skill`,
-Theme-Flags, `--verbose`, `--offline`; Mode-Auto-Selektion (non-TTY ⇒ print);
-`auth logout/check/print-api-key/print-bearer-token`. Subcommands: nur
-`auth login` + `ext new`.
+Geliefert in zwei gestapelten PRs (Upstream-cli.md-Parität, Flags/Aliases
+exakt; `docs/cli-reference.md` diff-getestet):
+
+- **WP5a (#237, `461fb24`):** One-Shot-Matrix (positional / `@file` /
+  piped stdin — gleicher Transcript), `-c/--continue`, `--session`,
+  `--session-id`, `--session-dir` (CLI > Env > Settings), `--no-session`,
+  `-n/--name`, `--fork`+`--session-id`, `--api-key` (run-only, auth.json
+  unverändert), `--thinking`, `--models`/`--list-models`, Mode-Auto-
+  Selektion (non-TTY ⇒ print, Upstream-`resolveAppMode` exakt).
+- **WP5b (#239, `fd89df6`):** `--system-prompt`/`--append-system-prompt`
+  (Text+Datei), `-e/-ne`, `--no-mcp`, `--skill/-ns`,
+  `--prompt-template/-np`, Theme-Flags, `-nc`, `--verbose`, `--offline`
+  (lokaler Snapshot, `PI_OFFLINE`-Äquivalent), `--export` (reuset den
+  E5S5-Export), `auth logout/check/print-api-key/print-bearer-token`
+  (Upstream-Exit-Codes 0/1/2 + Output-Shapes).
+- Review-Nachweis: beide Zyklen completeness+bug complete/clean
+  (WP5a: 1 Completeness-Gap, 4 Bugs; WP5b: 3 Completeness-Gaps, 2 Bugs +
+  2 Regressionen — alle gefixt, Re-Reviews clean). CI grün alle 3 OSes.
+- Dokumentierte v0-Subsets: Theme-Applikation TUI-only, `--tui-mode
+  regular`, `builtin:<name>`, Bearer-Refresh, fuzzies Auth-Matching.
+- Vorbestehend, separat follow-up (nicht in diesem Slice): explizites
+  `-p` auf einem TTY öffnet weiterhin das TUI statt print.
 
 ### P1-5 — MCP-Rest: Management, OAuth, Resources (E5S9, backlog)
 
