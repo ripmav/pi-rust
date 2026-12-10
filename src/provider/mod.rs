@@ -5,6 +5,7 @@
 pub mod anthropic;
 pub mod bedrock;
 pub mod google;
+pub mod llama;
 pub mod mistral;
 pub mod openai;
 pub mod plugin;
@@ -398,6 +399,7 @@ pub fn is_builtin_provider(name: &str) -> bool {
             | "google"
             | "google-vertex"
             | "kimi-coding"
+            | "llama"
             | "minimax"
             | "minimax-cn"
             | "mistral"
@@ -413,6 +415,27 @@ pub fn build_provider(
     agent_dir: &std::path::Path,
 ) -> Result<Option<ProviderDriver>> {
     build_provider_keyed(name, model, agent_dir, None)
+}
+
+/// Runs a future on a dedicated worker thread with a current-thread runtime
+/// (the sync `build_provider` entry points may run inside a tokio context —
+/// the same pattern as the kimi-coding oauth refresh worker, src/oauth.rs).
+pub(crate) fn block_on_worker<T>(fut: impl Future<Output = T> + Send + 'static) -> T
+where
+    T: Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("provider-build".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime for the provider build");
+            rt.block_on(fut)
+        })
+        .expect("spawning the provider worker")
+        .join()
+        .expect("the provider worker panicked")
 }
 
 /// E5S12: `--api-key` — the non-persistent API-key override (upstream
@@ -663,7 +686,21 @@ pub fn build_provider_keyed(
 		p if not_supported_v0(p).is_some() => {
 			anyhow::bail!("provider {p} is not supported in v0 (upstream wire API: {})", not_supported_v0(p).unwrap())
 		}
-		other => anyhow::bail!("unknown provider {other} (supported: fake, anthropic, google, google-vertex, azure, cloudflare-workers-ai, cloudflare-ai-gateway, amazon-bedrock, kimi-coding, openai, groq, cerebras, deepseek, together, huggingface, openrouter, ant-ling, baseten, moonshotai, moonshotai-cn, nvidia, qwen-token-plan, qwen-token-plan-cn, qwen-token-plan-individual, qwen-token-plan-individual-cn, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zai-coding-cn, minimax, minimax-cn, fireworks, opencode, opencode-go, vercel-ai-gateway, mistral, typesafe, openai-codex)"),
+		// E5S16 (ADR 0007): the core-native llama.cpp provider — the model
+		// resolves against the local router's catalog (LLAMA_BASE_URL); the
+		// wire is OpenAI chat/completions, so the driver is the built-in
+		// OpenAiDriver at `{server}/v1` (upstream provider.ts). The sync
+		// entry point runs the async catalog resolution on a worker thread
+		// (the oauth.rs block_on pattern — the caller may be in a tokio
+		// context).
+		"llama" => {
+			let model = model.context(
+				"--provider llama requires --model <id> (a llama.cpp server catalog model, or a Hugging Face GGUF repo org/repo[:QUANT] to download)",
+			)?;
+			crate::provider::llama::build_llama_provider(model, agent_dir, api_key_override)
+				.map(Some)
+		}
+		other => anyhow::bail!("unknown provider {other} (supported: fake, anthropic, google, google-vertex, azure, cloudflare-workers-ai, cloudflare-ai-gateway, amazon-bedrock, kimi-coding, llama, openai, groq, cerebras, deepseek, together, huggingface, openrouter, ant-ling, baseten, moonshotai, moonshotai-cn, nvidia, qwen-token-plan, qwen-token-plan-cn, qwen-token-plan-individual, qwen-token-plan-individual-cn, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zai-coding-cn, minimax, minimax-cn, fireworks, opencode, opencode-go, vercel-ai-gateway, mistral, typesafe, openai-codex)"),
 	}
 }
 
