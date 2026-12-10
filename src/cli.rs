@@ -1766,6 +1766,7 @@ pub async fn run() -> Result<i32> {
         // `~`-expanded) for the bash tool.
         compaction_settings: agent_config.compaction.clone(),
         shell_path: crate::config::expand_tilde(agent_config.shell_path.as_deref()),
+        codemode_settings: agent_config.codemode.clone(),
         active_tools: Mutex::new(None),
         // E5S12 slice B: the CLI prompt/context overrides (run_prompt_parts
         // resolves them per run — the same seam as the SYSTEM.md discovery

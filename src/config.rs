@@ -28,6 +28,20 @@ pub struct CompactionSettings {
     pub keep_recent_tokens: Option<u64>,
 }
 
+/// Settings `codemode` (E5S17, upstream codemode settings): all fields
+/// optional; the defaults are the upstream `SETTINGS_DEFAULTS.codemode`
+/// (mode `on`, inlineBudget unset → the default budget).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodemodeSettings {
+    /// `mode` — `on` (default) | `only`: how the tool presents the loadout
+    /// while it is active.
+    pub mode: Option<String>,
+    /// `inlineBudget` — the estimated-token budget for the tool declarations
+    /// in the codemode description.
+    pub inline_budget: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
@@ -63,6 +77,9 @@ pub struct AgentConfig {
     /// Settings `hideThinkingBlock` (E5S21: the TUI starts with thinking
     /// blocks collapsed; upstream default false).
     pub hide_thinking_block: Option<bool>,
+    /// Settings `codemode` (E5S17: the mode/inlineBudget of the core-native
+    /// codemode built-in).
+    pub codemode: Option<CodemodeSettings>,
 }
 
 /// The top-level settings keys pi-rust consumes (the unknown-key
@@ -78,6 +95,7 @@ const KNOWN_SETTINGS_KEYS: &[&str] = &[
     "compaction",
     "shellPath",
     "hideThinkingBlock",
+    "codemode",
 ];
 
 /// E5S21: leading `~` / `~/` expansion against $HOME (upstream
@@ -309,7 +327,23 @@ pub fn merge_project_settings(
         compaction: merge_compaction(parsed.compaction, cfg.compaction),
         shell_path: parsed.shell_path.or(cfg.shell_path),
         hide_thinking_block: parsed.hide_thinking_block.or(cfg.hide_thinking_block),
+        codemode: merge_codemode(parsed.codemode, cfg.codemode),
     })
+}
+
+/// Per-field merge for the nested `codemode` setting (None field = keep the
+/// other side's value), like `compaction`.
+fn merge_codemode(
+    project: Option<CodemodeSettings>,
+    global: Option<CodemodeSettings>,
+) -> Option<CodemodeSettings> {
+    match (project, global) {
+        (Some(p), Some(g)) => Some(CodemodeSettings {
+            mode: p.mode.or(g.mode),
+            inline_budget: p.inline_budget.or(g.inline_budget),
+        }),
+        (p, g) => p.or(g),
+    }
 }
 
 /// Per-field merge for the nested `compaction` setting (None field =

@@ -163,6 +163,8 @@ pub fn load(agent_dir: &Path) -> std::result::Result<ModelsJson, ModelsJsonError
                 // fields still gets them (compaction settings rely on a
                 // Some contextWindow).
                 context_window: m.context_window.or(Some(128_000)),
+                // models.json extras are chat models (ModelRaw has no type).
+                model_type: Some("chat".to_string()),
                 max_tokens: m.max_tokens.or(Some(16_384)),
                 thinking_level_map: None,
             })

@@ -309,7 +309,7 @@ pub struct ExecResult {
 }
 
 impl ExecResult {
-    fn text(t: String) -> Self {
+    pub(crate) fn text(t: String) -> Self {
         Self {
             content: json!([{"type":"text","text":t}]),
             details: json!({}),
@@ -317,7 +317,7 @@ impl ExecResult {
             terminate: false,
         }
     }
-    fn err(t: String) -> Self {
+    pub(crate) fn err(t: String) -> Self {
         let mut r = Self::text(t);
         r.is_error = true;
         r
@@ -873,7 +873,7 @@ fn truncate_line_chars(line: &str, max: usize) -> (String, bool) {
 
 /// Inverse of `b64` (rg's `--json` emits non-UTF-8 path/line data as
 /// base64 `bytes`). Standard alphabet, `=` padding, no line breaks.
-fn b64_decode(s: &str) -> Vec<u8> {
+pub(crate) fn b64_decode(s: &str) -> Vec<u8> {
     fn val(c: u8) -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),

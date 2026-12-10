@@ -25,6 +25,14 @@ futures-util = "0.3"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 libloading = "0.9"
+# E5S17 (ADR 0007 / D22): the core-native `codemode` built-in embeds QuickJS
+# natively through rquickjs — the upstream sandbox runs real JavaScript in a
+# QuickJS VM; a pure-Rust reimplementation of the script language is not
+# feasible, so the port embeds the engine (the prelude stays JS, injected into
+# the embedded runtime; the host side — tool bridge, models.*, store/load,
+# renderer, settings — is Rust). 0.15.0 is the latest stable release and pins
+# the bundled QuickJS version. The ONLY new dependency this wave may add.
+rquickjs = "0.15.0"
 # The core-extension ABI (WP-1210, ADR 0006): the host-side core-ext loader
 # (dlopen, manifest verification, the vtable trampolines) lives in pi-ext —
 # one FFI boundary owner.

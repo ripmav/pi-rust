@@ -232,6 +232,9 @@ pub struct Core {
     /// E5S21: the settings `shellPath` (already `~`-expanded) for the bash
     /// tool.
     pub shell_path: Option<String>,
+    /// E5S17: the settings `codemode` (mode/inlineBudget) — the inlineBudget
+    /// limits the codemode description's tool declarations (`merged_tool_defs`).
+    pub codemode_settings: Option<crate::config::CodemodeSettings>,
     /// WP-1216: the core extension's active tool override (the
     /// `set_active_tools` v1 slot, now honored): `Some(names)` = filter
     /// the merged tool definitions by these names (`merged_tool_defs`);
@@ -938,6 +941,20 @@ async fn run_tool(
     // the built-in is replaceable).
     if !ext_hit && name == crate::tool_search::TOOL_SEARCH_TOOL_NAME {
         return Ok(core_tool_search_call(ctx, input).await);
+    }
+    // E5S17: the core-native `codemode` (upstream `extensions/codemode`) —
+    // runs a JavaScript script in an embedded QuickJS sandbox (rquickjs,
+    // ADR 0007/D22). The script calls other tools through the SAME pipeline
+    // (nested calls: validation, tool_call/tool_result hooks, permission
+    // checks); an extension tool of the same name still wins (upstream: the
+    // built-in is replaceable). A script failure is an error tool result that
+    // keeps its partial output — never a model-script abort.
+    if !ext_hit && name == crate::codemode::CODEMODE_TOOL_NAME {
+        // Boxed: codemode's nested calls re-enter `execute_tool_call` →
+        // `run_tool`, so the async future is a type-level cycle (a script
+        // never calls codemode itself — it is filtered from the callable set —
+        // but the compiler needs the indirection).
+        return Ok(Box::pin(crate::codemode::execute::execute(ctx, call_id, input)).await);
     }
     // WP-702: MCP tool names (upstream `mcp__<server>__<tool>` scheme and the
     // resource tools) are bridge-routable even when the server never connected
@@ -3162,7 +3179,7 @@ async fn run_compaction(
 /// Model tool set: built-ins merged with `ready.tools` via the upstream
 /// precedence (extension tools shadow built-ins by name). Degraded: extension
 /// tools are dropped from the set.
-fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
+pub(crate) fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // E3S3: the core's `direct`-exposure MCP tools join the model's set
     // (upstream naming/schemas); sidecar extension tools still shadow on a
     // name collision (upstream override semantics).
@@ -3198,6 +3215,21 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
             })
             .collect()
     };
+    // E5S17: the core-native `codemode` (upstream: the built-in extension,
+    // registered INACTIVE — model-only, `defaultActive: false`). It joins the
+    // registry universe here and is declared only when the startup selection
+    // or the active-set override names it (the filter below / `filter_active_
+    // tool_defs`). Its description lists the callable tools (this set — which
+    // does not yet include codemode); `codemode.inlineBudget` caps the tool
+    // sections (estimated tokens, chars/4).
+    let inline_budget = ctx
+        .codemode_settings
+        .as_ref()
+        .and_then(|c| c.inline_budget)
+        .map(|b| b as usize);
+    let codemode_desc = crate::codemode::description(&defs, true, inline_budget);
+    let mut defs = defs;
+    defs.push(crate::codemode::definition(&codemode_desc));
     // WP-1216: the core extension's active tool override (the
     // `set_active_tools` v1 slot) — the model's declarations are filtered
     // by the set (upstream `getActiveTools` semantics: the active set
@@ -3211,7 +3243,12 @@ fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
             .filter(|t| {
                 let n = t.get("name").and_then(Value::as_str);
                 n.is_some_and(|n| {
-                    if tools::is_builtin(n) {
+                    if n == crate::codemode::CODEMODE_TOOL_NAME {
+                        // Upstream: registered inactive; declared only when
+                        // the selection names it (`--tools codemode` /
+                        // `defaultTools`).
+                        sel.builtins.iter().any(|b| b == n)
+                    } else if tools::is_builtin(n) {
                         sel.builtins.iter().any(|b| b == n)
                     } else if mcp_names.contains(n) {
                         sel.mcp_active(n)
@@ -4627,6 +4664,7 @@ mod wp1216_session_reset_tests {
             compact_override: None,
             compaction_settings: None,
             shell_path: None,
+            codemode_settings: None,
             active_tools: Mutex::new(None),
             system_prompt_override: None,
             append_system_prompt: Vec::new(),
