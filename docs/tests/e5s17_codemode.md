@@ -1,7 +1,6 @@
 # E5S17 codemode core-native (WP9)
 
-Test files: `tests/e5s17_codemode.rs` (e2e) + `src/codemode/mod.rs` `mod tests` (unit)
-Issue: E5S17 (`docs/epics.md` — the codemode built-in becomes core-native; ADR 0007 / D22)
+Test files: `tests/e5s17_codemode.rs` (e2e) + `src/codemode/mod.rs` / `src/codemode/execute.rs` `mod tests` (unit)
 
 The e2e runs on the e5s15 Rust-only harness (a packed `core-ext/` + a fake
 `node` that marks a spawn): every run asserts the sidecar-skip report and
@@ -25,6 +24,12 @@ QuickJS sandbox (`rquickjs`), so a Node-free run is the acceptance.
 | T-13 | unit: `// @options:` parsing                           | plain source; source with a leading `// @options: {…}` line                                             | no options → `None`; the options line parses `max_output_tokens`/`timeout_ms` and is stripped from the code                                   | `codemode::tests::parse_source_plain` / `parse_source_options_first_line` |
 | T-14 | unit: `// @options:` validation                        | non-JSON options; out-of-range `timeout_ms`/`max_output_tokens`; unknown keys                            | each is a typed error naming the field (upstream `parseCodemodeOptions` rejects)                                                                | `codemode::tests::parse_source_rejects`            |
 | T-15 | unit: description + inline budget                      | `description(&tools, true, Some(budget))`                                                               | the tool sections list the callable tools within the estimated-token budget; over-budget tools are dropped (`(N tools not listed)`)            | `codemode::tests::description_lists_tools_and_budget` |
+| T-16 | e2e: `tools.bash` resolves to the structured object   | script `await tools.bash({command:"echo hi"})` + a `tools.read` control                                | bash resolves to an object `output:"hi\n"`, `truncated:false`, `exit_code:0`, `wall_time_seconds` a number (the WP-802 `details`, gated on the `outputSchema`); `read` (no outputSchema) still resolves to its text | `e5s17_bash_resolves_to_structured_content`        |
+| T-17 | unit: declared tool resolves `structuredContent`      | a result carrying `structuredContent`, with and without `isError`                                      | the script value is the structured content — also on error results (upstream `toScriptValue`)                                                | `codemode::execute::tests::declared_tool_resolves_structured_content` |
+| T-18 | unit: declared tool resolves `details` (WP-802)       | a bash-shaped result whose structured content lives in `details`, ok and non-zero exit                 | the script value is the details object (`output`/`truncated`/`exit_code`/`wall_time_seconds`) — a non-zero exit still resolves               | `codemode::execute::tests::declared_tool_resolves_details_when_no_structured_content` |
+| T-19 | unit: the `outputSchema` gate                         | an UNdeclared tool whose result carries `structuredContent`, plus an undeclared error                  | no outputSchema → the result is the text (structuredContent ignored); an undeclared error rejects with its text                              | `codemode::execute::tests::undeclared_tool_ignores_structured_content` |
+| T-20 | unit: details without schema fields stay an error     | a bash timeout: `details` carry only the pi truncation keys, `isError`                                 | no `outputSchema` field in the details → the call rejects with the error text (upstream: no structuredContent, so it rejects)                | `codemode::execute::tests::details_without_schema_fields_stay_an_error` |
+| T-21 | unit: the default inline budget is 3000               | `description(&tools, false, None)` over 40 oversized tool sections                                     | unset applies the upstream default (`SETTINGS_DEFAULTS.codemode.inlineBudget` = 3000, not "list all"): over-budget sections drop and unset == explicit 3000 | `codemode::tests::description_default_budget_is_upstream_3000` |
 
 ## Notes
 
@@ -39,5 +44,6 @@ QuickJS sandbox (`rquickjs`), so a Node-free run is the acceptance.
 - `codemode.mode` (the `on`/`only` loadout presentation) and the
   `codemode.inlineBudget` setting are wired (config → `Core` →
   `merged_tool_defs`); the `inlineBudget` caps the description's tool
-  sections (T-15). The `mode` loadout hiding of direct tool declarations is
+  sections (T-15) and unset applies the upstream default of 3000
+  estimated tokens (T-21). The `mode` loadout hiding of direct tool declarations is
   not fully ported (the description lists the callable tools regardless).

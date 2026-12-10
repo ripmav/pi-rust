@@ -368,6 +368,46 @@ fn e5s17_reference_scripts_run_node_free() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+// ---------------------------------------------------------------------------
+// Completeness round 1 (gap 1): a tool that declares an `outputSchema`
+// resolves to its structured content — `tools.bash` resolves to the upstream
+// object (output/truncated/exit_code/wall_time_seconds), not the model-facing
+// text (upstream bash.ts `outputSchema: bashOutputSchema`; the pi-rust
+// structured content lives in the result `details`, WP-802). A tool WITHOUT
+// an outputSchema still resolves to its text — the gate.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e5s17_bash_resolves_to_structured_content() {
+    let tmp = tmp_dir("bash-structured");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    std::fs::write(tmp.join("note.txt"), "plain").unwrap();
+    let code = r#"
+        const r = await tools.bash({ command: "echo hi" });
+        if (typeof r !== "object" || r === null) {
+            throw new Error("bash resolved to " + typeof r + ": " + r);
+        }
+        if (r.output !== "hi\n" || r.truncated !== false || r.exit_code !== 0
+                || typeof r.wall_time_seconds !== "number") {
+            throw new Error("unexpected bash result: " + JSON.stringify(r));
+        }
+        // The gate: `read` declares no outputSchema, so it resolves to text.
+        const c = await tools.read({ path: "note.txt" });
+        if (typeof c !== "string" || c !== "plain") {
+            throw new Error("read resolved to " + typeof c + ": " + JSON.stringify(c));
+        }
+        return "bash-structured ok";
+    "#;
+    let m = run_codemode(&tmp, &core_ext, &fake_node, code);
+    let text = result_text(&m);
+    assert!(
+        text.contains("Script completed") && text.contains("bash-structured ok"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// The image() script: the image is saved to a temp file with its label (the
 /// path is the only nondeterministic part) and the image block reaches the
 /// result.

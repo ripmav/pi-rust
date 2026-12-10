@@ -24,6 +24,11 @@ pub const CODEMODE_TOOL_NAME: &str = "codemode";
 pub const CODEMODE_STORE_ENTRY_TYPE: &str = "codemode-store";
 /// Upstream `CODEMODE_DOCS_PATH` (`join(getDocsPath(), "codemode.md")`).
 pub const CODEMODE_DOCS_PATH: &str = "docs/codemode.md";
+/// Upstream `DEFAULT_CODEMODE_INLINE_BUDGET` =
+/// `SETTINGS_DEFAULTS.codemode.inlineBudget` (settings-defaults.ts): the tool
+/// declarations share a budget of 3000 estimated tokens — the budget is always
+/// applied, unset setting included.
+pub const DEFAULT_INLINE_BUDGET: usize = 3000;
 
 /// Upstream `codemodeSchema`: the only input is the raw JavaScript `code`.
 pub fn definition(description: &str) -> Value {
@@ -255,7 +260,10 @@ fn tool_section(tool: &Value) -> Option<String> {
 
 /// Upstream `createCodemodeDescription` (lean): the intro, the globals, and one
 /// section per listed tool. `inline_budget` (estimated tokens) drops the tool
-/// sections that do not fit (like upstream's deferred tools); `None` lists all.
+/// sections that do not fit (like upstream's deferred tools); `None` applies
+/// [`DEFAULT_INLINE_BUDGET`] — upstream always applies a budget
+/// (`getInlineBudget() ?? DEFAULT_CODEMODE_INLINE_BUDGET`), unset is not
+/// "list all".
 ///
 /// pi-rust lists the model's callable tools (the merged declarations minus
 /// codemode itself); the upstream namespace grouping rides the tool order (the
@@ -278,24 +286,20 @@ pub fn description(tools: &[Value], models: bool, inline_budget: Option<usize>) 
         })
         .collect();
     // Budget selection: keep sections (in order) while they fit; the rest are
-    // "not listed". (Upstream's round-robin namespace grouping needs a
-    // per-tool namespace map the core does not carry for built-ins.)
+    // "not listed". Unset → [`DEFAULT_INLINE_BUDGET`] (upstream always applies
+    // a budget). (Upstream's round-robin namespace grouping needs a per-tool
+    // namespace map the core does not carry for built-ins.)
     let mut shown: Vec<String> = Vec::new();
     let mut dropped = 0;
-    match inline_budget {
-        Some(budget) => {
-            let mut remaining = budget;
-            for (section, cost) in &entries {
-                let cost: usize = cost.parse().unwrap_or(0);
-                if cost <= remaining {
-                    shown.push(section.clone());
-                    remaining -= cost;
-                } else {
-                    dropped += 1;
-                }
-            }
+    let mut remaining = inline_budget.unwrap_or(DEFAULT_INLINE_BUDGET);
+    for (section, cost) in &entries {
+        let cost: usize = cost.parse().unwrap_or(0);
+        if cost <= remaining {
+            shown.push(section.clone());
+            remaining -= cost;
+        } else {
+            dropped += 1;
         }
-        None => shown = entries.iter().map(|(s, _)| s.clone()).collect(),
     }
     let mut tool_sections = vec!["Nested tools:".to_string()];
     if dropped > 0 {
@@ -367,5 +371,32 @@ mod tests {
         let d0 = description(&tools, false, Some(0));
         assert!(d0.contains("tools not listed"));
         assert!(!d0.contains("### `read`"));
+    }
+
+    #[test]
+    fn description_default_budget_is_upstream_3000() {
+        // Gap 2: unset inlineBudget applies the upstream default
+        // (SETTINGS_DEFAULTS.codemode.inlineBudget = 3000), not "list all".
+        let tools: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({
+                    "name": format!("tool_{i}"),
+                    "description": "d".repeat(4000),
+                    "parameters": {"type": "object"}
+                })
+            })
+            .collect();
+        let d_default = description(&tools, false, None);
+        assert!(
+            d_default.contains("tools not listed"),
+            "the unset budget must drop the sections that do not fit"
+        );
+        // Unset behaves exactly like an explicit 3000-token budget.
+        assert_eq!(
+            d_default,
+            description(&tools, false, Some(DEFAULT_INLINE_BUDGET))
+        );
+        // The default constant matches the upstream settings default.
+        assert_eq!(DEFAULT_INLINE_BUDGET, 3000);
     }
 }

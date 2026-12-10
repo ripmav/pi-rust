@@ -56,7 +56,18 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
 
     let timeout_ms = parsed.timeout_ms;
     let max_output_tokens = parsed.max_output_tokens;
-    let tools_json = callable_tools_json(ctx);
+    let defs = merged_tool_defs(ctx);
+    let tools_json = callable_tools_json(&defs);
+    // E5S17 gap 1: the tools that declare an `outputSchema` (upstream
+    // `tool.outputSchema`) — the bridge resolves their structured content,
+    // not their text.
+    let output_schemas: HashMap<String, Value> = defs
+        .iter()
+        .filter_map(|t| {
+            let name = t.get("name").and_then(Value::as_str)?;
+            Some((name.to_string(), t.get("outputSchema").cloned()?))
+        })
+        .collect();
     let globals = models_globals();
     let store = load_store(ctx);
     let spec = ScriptSpec {
@@ -97,7 +108,8 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
         };
         match msg {
             Some(DriverMsg::Call(call)) => {
-                let (ok, payload) = dispatch(ctx, tool_call_id, &call, &mut seq).await;
+                let (ok, payload) =
+                    dispatch(ctx, tool_call_id, &call, &mut seq, &output_schemas).await;
                 let _ = res_tx.send(HostSettle { ok, payload });
             }
             None => break,
@@ -138,9 +150,8 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
 /// (upstream `getCodemodeCallableTools`). The prelude exposes each as
 /// `tools.<jsName>`; a call routes through `execute_tool_call` (the full
 /// pipeline), so built-in, MCP, and extension tools all work.
-fn callable_tools_json(ctx: &Core) -> Vec<Value> {
-    merged_tool_defs(ctx)
-        .iter()
+fn callable_tools_json(defs: &[Value]) -> Vec<Value> {
+    defs.iter()
         .filter(|t| t.get("name").and_then(Value::as_str) != Some(super::CODEMODE_TOOL_NAME))
         .filter_map(|t| {
             let name = t.get("name").and_then(Value::as_str)?;
@@ -177,6 +188,7 @@ async fn dispatch(
     tool_call_id: &str,
     call: &HostCall,
     seq: &mut i64,
+    output_schemas: &HashMap<String, Value>,
 ) -> (bool, Option<String>) {
     if call.target == "global" {
         return models_call(ctx, call);
@@ -191,18 +203,36 @@ async fn dispatch(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_else(|| json!({}));
     match execute_tool_call(ctx, &nested_id, &call.name, &input, false).await {
-        Ok((trm, _)) => tool_result_to_script(&call.name, &trm),
+        Ok((trm, _)) => tool_result_to_script(&call.name, &trm, output_schemas.get(&call.name)),
         Err(msg) => (false, Some(msg)),
     }
 }
 
-/// Upstream `toScriptValue`: a tool that resolves to structured content (it
-/// declares an `outputSchema`) gives the script that content — also for error
-/// results that carry one; any other tool gives its text; a failure rejects
-/// with the tool's error text.
-fn tool_result_to_script(name: &str, trm: &Value) -> (bool, Option<String>) {
-    if let Some(sc) = trm.get("structuredContent").filter(|v| !v.is_null()) {
-        return (true, Some(sc.to_string()));
+/// Upstream `toScriptValue`: a tool that declares an `outputSchema` resolves
+/// its structured content — also for error results that carry one; any other
+/// tool resolves its text; a failure rejects with the tool's error text.
+///
+/// pi-rust (WP-802): the bash structured content is stored in the result
+/// `details` (the upstream `structuredContent` keys plus the pi truncation
+/// keys), so a declared tool whose result carries no top-level
+/// `structuredContent` resolves its `details` — when they hold at least one
+/// field its `outputSchema` declares (the bash timeout details carry only the
+/// pi truncation keys; those stay an error result, like upstream).
+fn tool_result_to_script(
+    name: &str,
+    trm: &Value,
+    output_schema: Option<&Value>,
+) -> (bool, Option<String>) {
+    if output_schema.is_some() {
+        if let Some(sc) = trm.get("structuredContent").filter(|v| !v.is_null()) {
+            return (true, Some(sc.to_string()));
+        }
+        if let Some(det) = trm
+            .get("details")
+            .filter(|d| details_are_structured(d, output_schema))
+        {
+            return (true, Some(det.to_string()));
+        }
     }
     let text = text_of_content(trm.get("content"));
     let is_error = trm.get("isError").and_then(Value::as_bool).unwrap_or(false);
@@ -232,6 +262,20 @@ fn text_of_content(content: Option<&Value>) -> String {
                 .join("\n")
         })
         .unwrap_or_default()
+}
+
+/// The result `details` stand in for the tool's `structuredContent` (WP-802):
+/// a non-empty object holding at least one field the `outputSchema` declares.
+fn details_are_structured(details: &Value, output_schema: Option<&Value>) -> bool {
+    let Some(props) = output_schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    details
+        .as_object()
+        .is_some_and(|o| !o.is_empty() && o.keys().any(|k| props.contains_key(k)))
 }
 
 // ---------------------------------------------------------------------------
@@ -796,4 +840,113 @@ fn call_records_json(outcome: &ScriptOutcome, tool_call_id: &str) -> Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The upstream `bashOutputSchema` shape (bash.ts).
+    fn bash_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "output": {"type": "string"},
+                "truncated": {"type": "boolean"},
+                "full_output_path": {"type": "string"},
+                "exit_code": {"type": "number"},
+                "wall_time_seconds": {"type": "number"}
+            },
+            "required": ["output", "truncated", "exit_code", "wall_time_seconds"]
+        })
+    }
+
+    #[test]
+    fn declared_tool_resolves_structured_content() {
+        // Upstream `toScriptValue`: structuredContent first — also on errors.
+        let schema = bash_schema();
+        let trm = json!({
+            "content": [{"type": "text", "text": "hi"}],
+            "structuredContent": {"output": "hi\n", "exit_code": 0},
+            "isError": false
+        });
+        let (ok, payload) = tool_result_to_script("bash", &trm, Some(&schema));
+        assert!(ok);
+        let v: Value = serde_json::from_str(payload.as_deref().unwrap()).unwrap();
+        assert_eq!(v["output"], json!("hi\n"));
+        assert_eq!(v["exit_code"], json!(0));
+        // An error result that carries structuredContent still resolves.
+        let trm_err = json!({
+            "content": [{"type": "text", "text": "boom"}],
+            "structuredContent": {"output": "x", "exit_code": 1},
+            "isError": true
+        });
+        let (ok, payload) = tool_result_to_script("bash", &trm_err, Some(&schema));
+        assert!(ok);
+        let v: Value = serde_json::from_str(payload.as_deref().unwrap()).unwrap();
+        assert_eq!(v["output"], json!("x"));
+        assert_eq!(v["exit_code"], json!(1));
+    }
+
+    #[test]
+    fn declared_tool_resolves_details_when_no_structured_content() {
+        // pi-rust (WP-802): the bash structured content lives in `details`.
+        let schema = bash_schema();
+        let trm = json!({
+            "content": [{"type": "text", "text": "hi\n"}],
+            "details": {"output": "hi\n", "truncated": false, "exit_code": 0, "wall_time_seconds": 0.0},
+            "isError": false
+        });
+        let (ok, payload) = tool_result_to_script("bash", &trm, Some(&schema));
+        assert!(ok);
+        let v: Value = serde_json::from_str(payload.as_deref().unwrap()).unwrap();
+        assert_eq!(v["output"], json!("hi\n"));
+        assert_eq!(v["truncated"], json!(false));
+        assert_eq!(v["exit_code"], json!(0));
+        assert!(v["wall_time_seconds"].is_f64());
+        // A non-zero exit (an error result for the model) still resolves.
+        let trm_err = json!({
+            "content": [{"type": "text", "text": "x\n\nCommand exited with code 1"}],
+            "details": {"output": "x", "truncated": false, "exit_code": 1, "wall_time_seconds": 0.0},
+            "isError": true
+        });
+        let (ok, payload) = tool_result_to_script("bash", &trm_err, Some(&schema));
+        assert!(ok);
+        let v: Value = serde_json::from_str(payload.as_deref().unwrap()).unwrap();
+        assert_eq!(v["exit_code"], json!(1));
+    }
+
+    #[test]
+    fn undeclared_tool_ignores_structured_content() {
+        // The gate (upstream `tool.outputSchema &&`): without the declaration
+        // the result is the text, structuredContent or not.
+        let trm = json!({
+            "content": [{"type": "text", "text": "hi"}],
+            "structuredContent": {"output": "hi\n"}
+        });
+        let (ok, payload) = tool_result_to_script("read", &trm, None);
+        assert!(ok);
+        assert_eq!(payload.as_deref(), Some(r#""hi""#));
+        // An undeclared tool's error rejects with its text.
+        let trm_err = json!({"content": [{"type": "text", "text": "boom"}], "isError": true});
+        let (ok, payload) = tool_result_to_script("read", &trm_err, None);
+        assert!(!ok);
+        assert_eq!(payload.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn details_without_schema_fields_stay_an_error() {
+        // The bash timeout: the details carry only the pi truncation keys
+        // (no `outputSchema` field) — upstream has no structuredContent and
+        // rejects, so the bridge rejects too.
+        let schema = bash_schema();
+        let trm = json!({
+            "content": [{"type": "text", "text": "out\n\nCommand timed out after 5 seconds"}],
+            "details": {"truncation": {"totalLines": 1}, "fullOutputPath": "/tmp/x.txt"},
+            "isError": true
+        });
+        let (ok, payload) = tool_result_to_script("bash", &trm, Some(&schema));
+        assert!(!ok);
+        assert!(payload.unwrap().contains("timed out"));
+    }
 }

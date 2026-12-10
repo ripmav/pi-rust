@@ -30,7 +30,8 @@ pub struct CompactionSettings {
 
 /// Settings `codemode` (E5S17, upstream codemode settings): all fields
 /// optional; the defaults are the upstream `SETTINGS_DEFAULTS.codemode`
-/// (mode `on`, inlineBudget unset → the default budget).
+/// (mode `on`; unset `inlineBudget` → the upstream default budget of 3000
+/// estimated tokens, `crate::codemode::DEFAULT_INLINE_BUDGET`).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodemodeSettings {
@@ -38,7 +39,8 @@ pub struct CodemodeSettings {
     /// while it is active.
     pub mode: Option<String>,
     /// `inlineBudget` — the estimated-token budget for the tool declarations
-    /// in the codemode description.
+    /// in the codemode description; unset → the default budget
+    /// (`crate::codemode::DEFAULT_INLINE_BUDGET`, upstream 3000).
     pub inline_budget: Option<u64>,
 }
 

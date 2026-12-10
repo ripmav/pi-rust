@@ -3221,7 +3221,8 @@ pub(crate) fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // or the active-set override names it (the filter below / `filter_active_
     // tool_defs`). Its description lists the callable tools (this set — which
     // does not yet include codemode); `codemode.inlineBudget` caps the tool
-    // sections (estimated tokens, chars/4).
+    // sections (estimated tokens, chars/4); unset → the upstream default
+    // (`codemode::DEFAULT_INLINE_BUDGET`, 3000 — the budget is always applied).
     let inline_budget = ctx
         .codemode_settings
         .as_ref()

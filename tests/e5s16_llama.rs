@@ -1016,8 +1016,9 @@ fn e5s16_typed_errors() {
 
 /// Acceptance 3 (source level): the sidecar no longer registers the llama
 /// built-in — the factory import, the hosting function and its call are gone
-/// from bridge.mjs; the smoke pins the negative; codemode hosting stays
-/// (E5S17).
+/// from bridge.mjs; the smoke pins the negative; codemode hosting is gone too
+/// (E5S17 moved it into the core, src/codemode/ — pinned by
+/// tests/e5s17_codemode.rs).
 #[test]
 fn e5s16_sidecar_drops_llama_builtin() {
     let bridge = std::fs::read_to_string(repo().join("sidecar/bridge.mjs")).unwrap();
