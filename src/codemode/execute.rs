@@ -13,11 +13,11 @@
 //! "Script completed/failed" header).
 
 use super::sandbox::{
-    self, CallStatus, DriverMsg, HostCall, HostSettle, OutputItem, OutcomeKind, ScriptOutcome,
+    self, CallStatus, DriverMsg, HostCall, HostSettle, OutcomeKind, OutputItem, ScriptOutcome,
     ScriptSpec,
 };
-use super::{CODEMODE_STORE_ENTRY_TYPE, to_identifier};
-use crate::agent::{Core, execute_tool_call, merged_tool_defs};
+use super::{to_identifier, CODEMODE_STORE_ENTRY_TYPE};
+use crate::agent::{execute_tool_call, merged_tool_defs, Core};
 use crate::tools::ExecResult;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -29,9 +29,9 @@ use std::time::{Duration, Instant};
 const DEFAULT_MAX_OUTPUT_TOKENS: i64 = 10_000;
 /// Upstream `CHARS_PER_TOKEN` (the output budget is in estimated tokens).
 const CHARS_PER_TOKEN: i64 = 4;
-/// Upstream `ARGS_PREVIEW_CHARS` / `ERROR_PREVIEW_CHARS` live in the sandbox
-/// (call records); the model-call cost is not tracked here (classifiers are
-/// E5S11).
+// Upstream `ARGS_PREVIEW_CHARS` / `ERROR_PREVIEW_CHARS` live in the sandbox
+// (call records); the model-call cost is not tracked here (classifiers are
+// E5S11).
 
 /// The typed error `models.classify()` / `models.generateImages()` reject with
 /// until E5S11 ports the classifier/image runtime (the task: a typed JS error
@@ -59,7 +59,12 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
     let tools_json = callable_tools_json(ctx);
     let globals = models_globals();
     let store = load_store(ctx);
-    let spec = ScriptSpec { code: parsed.code, tools: tools_json, globals, store };
+    let spec = ScriptSpec {
+        code: parsed.code,
+        tools: tools_json,
+        globals,
+        store,
+    };
 
     // The driver thread owns the VM; the host services its calls. `stop` is
     // the interrupt flag (the deadline raises it; the VM's interrupt handler
@@ -114,7 +119,15 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
             save_store(ctx, writes);
         }
     }
-    format_result(ctx, &outcome, tool_call_id, started, max_output_tokens, timeout_ms, timed_out)
+    format_result(
+        ctx,
+        &outcome,
+        tool_call_id,
+        started,
+        max_output_tokens,
+        timeout_ms,
+        timed_out,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +172,12 @@ fn models_globals() -> Vec<Value> {
 // Call dispatch (the tool bridge + models.*)
 // ---------------------------------------------------------------------------
 
-async fn dispatch(ctx: &Core, tool_call_id: &str, call: &HostCall, seq: &mut i64) -> (bool, Option<String>) {
+async fn dispatch(
+    ctx: &Core,
+    tool_call_id: &str,
+    call: &HostCall,
+    seq: &mut i64,
+) -> (bool, Option<String>) {
     if call.target == "global" {
         return models_call(ctx, call);
     }
@@ -196,7 +214,10 @@ fn tool_result_to_script(name: &str, trm: &Value) -> (bool, Option<String>) {
         };
         (false, Some(msg))
     } else {
-        (true, Some(serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into())))
+        (
+            true,
+            Some(serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into())),
+        )
     }
 }
 
@@ -231,7 +252,10 @@ fn models_call(ctx: &Core, call: &HostCall) -> (bool, Option<String>) {
             };
             let provider = args.get(1).and_then(Value::as_str);
             let models = registry_models(ctx, mtype, provider);
-            (true, Some(serde_json::to_string(&models).unwrap_or_else(|_| "[]".into())))
+            (
+                true,
+                Some(serde_json::to_string(&models).unwrap_or_else(|_| "[]".into())),
+            )
         }
         "models.getModelOfType" => {
             let mtype = match model_type(args.first()) {
@@ -251,9 +275,10 @@ fn models_call(ctx: &Core, call: &HostCall) -> (bool, Option<String>) {
                 );
             };
             match ctx.registry().resolve(provider, id) {
-                Some(m) if m.model_type.as_deref() == Some(mtype) => {
-                    (true, Some(serde_json::to_string(&model_info(m)).unwrap_or_else(|_| "null".into())))
-                }
+                Some(m) if m.model_type.as_deref() == Some(mtype) => (
+                    true,
+                    Some(serde_json::to_string(&model_info(m)).unwrap_or_else(|_| "null".into())),
+                ),
                 Some(m) => {
                     let actual = m.model_type.as_deref().unwrap_or("chat");
                     (
@@ -363,7 +388,9 @@ fn read_store(ctx: &Core) -> Map<String, Value> {
         {
             continue;
         }
-        let Some(data) = entry.get("data") else { continue };
+        let Some(data) = entry.get("data") else {
+            continue;
+        };
         if let Some(del) = data.get("delete").and_then(Value::as_array) {
             for k in del.iter().filter_map(Value::as_str) {
                 store.remove(k);
@@ -400,7 +427,9 @@ fn save_store(ctx: &Core, writes_json: &str) {
     let mut delete = Vec::new();
     for e in entries {
         let Some(arr) = e.as_array() else { continue };
-        let Some(key) = arr.first().and_then(Value::as_str) else { continue };
+        let Some(key) = arr.first().and_then(Value::as_str) else {
+            continue;
+        };
         if arr.len() >= 2 {
             if let Some(vj) = arr[1].as_str() {
                 if let Ok(v) = serde_json::from_str::<Value>(vj) {
@@ -443,20 +472,33 @@ fn format_result(
     let mut script_output: Vec<OutputItem> = outcome.output.clone();
     if outcome.ok {
         if let Some(v) = outcome.value.as_deref() {
-            script_output.push(OutputItem::Text { text: value_text(v), console: false });
+            script_output.push(OutputItem::Text {
+                text: value_text(v),
+                console: false,
+            });
         }
     }
     let mut items = format_output(&script_output);
     if !outcome.ok {
-        items.push(text_block(format!("Script error:\n{}", format_error(outcome, timed_out, timeout_ms))));
+        items.push(text_block(format!(
+            "Script error:\n{}",
+            format_error(outcome, timed_out, timeout_ms)
+        )));
     }
-    let (items, full_output_path) = truncate_output(join_adjacent_text(items), max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
+    let (items, full_output_path) = truncate_output(
+        join_adjacent_text(items),
+        max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+    );
     // After truncation (which joins the text and moves images after them), save
     // each image to a temp file with its label before it.
     let items = join_adjacent_text(save_images(items));
     let header = format!(
         "{}\nWall time {:.1} seconds\nOutput:\n",
-        if outcome.ok { "Script completed" } else { "Script failed" },
+        if outcome.ok {
+            "Script completed"
+        } else {
+            "Script failed"
+        },
         wall
     );
     let mut content = vec![text_block(header)];
@@ -498,8 +540,14 @@ fn format_output(output: &[OutputItem]) -> Vec<Value> {
             OutputItem::Image { data, mime } => {
                 items.push(json!({"type": "image", "data": data, "mimeType": mime}));
             }
-            OutputItem::Text { text, console: true } => console_lines.push(text.clone()),
-            OutputItem::Text { text, console: false } => {
+            OutputItem::Text {
+                text,
+                console: true,
+            } => console_lines.push(text.clone()),
+            OutputItem::Text {
+                text,
+                console: false,
+            } => {
                 index += 1;
                 let text = if total > 1 {
                     format!("==> text {index}/{total} <==\n{text}")
@@ -536,7 +584,11 @@ fn join_adjacent_text(items: Vec<Value>) -> Vec<Value> {
             joined.push(item);
             continue;
         }
-        let text = item.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if !last_part.is_empty() && !last_part.ends_with('\n') {
             parts.push("\n".to_string());
             last_part = "\n".to_string();
@@ -585,7 +637,10 @@ fn truncate_output(items: Vec<Value>, max_tokens: i64) -> (Vec<Value>, Option<St
     let mut spilled = None;
     match std::fs::write(&path, &combined) {
         Ok(_) => {
-            text += &format!("\n\n[Full output: {} (read with offset/limit)]", path.display());
+            text += &format!(
+                "\n\n[Full output: {} (read with offset/limit)]",
+                path.display()
+            );
             spilled = Some(path.to_string_lossy().into_owned());
         }
         Err(e) => {
@@ -609,8 +664,16 @@ fn save_images(items: Vec<Value>) -> Vec<Value> {
     let mut labels: HashMap<String, String> = HashMap::new();
     for item in items {
         if item.get("type").and_then(Value::as_str) == Some("image") {
-            let data = item.get("data").and_then(Value::as_str).unwrap_or("").to_string();
-            let mime = item.get("mimeType").and_then(Value::as_str).unwrap_or("").to_string();
+            let data = item
+                .get("data")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mime = item
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let label = labels
                 .entry(data.clone())
                 .or_insert_with(|| save_image(&data, &mime))
@@ -632,7 +695,11 @@ fn save_image(data_b64: &str, mime: &str) -> String {
         "image/jpeg" => ".jpg",
         "image/gif" => ".gif",
         "image/webp" => ".webp",
-        _ => return format!("[Image ({mime}, {size}) could not be saved: no file extension for image type {mime}]"),
+        _ => {
+            return format!(
+            "[Image ({mime}, {size}) could not be saved: no file extension for image type {mime}]"
+        )
+        }
     };
     let path = std::env::temp_dir().join(format!("pi-codemode-{}{}", uuid::Uuid::new_v4(), ext));
     match std::fs::write(&path, &bytes) {
@@ -668,14 +735,21 @@ fn format_error(outcome: &ScriptOutcome, timed_out: bool, timeout_ms: Option<i64
         },
         OutcomeKind::Interrupted => {
             if timed_out {
-                format!("Script timed out: Execution timed out after {} ms", timeout_ms.unwrap_or(0))
+                format!(
+                    "Script timed out: Execution timed out after {} ms",
+                    timeout_ms.unwrap_or(0)
+                )
             } else {
                 "Script aborted: Execution aborted".into()
             }
         }
         OutcomeKind::Sandbox => format!(
             "Script sandbox failed: {}",
-            outcome.error.as_ref().map(|e| e.message.clone()).unwrap_or_default()
+            outcome
+                .error
+                .as_ref()
+                .map(|e| e.message.clone())
+                .unwrap_or_default()
         ),
     };
     format!("{head}\n\n{}", format_call_summary(&outcome.calls))

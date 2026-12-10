@@ -18,7 +18,6 @@ mod sandbox;
 
 use serde_json::{json, Value};
 
-
 /// Upstream `CODEMODE_TOOL_NAME` — models rely on the name.
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
 /// Upstream `CODEMODE_STORE_ENTRY_TYPE` — one script's `store()` writes.
@@ -92,10 +91,13 @@ fn is_safe_integer(v: &Value) -> bool {
 fn parse_options(directive: &str) -> Result<(Option<i64>, Option<i64>), String> {
     const FIELDS_TEXT: &str = "`max_output_tokens` and `timeout_ms`";
     if directive.is_empty() {
-        return Err(format!("@options must be a JSON object with supported fields {FIELDS_TEXT}"));
+        return Err(format!(
+            "@options must be a JSON object with supported fields {FIELDS_TEXT}"
+        ));
     }
-    let value: Value = serde_json::from_str(directive)
-        .map_err(|e| format!("@options must be valid JSON with supported fields {FIELDS_TEXT}: {e}"))?;
+    let value: Value = serde_json::from_str(directive).map_err(|e| {
+        format!("@options must be valid JSON with supported fields {FIELDS_TEXT}: {e}")
+    })?;
     let obj = value.as_object().ok_or_else(|| {
         format!("@options must be a JSON object with supported fields {FIELDS_TEXT}")
     })?;
@@ -108,7 +110,9 @@ fn parse_options(directive: &str) -> Result<(Option<i64>, Option<i64>), String> 
     let mut timeout_ms = None;
     if let Some(v) = obj.get("max_output_tokens").filter(|v| !v.is_null()) {
         if !is_safe_integer(v) {
-            return Err("@options field `max_output_tokens` must be a non-negative safe integer".into());
+            return Err(
+                "@options field `max_output_tokens` must be a non-negative safe integer".into(),
+            );
         }
         max_output_tokens = v.as_i64();
     }
@@ -136,7 +140,10 @@ pub fn parse_source(input: &str) -> Result<ParsedSource, String> {
         );
     }
     let lines: Vec<&str> = input.split('\n').collect();
-    if let Some(idx) = lines.iter().skip(1).position(|l| l.trim_start().starts_with(CODEMODE_OPTIONS_PREFIX))
+    if let Some(idx) = lines
+        .iter()
+        .skip(1)
+        .position(|l| l.trim_start().starts_with(CODEMODE_OPTIONS_PREFIX))
     {
         return Err(format!(
             "The {CODEMODE_OPTIONS_PREFIX} line must be the first line of the input; found one on line {}",
@@ -147,18 +154,28 @@ pub fn parse_source(input: &str) -> Result<ParsedSource, String> {
     let first_line = lines[0].strip_suffix('\r').unwrap_or(lines[0]);
     let trimmed = first_line.trim_start();
     if !trimmed.starts_with(CODEMODE_OPTIONS_PREFIX) {
-        return Ok(ParsedSource { code: input.to_string(), max_output_tokens: None, timeout_ms: None });
+        return Ok(ParsedSource {
+            code: input.to_string(),
+            max_output_tokens: None,
+            timeout_ms: None,
+        });
     }
     let code = match newline {
         Some(n) => input[n..].to_string(),
         None => String::new(),
     };
     if code.trim().is_empty() {
-        return Err("The @options line must be followed by JavaScript source on subsequent lines".into());
+        return Err(
+            "The @options line must be followed by JavaScript source on subsequent lines".into(),
+        );
     }
     let (max_output_tokens, timeout_ms) =
         parse_options(trimmed[CODEMODE_OPTIONS_PREFIX.len()..].trim())?;
-    Ok(ParsedSource { code, max_output_tokens, timeout_ms })
+    Ok(ParsedSource {
+        code,
+        max_output_tokens,
+        timeout_ms,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +220,11 @@ fn describe_fields(schema: &Value) -> Option<String> {
         .iter()
         .map(|(name, field)| {
             let ty = field.get("type").and_then(Value::as_str).unwrap_or("value");
-            let req = if required.contains(&name.as_str()) { "" } else { "?" };
+            let req = if required.contains(&name.as_str()) {
+                ""
+            } else {
+                "?"
+            };
             format!("{name}{req}: {ty}")
         })
         .collect();
@@ -215,7 +236,11 @@ fn describe_fields(schema: &Value) -> Option<String> {
 fn tool_section(tool: &Value) -> Option<String> {
     let name = tool.get("name").and_then(Value::as_str)?;
     let id = to_identifier(name);
-    let description = tool.get("description").and_then(Value::as_str).unwrap_or("").trim();
+    let description = tool
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let heading = if id == name {
         format!("### `{id}`")
     } else {
@@ -251,7 +276,6 @@ pub fn description(tools: &[Value], models: bool, inline_budget: Option<usize>) 
             let cost = section.chars().count().div_ceil(CHARS_PER_TOKEN);
             Some((section, cost.to_string()))
         })
-        .map(|(section, _cost)| (section, _cost))
         .collect();
     // Budget selection: keep sections (in order) while they fit; the rest are
     // "not listed". (Upstream's round-robin namespace grouping needs a
@@ -309,7 +333,10 @@ mod tests {
 
     #[test]
     fn parse_source_options_first_line() {
-        let p = parse_source("// @options: {\"max_output_tokens\": 100, \"timeout_ms\": 5000}\ntext('x');").unwrap();
+        let p = parse_source(
+            "// @options: {\"max_output_tokens\": 100, \"timeout_ms\": 5000}\ntext('x');",
+        )
+        .unwrap();
         // The options line is blanked, so line numbers are unchanged.
         assert_eq!(p.code, "\ntext('x');");
         assert_eq!(p.max_output_tokens, Some(100));

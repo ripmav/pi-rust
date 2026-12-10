@@ -18,12 +18,12 @@
 //! The script only ever sees the prelude surface (no fs/net/timers): the Rust
 //! host is the only bridge (the sandbox contract, ADR 0007).
 
-use rquickjs::function::{IntoJsFunc, ParamRequirement, Params};
 use rquickjs::context::EvalOptions;
+use rquickjs::function::{IntoJsFunc, ParamRequirement, Params};
 use rquickjs::{Context, FromJs, Function, Object, Runtime, Value};
 use serde_json::Value as Json;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// Upstream `MAX_STORE_VALUE_CHARS` / `MAX_STORE_TOTAL_CHARS` / `MAX_OUTPUT_CHARS`
 /// / `MAX_OUTPUT_ITEMS` are baked into the prelude; the host mirrors the output
@@ -128,9 +128,18 @@ pub struct HostSettle {
 struct Bridge(Arc<Mutex<Vec<BridgeMsg>>>);
 
 enum BridgeMsg {
-    Call { id: i64, target: String, name: String, args: Option<String> },
+    Call {
+        id: i64,
+        target: String,
+        name: String,
+        args: Option<String>,
+    },
     Output(OutputItem),
-    Done { ok: bool, payload: Option<String>, writes: Option<String> },
+    Done {
+        ok: bool,
+        payload: Option<String>,
+        writes: Option<String>,
+    },
 }
 
 fn opt_str(params: &Params, i: usize) -> Option<String> {
@@ -166,9 +175,15 @@ impl<'js> IntoJsFunc<'js, ()> for Bridge {
                 let text = opt_str(&params, 2).unwrap_or_default();
                 let mime = opt_str(&params, 3);
                 let item = if sub == "image" {
-                    OutputItem::Image { data: text, mime: mime.unwrap_or_default() }
+                    OutputItem::Image {
+                        data: text,
+                        mime: mime.unwrap_or_default(),
+                    }
                 } else {
-                    OutputItem::Text { text, console: sub == "console" }
+                    OutputItem::Text {
+                        text,
+                        console: sub == "console",
+                    }
                 };
                 q.push(BridgeMsg::Output(item));
             }
@@ -176,7 +191,11 @@ impl<'js> IntoJsFunc<'js, ()> for Bridge {
                 let ok = params.arg(1).and_then(|v| v.as_bool()).unwrap_or(false);
                 let payload = opt_str(&params, 2);
                 let writes = opt_str(&params, 3);
-                q.push(BridgeMsg::Done { ok, payload, writes });
+                q.push(BridgeMsg::Done {
+                    ok,
+                    payload,
+                    writes,
+                });
             }
             _ => {}
         }
@@ -228,7 +247,11 @@ pub fn run_driver(
         Ok(rt) => rt,
         Err(e) => {
             outcome.kind = OutcomeKind::Sandbox;
-            outcome.error = Some(ScriptError { name: Some("Error".into()), message: format!("Failed to create the QuickJS runtime: {e}"), stack: None });
+            outcome.error = Some(ScriptError {
+                name: Some("Error".into()),
+                message: format!("Failed to create the QuickJS runtime: {e}"),
+                stack: None,
+            });
             return outcome;
         }
     };
@@ -243,19 +266,37 @@ pub fn run_driver(
         Ok(ctx) => ctx,
         Err(e) => {
             outcome.kind = OutcomeKind::Sandbox;
-            outcome.error = Some(ScriptError { name: Some("Error".into()), message: format!("Failed to create the QuickJS context: {e}"), stack: None });
+            outcome.error = Some(ScriptError {
+                name: Some("Error".into()),
+                message: format!("Failed to create the QuickJS context: {e}"),
+                stack: None,
+            });
             return outcome;
         }
     };
 
     let drive_result = ctx.with(|ctx| {
-        drive(ctx, prelude, &spec, &tools_json, &globals_json, &queue, &stop, &req_tx, &res_rx)
+        drive(
+            ctx,
+            prelude,
+            &spec,
+            &tools_json,
+            &globals_json,
+            &queue,
+            &stop,
+            &req_tx,
+            &res_rx,
+        )
     });
     match drive_result {
         Ok(o) => o,
         Err(e) => {
             outcome.kind = OutcomeKind::Sandbox;
-            outcome.error = Some(ScriptError { name: Some("Error".into()), message: format!("Sandbox host failed: {e}"), stack: None });
+            outcome.error = Some(ScriptError {
+                name: Some("Error".into()),
+                message: format!("Sandbox host failed: {e}"),
+                stack: None,
+            });
             outcome
         }
     }
@@ -326,7 +367,11 @@ fn drive<'js>(
             } else {
                 outcome.kind = OutcomeKind::Sandbox;
                 let msg = job_err.to_string();
-                outcome.error = Some(ScriptError { name: Some("Error".into()), message: msg, stack: None });
+                outcome.error = Some(ScriptError {
+                    name: Some("Error".into()),
+                    message: msg,
+                    stack: None,
+                });
             }
             break;
         }
@@ -337,7 +382,11 @@ fn drive<'js>(
         for m in msgs {
             match m {
                 BridgeMsg::Output(item) => outcome.output.push(item),
-                BridgeMsg::Done { ok, payload, writes } => {
+                BridgeMsg::Done {
+                    ok,
+                    payload,
+                    writes,
+                } => {
                     outcome.ok = ok;
                     if !ok {
                         // payload is the JSON error object.
@@ -346,7 +395,12 @@ fn drive<'js>(
                     outcome.value = payload;
                     outcome.writes = writes;
                 }
-                BridgeMsg::Call { id, target, name, args } => {
+                BridgeMsg::Call {
+                    id,
+                    target,
+                    name,
+                    args,
+                } => {
                     calls.push((id, target, name, args));
                 }
             }
@@ -375,8 +429,15 @@ fn drive<'js>(
             let mut progressed = false;
             for m in msgs2 {
                 match m {
-                    BridgeMsg::Output(item) => { outcome.output.push(item); progressed = true; }
-                    BridgeMsg::Done { ok, payload, writes } => {
+                    BridgeMsg::Output(item) => {
+                        outcome.output.push(item);
+                        progressed = true;
+                    }
+                    BridgeMsg::Done {
+                        ok,
+                        payload,
+                        writes,
+                    } => {
                         outcome.ok = ok;
                         if !ok {
                             outcome.error = parse_script_error(payload.as_deref());
@@ -385,7 +446,12 @@ fn drive<'js>(
                         outcome.writes = writes;
                         progressed = true;
                     }
-                    BridgeMsg::Call { id, target, name, args } => {
+                    BridgeMsg::Call {
+                        id,
+                        target,
+                        name,
+                        args,
+                    } => {
                         calls.push((id, target, name, args));
                         progressed = true;
                     }
@@ -453,7 +519,11 @@ fn drive<'js>(
 fn parse_script_error(payload: Option<&str>) -> Option<ScriptError> {
     let payload = payload?;
     let v: Json = serde_json::from_str(payload).ok()?;
-    let message = v.get("message").and_then(Json::as_str).unwrap_or(payload).to_string();
+    let message = v
+        .get("message")
+        .and_then(Json::as_str)
+        .unwrap_or(payload)
+        .to_string();
     Some(ScriptError {
         name: v.get("name").and_then(Json::as_str).map(str::to_string),
         message,
