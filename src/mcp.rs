@@ -1792,6 +1792,10 @@ fn clean_resource_item(item: &Value) -> Option<Value> {
 /// One paginated `resources/list`-style fetch (up to 50 pages, upstream
 /// `allResources`): the collected, cleaned items. The `cursor` round trip is
 /// the MCP spec's; the collected listing is what the resource tools serve.
+/// `next_id` is the shared request counter: advanced by one per page
+/// actually spent (bug round 2, bug 1 — a caller that only added 1 per
+/// listing would under-count a multi-page fetch and let the serve loop
+/// reuse handshake ids).
 // The transport handles + the fetch target are the minimal argument set
 // (the same shape as the actor entry points).
 #[allow(clippy::too_many_arguments)]
@@ -1799,7 +1803,7 @@ async fn fetch_resource_pages(
     stdin: &mut tokio::process::ChildStdin,
     in_rx: &mut mpsc::UnboundedReceiver<Value>,
     child: &mut tokio::process::Child,
-    first_id: u64,
+    next_id: &mut u64,
     method: &str,
     items_key: &str,
     timeout: Duration,
@@ -1807,7 +1811,9 @@ async fn fetch_resource_pages(
 ) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
-    for id in (first_id..).take(50) {
+    for _ in 0..50 {
+        let id = *next_id;
+        *next_id += 1;
         let mut params = json!({});
         if let Some(c) = &cursor {
             params["cursor"] = json!(c);
@@ -2161,13 +2167,11 @@ async fn stdio_actor(
                 .is_some()
             {
                 let resources = async {
-                    let id = next_id;
-                    next_id += 1;
                     fetch_resource_pages(
                         &mut stdin,
                         &mut in_rx,
                         &mut child,
-                        id,
+                        &mut next_id,
                         "resources/list",
                         "resources",
                         timeout,
@@ -2177,13 +2181,11 @@ async fn stdio_actor(
                 }
                 .await;
                 let templates = async {
-                    let id = next_id;
-                    next_id += 1;
                     fetch_resource_pages(
                         &mut stdin,
                         &mut in_rx,
                         &mut child,
-                        id,
+                        &mut next_id,
                         "resources/templates/list",
                         "resourceTemplates",
                         timeout,

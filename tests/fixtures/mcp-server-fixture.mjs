@@ -19,6 +19,10 @@
  * <path>` — append `<method> <id>` for every JSON-RPC request received (the
  * serve-loop id-continuation test reads the sequence).
  *
+ * Bug round 2 (WP6): `--paginate-resources` — answer `resources/list` with
+ * three spec-compliant pages via `nextCursor` (the paginated-handshake half
+ * of the id-continuation test: the counter must advance per page spent).
+ *
  * E5S9: the server advertises the `resources` capability (two resources +
  * one template + `resources/read`) and sends `notifications/message` at the
  * initialize and tools/call lifecycle points — the core appends them to the
@@ -31,6 +35,7 @@ const dieAfterFirstCall = process.argv.includes("--die-after-first-call");
 const spawnLogIdx = process.argv.indexOf("--spawn-log");
 if (spawnLogIdx !== -1) appendFileSync(process.argv[spawnLogIdx + 1], `spawn ${process.pid}\n`);
 const toolsOnly = process.argv.includes("--tools-only");
+const paginateResources = process.argv.includes("--paginate-resources");
 const idLogIdx = process.argv.indexOf("--id-log");
 const idLogPath = idLogIdx !== -1 ? process.argv[idLogIdx + 1] : null;
 let counter = 0;
@@ -107,6 +112,20 @@ function handleMessage(msg) {
 		return;
 	}
 	if (msg.method === "resources/list") {
+		const cursor = msg.params?.cursor;
+		if (paginateResources) {
+			// Bug round 2: three pages (ids spent: 3, 4, 5 in the id-seam test).
+			if (cursor === undefined) {
+				send({ jsonrpc: "2.0", id: msg.id, result: { resources: RESOURCES.slice(0, 1), nextCursor: "p2" } });
+				return;
+			}
+			if (cursor === "p2") {
+				send({ jsonrpc: "2.0", id: msg.id, result: { resources: RESOURCES.slice(1), nextCursor: "p3" } });
+				return;
+			}
+			send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+			return;
+		}
 		send({ jsonrpc: "2.0", id: msg.id, result: { resources: RESOURCES } });
 		return;
 	}

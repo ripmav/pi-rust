@@ -453,20 +453,25 @@ fn e5s9_list_resources_server_filter_no_deadlock() {
 /// late/duplicate handshake response could be delivered to a later
 /// tools/call). The fixture's `--id-log` records every request id: the
 /// tools/call id must be past every handshake id, and no id is reused.
-#[test]
-fn e5s9_serve_loop_ids_continue_after_handshake() {
-    let dir = tmp_dir("id-seam");
+fn id_seam(tag: &str, fixture_extra_args: &[String]) {
+    let dir = tmp_dir(&format!("id-seam-{tag}"));
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     let fixture = repo().join("tests/fixtures/mcp-server-fixture.mjs");
     let id_log = dir.join("ids.log");
+    let mut args = vec![
+        fixture.to_string_lossy().to_string(),
+        "--id-log".to_string(),
+        id_log.to_string_lossy().to_string(),
+    ];
+    args.extend_from_slice(fixture_extra_args);
     std::fs::write(
         agent_dir.join("mcp.json"),
         json!({
             "mcpServers": {
                 "fixture": {
                     "command": "node",
-                    "args": [fixture.to_string_lossy(), "--id-log", id_log.to_string_lossy()],
+                    "args": args,
                     "exposure": "direct"
                 }
             }
@@ -483,7 +488,9 @@ fn e5s9_serve_loop_ids_continue_after_handshake() {
         ],
     );
     // The fixture is resource-capable: the handshake spends initialize=1,
-    // tools/list=2, resources/list=3, resources/templates/list=4.
+    // tools/list=2, then the resource pages (single page: resources/list=3,
+    // resources/templates/list=4; paginated: more — the assertions below are
+    // method/name based, so they hold for any page count).
     let logged = std::fs::read_to_string(&id_log).expect("id log written");
     let mut entries: Vec<(String, u64)> = logged
         .lines()
@@ -519,4 +526,21 @@ fn e5s9_serve_loop_ids_continue_after_handshake() {
         "serve-loop id {call_id} reuses a handshake id (max {handshake_max}): {ids:?}\n{stdout}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e5s9_serve_loop_ids_continue_after_handshake() {
+    id_seam("single", &[]);
+}
+
+/// Bug round 2 (WP6), bug 1 — the paginated handshake: a multi-page
+/// `resources/list` (three pages via `nextCursor`, spending ids 3, 4, 5)
+/// under-counted the shared counter — each caller only advanced it by 1 per
+/// listing — so the serve loop reused handshake ids (`resources/templates/list`
+/// re-used a page id, `tools/call` re-used the handshake max). The
+/// single-page test cannot catch this: the id log must show no reuse and the
+/// first tools/call id must be strictly past the handshake's max spent id.
+#[test]
+fn e5s9_serve_loop_ids_continue_after_paginated_handshake() {
+    id_seam("paginated", &["--paginate-resources".to_string()]);
 }
