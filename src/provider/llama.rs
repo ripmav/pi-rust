@@ -890,7 +890,11 @@ impl HfClient {
                 match sizes.iter_mut().find(|(n, _, _)| *n == quantization) {
                     Some(entry) => {
                         if let Some(s) = size {
-                            entry.1 += s;
+                            // Server-trust boundary (same shape as
+                            // parse_download_progress): shard sizes are
+                            // server-controlled — an adversarial payload must
+                            // not overflow-panic (debug) or wrap (release).
+                            entry.1 = entry.1.saturating_add(s);
                         } else {
                             entry.2 = false;
                         }
@@ -1589,6 +1593,57 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("retry in 13s"), "{err}");
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn hf_details_shard_sizes_saturate_instead_of_overflowing() {
+        // Bug round 2 #1: shards of the same quantization merge via
+        // strip_shard_suffix and their server-controlled `siblings[].size`
+        // values are summed — two Q4_K_M shards of size u64::MAX used to
+        // overflow-panic (debug) / wrap to a garbage total (release).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            use std::io::{Read, Write};
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = sock.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = json!({
+                "id": "org/overflow",
+                "siblings": [
+                    {"rfilename": "model-Q4_K_M-00001-of-00002.gguf", "size": u64::MAX},
+                    {"rfilename": "model-Q4_K_M-00002-of-00002.gguf", "size": u64::MAX}
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        let client = HfClient::with_base_url(None, &format!("http://{addr}"));
+        let details = client.details("org/overflow").await.unwrap();
+        assert_eq!(
+            details.quantizations,
+            vec![HfQuantization {
+                name: "Q4_K_M".into(),
+                size: Some(u64::MAX)
+            }]
+        );
         drop(server);
     }
 
