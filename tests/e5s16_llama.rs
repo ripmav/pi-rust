@@ -1033,8 +1033,9 @@ fn e5s16_sidecar_drops_llama_builtin() {
         !bridge.contains("createBuiltinExtension(\"llama\")"),
         "the sidecar still creates the llama built-in"
     );
-    // The codemode hosting stays (its own story — E5S17).
-    assert!(bridge.contains("loadBuiltinCodemodeExtension"));
+    // E5S17 removed the last built-in (codemode) hosting too — the core hosts
+    // it natively (src/codemode/); pinned by tests/e5s17_codemode.rs.
+    assert!(!bridge.contains("loadBuiltinCodemodeExtension"));
     let smoke = std::fs::read_to_string(repo().join("sidecar/smoke.mjs")).unwrap();
     assert!(
         smoke.contains("llama.cpp NOT advertised"),

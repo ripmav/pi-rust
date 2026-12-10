@@ -653,10 +653,11 @@ fn e5s15_sidecar_source_drops_tool_search() {
         !bridge.contains("createBuiltinExtension(\"tool-search\")"),
         "the sidecar still creates the tool-search built-in"
     );
-    // The codemode hosting stays (its own story — E5S17). (E5S16 removed the
-    // llama built-in hosting too — the core hosts the llama provider
-    // natively; that removal is pinned by tests/e5s16_llama.rs.)
-    assert!(bridge.contains("loadBuiltinCodemodeExtension"));
+    // E5S17 removed the last built-in (codemode) hosting too — the core hosts
+    // it natively (src/codemode/); that removal is pinned by
+    // tests/e5s17_codemode.rs. (E5S16 removed the llama built-in hosting —
+    // pinned by tests/e5s16_llama.rs.)
+    assert!(!bridge.contains("loadBuiltinCodemodeExtension"));
     let smoke = std::fs::read_to_string(repo().join("sidecar/smoke.mjs")).unwrap();
     assert!(
         smoke.contains("tool_search NOT registered by the sidecar"),
