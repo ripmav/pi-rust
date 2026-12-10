@@ -174,16 +174,37 @@ struct RouterState {
     downloading: Option<String>,
     polls: u32,
     downloaded: Option<String>,
+    /// Bug round 1 #2 repro: the download is accepted but the entry surfaces
+    /// as FAILED in the catalog — no `download_failed` SSE event (the
+    /// catalog-only failure path).
+    download_fails: bool,
 }
 
 const CATALOG_MODEL: &str = "qwen2.5-coder-7b";
 
 impl LlamaMock {
     fn start(chat_mode: ChatMode) -> Self {
+        Self::start_with_state(RouterState::default(), chat_mode)
+    }
+
+    /// The bug round 1 #2 repro router: `POST /models` is accepted, the
+    /// entry surfaces as failed in the catalog, the SSE stream carries no
+    /// events.
+    fn start_failed_download() -> Self {
+        Self::start_with_state(
+            RouterState {
+                download_fails: true,
+                ..Default::default()
+            },
+            ChatMode::Text,
+        )
+    }
+
+    fn start_with_state(state: RouterState, chat_mode: ChatMode) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let captures = Arc::new(Mutex::new(Vec::new()));
-        let state = Arc::new(Mutex::new(RouterState::default()));
+        let state = Arc::new(Mutex::new(state));
         let captures_shared = captures.clone();
         // The accept loop runs detached (the test process owns the lifetime).
         std::thread::spawn(move || {
@@ -312,18 +333,26 @@ fn handle_conn(
                 "meta": {"n_ctx": 8192}
             })];
             if let Some(id) = st.downloading.clone() {
-                st.polls += 1;
-                if st.polls < 3 {
-                    data.push(json!({
-                        "id": id,
-                        "status": {"value": "downloading", "progress": {
-                            "model.gguf": {"done": 400, "total": 1000}
-                        }}
-                    }));
+                if st.download_fails {
+                    // Bug round 1 #2: the entry is failed in the catalog —
+                    // no downloading state, no download_failed event.
+                    data.push(json!({"id": id, "status": {
+                        "value": "failed", "failed": true, "exit_code": 1
+                    }}));
                 } else {
-                    st.downloaded = Some(id.clone());
-                    st.downloading = None;
-                    data.push(json!({"id": id, "status": {"value": "loaded"}}));
+                    st.polls += 1;
+                    if st.polls < 3 {
+                        data.push(json!({
+                            "id": id,
+                            "status": {"value": "downloading", "progress": {
+                                "model.gguf": {"done": 400, "total": 1000}
+                            }}
+                        }));
+                    } else {
+                        st.downloaded = Some(id.clone());
+                        st.downloading = None;
+                        data.push(json!({"id": id, "status": {"value": "loaded"}}));
+                    }
                 }
             } else if let Some(id) = st.downloaded.clone() {
                 data.push(json!({"id": id, "status": {"value": "loaded"}}));
@@ -382,6 +411,11 @@ fn handle_conn(
             let _ = sock.write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
             );
+            if state.lock().unwrap().download_fails {
+                // Bug round 1 #2: the catalog-only failure path — the stream
+                // carries no events (the client tolerates a closed stream).
+                return Ok(());
+            }
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 let frame = {
@@ -872,6 +906,49 @@ fn e5s16_download_path_progress_and_select() {
     );
     let texts = assistant_texts(&tmp.join("session.jsonl"));
     assert!(texts.iter().any(|t| t.contains("mock ok")), "{texts:?}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Bug round 1 #2: a download that fails WITHOUT a `download_failed` event
+/// (the entry surfaces as failed in the catalog only) must be a typed load
+/// failure — no driver built, no chat stream (the repro streamed the failed
+/// model with exit 0).
+#[test]
+fn e5s16_failed_download_is_a_typed_error() {
+    let tmp = tmp_dir("download-failed");
+    let core_ext = packed_hello(&tmp);
+    let fake_node = fake_node(&tmp);
+    let mock = LlamaMock::start_failed_download();
+    // HF unreachable → the warn-and-proceed path (download_id = the repo).
+    let out = run_llama(
+        &tmp,
+        &core_ext,
+        &fake_node,
+        &mock.base,
+        Some("http://127.0.0.1:1"),
+        &[],
+        &["--provider", "llama", "--model", "org/test-repo", "hi"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a failed download must not stream\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Model exited with code 1"),
+        "the typed load failure is missing: {stderr}"
+    );
+    assert!(
+        mock.chat_requests().is_empty(),
+        "a driver was built for a failed model: {:?}",
+        mock.chat_requests()
+    );
+    assert_eq!(
+        mock.download_requests().len(),
+        1,
+        "the POST /models was made"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

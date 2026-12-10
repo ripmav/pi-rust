@@ -31,6 +31,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[allow(dead_code)] // LOAD_POLL: the /llama UI slice (scoped out) — loadAndWait
 const LOAD_POLL: Duration = Duration::from_millis(250);
 const DOWNLOAD_POLL: Duration = Duration::from_millis(500);
+/// Overall deadline for the download wait: a router that accepts POST
+/// `/models` but never surfaces the model would otherwise poll forever (the
+/// CLI hangs with no escape). 30 min bounds slow multi-GB downloads.
+// shortcut: one overall deadline, not an idle-since-last-progress one — a
+// legitimate >30 min download on a very slow link is cut; upgrade to an
+// idle timeout if that bites.
+const DOWNLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 // ---------------------------------------------------------------------------
 // URL + formatting helpers (client.ts)
@@ -198,8 +205,10 @@ pub fn parse_download_progress(data: &Value) -> Option<LlamaProgress> {
             ) else {
                 continue;
             };
-            done += d;
-            total += t;
+            // Server-trust boundary: an adversarial payload must not
+            // overflow-panic (debug) or wrap to a garbage ratio (release).
+            done = done.saturating_add(d);
+            total = total.saturating_add(t);
         }
     }
     if total == 0 {
@@ -403,8 +412,7 @@ impl LlamaClient {
     /// ends (malformed frames are ignored — catalog polling stays
     /// authoritative, as upstream).
     async fn watch(&self, tx: tokio::sync::mpsc::UnboundedSender<LlamaModelEvent>) -> Result<()> {
-        let url = format!("{}/models/sse", self.server_url);
-        let resp = self.send(self.client.get(&url)).send().await?;
+        let resp = self.watch_request().send().await?;
         if !resp.status().is_success() {
             bail!("llama.cpp SSE returned HTTP {}", resp.status().as_u16());
         }
@@ -425,9 +433,26 @@ impl LlamaClient {
         Ok(())
     }
 
+    /// The SSE watch request — deliberately WITHOUT [`REQUEST_TIMEOUT`]:
+    /// reqwest's timeout covers the WHOLE response, so the 15 s request
+    /// timeout would kill the watcher 15 s into any real (multi-GB)
+    /// download; the stream lives as long as the download (upstream watches
+    /// for the full download). The waiter aborts the watcher task when the
+    /// download ends. Auth still applies (as [`send`] does).
+    fn watch_request(&self) -> reqwest::RequestBuilder {
+        let mut req = self.client.get(format!("{}/models/sse", self.server_url));
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        req
+    }
+
     /// Upstream `loadAndWait`: start the SSE watcher (progress), POST
     /// `/models/load`, poll the catalog until the entry is `loaded` (or a
     /// failure event/flag surfaces it).
+    // shortcut: same unbounded poll shape as the pre-fix download wait (no
+    // overall deadline) — dead code until the /llama UI slice lands; bound
+    // it like download_and_wait then (bug round 1 #3 noted it).
     #[allow(dead_code)] // the /llama UI slice (scoped out) uses the load flow
     pub async fn load_and_wait(
         &self,
@@ -509,10 +534,25 @@ impl LlamaClient {
 
     /// Upstream `downloadAndWait`: watcher + POST `/models`, poll until the
     /// download finishes (event or catalog state), then return the RELOADED
-    /// catalog (the upstream contract — the caller syncs from it).
+    /// catalog (the upstream contract — the caller syncs from it). Bounded by
+    /// [`DOWNLOAD_WAIT_TIMEOUT`]: a router that never surfaces the model is
+    /// a typed error, not an infinite hang.
     pub async fn download_and_wait(
         &self,
         model: &str,
+        on_progress: impl FnMut(LlamaProgress),
+    ) -> Result<Vec<LlamaModelInfo>> {
+        self.download_and_wait_within(model, DOWNLOAD_WAIT_TIMEOUT, on_progress)
+            .await
+    }
+
+    /// The wait behind [`download_and_wait`] — the deadline is a parameter so
+    /// the test exercises the bounded path with a short cap instead of the
+    /// production 30 min.
+    async fn download_and_wait_within(
+        &self,
+        model: &str,
+        wait: Duration,
         mut on_progress: impl FnMut(LlamaProgress),
     ) -> Result<Vec<LlamaModelInfo>> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -526,7 +566,7 @@ impl LlamaClient {
         let mut failure: Option<String> = None;
         let mut saw_downloading = false;
         let mut polls: u32 = 0;
-        let result = async {
+        let result = match tokio::time::timeout(wait, async {
             self.download(model).await?;
             on_progress(LlamaProgress {
                 message: "Downloading model".into(),
@@ -574,8 +614,16 @@ impl LlamaClient {
                 }
                 tokio::time::sleep(DOWNLOAD_POLL).await;
             }
-        }
-        .await;
+        })
+        .await
+        {
+            Ok(r) => r,
+            // Not a `bail!` — the watcher must still be aborted below.
+            Err(_) => Err(anyhow::anyhow!(
+                "download of {model} did not progress — the router did not finish it within {} s",
+                wait.as_secs()
+            )),
+        };
         watcher.abort();
         result
     }
@@ -591,7 +639,6 @@ impl LlamaClient {
     }
 }
 
-#[allow(dead_code)] // the /llama UI slice (scoped out) uses the load flow
 fn load_failure(entry: Option<&LlamaModelInfo>, event_error: Option<&str>) -> String {
     match entry.and_then(|m| m.status.exit_code) {
         Some(code) => format!("Model exited with code {code}"),
@@ -922,6 +969,13 @@ fn strip_shard_suffix(stem: &str) -> &str {
     if stem.len() < LEN {
         return stem;
     }
+    // The offset slice can land inside a multi-byte char (unicode HF
+    // filenames) — keep the stem unchanged instead of panicking. A matching
+    // ASCII tail starts with `-`, which is always a char boundary, so the
+    // guard loses no real strip.
+    if !stem.is_char_boundary(stem.len() - LEN) {
+        return stem;
+    }
     let tail = &stem[stem.len() - LEN..];
     let b = tail.as_bytes();
     // -NNNNN-of-NNNNN
@@ -958,8 +1012,9 @@ pub fn quantization_of(stem: &str) -> Option<String> {
 fn matches_quantization(rest: &str) -> bool {
     let b = rest.as_bytes();
     let mut i = 0;
-    // Optional UD- prefix.
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("UD-") {
+    // Optional UD- prefix — byte-level: a `rest[..3]` str slice can land
+    // inside a multi-byte char and panic (same class as the shard suffix).
+    if b.len() >= 3 && b[..3].eq_ignore_ascii_case(b"UD-") {
         i = 3;
     }
     let body = &b[i..];
@@ -1151,6 +1206,11 @@ pub async fn resolve_driver(
         .await?;
     catalog = reloaded;
     match catalog.iter().find(|m| m.id == download_id) {
+        // A failed download (catalog-only — no download_failed event) must
+        // not build a driver and stream the failed model.
+        Some(entry) if entry.status.failed == Some(true) => {
+            bail!("{}", load_failure(Some(entry), None));
+        }
         Some(entry) => Ok(build(&entry.id)),
         None => {
             bail!("downloaded {download_id} but it is not in the reloaded catalog at {server_url}")
@@ -1276,6 +1336,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_download_progress_saturates_instead_of_overflowing() {
+        // Bug round 1 #5: an adversarial payload (done = u64::MAX) overflowed
+        // the sum — a debug panic, a wrapped (garbage) ratio in release.
+        let max = 18446744073709551615u64;
+        let data = json!({"f.gguf": {"done": max, "total": max}});
+        let p = parse_download_progress(&data).unwrap();
+        assert_eq!(p.ratio, Some(1.0));
+        // Two entries: both sums saturate (MAX + x stays MAX — no wrap).
+        let data = json!({
+            "a.gguf": {"done": max, "total": 10},
+            "b.gguf": {"done": 10, "total": max}
+        });
+        let p = parse_download_progress(&data).unwrap();
+        assert_eq!(p.ratio, Some(1.0));
+    }
+
+    #[test]
     fn sse_frame_parser_splits_and_extracts_data() {
         let mut buf = "data: {\"a\":1}\ndata: x\n\ndata: {\"b\":2}\n\nleftove".to_string();
         let frames = parse_sse_frames(&mut buf);
@@ -1351,6 +1428,30 @@ mod tests {
             strip_shard_suffix("model-00001-of-0002"),
             "model-00001-of-0002"
         );
+    }
+
+    #[test]
+    fn shard_suffix_strip_survives_a_unicode_stem() {
+        // Bug round 1 #1: the byte-offset slice (`&stem[len-15..]`) can land
+        // inside a multi-byte char — a unicode HF filename used to panic the
+        // core (exit 101 via block_on_worker's expect). Here offset len-15
+        // (= 2) is the last byte of あ.
+        let stem = format!("あ{}", "x".repeat(14)); // 17 bytes
+        assert_eq!(strip_shard_suffix(&stem), stem);
+        // A unicode stem whose shard suffix starts AT a boundary still
+        // strips.
+        assert_eq!(strip_shard_suffix("モデル-00001-of-00002"), "モデル");
+    }
+
+    #[test]
+    fn quantization_of_survives_a_unicode_stem() {
+        // Bug round 1 #1 (same class): the UD- prefix check sliced
+        // `rest[..3]` — here offset 3 is the last byte of あ ("a" + あ),
+        // which panicked. No panic; the stem has no valid quantization.
+        assert_eq!(quantization_of("aあQ4_K_M"), None);
+        // The UD- branch still works (byte-level compare).
+        assert_eq!(quantization_of("UD-Q4_K_M"), Some("UD-Q4_K_M".into()));
+        assert_eq!(quantization_of("x-UD-Q4_K_M"), Some("UD-Q4_K_M".into()));
     }
 
     #[test]
@@ -1489,5 +1590,89 @@ mod tests {
             .to_string();
         assert!(err.contains("retry in 13s"), "{err}");
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn download_wait_is_bounded_by_the_deadline() {
+        // Bug round 1 #3: a router that accepts POST /models but never
+        // surfaces the model used to poll forever. The test uses a short cap
+        // via the injectable deadline (the production bound is
+        // DOWNLOAD_WAIT_TIMEOUT — 30 min).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { break };
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut tmp) {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let body = if req.starts_with("POST /models ") {
+                        json!({"status": "ok"}).to_string()
+                    } else {
+                        // The requested model NEVER appears — only the
+                        // unrelated preset.
+                        json!({"data": [{"id": "preset", "status": {"value": "loaded"}}]})
+                            .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.flush();
+                });
+            }
+        });
+        let client = LlamaClient::new(&format!("http://{addr}"), None).unwrap();
+        let start = std::time::Instant::now();
+        let err = client
+            .download_and_wait_within("org/stuck", Duration::from_millis(300), |_| {})
+            .await
+            .expect_err("a stalled router must surface as a typed error, not a hang");
+        let msg = err.to_string();
+        assert!(msg.contains("did not progress"), "{msg}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the wait was not bounded: {:?}",
+            start.elapsed()
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn watch_request_carries_no_request_timeout() {
+        // Bug round 1 #4: reqwest's timeout covers the WHOLE response — the
+        // 15 s REQUEST_TIMEOUT would kill the SSE watcher 15 s into any real
+        // (multi-GB) download. The watch request must carry no timeout (a
+        // >15 s mocked SSE body is too slow for CI; this pins the
+        // request-builder seam instead).
+        let client = LlamaClient::new("http://127.0.0.1:9931", Some("k".into())).unwrap();
+        let watch = client.watch_request().build().unwrap();
+        assert_eq!(watch.timeout(), None);
+        // Auth still applies (as `send` does).
+        assert_eq!(
+            watch
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer k")
+        );
+        // Positive control: the ordinary request path keeps the 15 s.
+        let normal = client
+            .send(client.client.get(format!("{}/models", client.server_url())))
+            .build()
+            .unwrap();
+        assert_eq!(normal.timeout(), Some(&REQUEST_TIMEOUT));
     }
 }
