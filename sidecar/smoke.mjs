@@ -319,13 +319,13 @@ async function main() {
 			["tool_call", "session_start", "before_agent_start"].every((ev) => ready.events.includes(ev)),
 			ready.events,
 		);
-		check("ready lists 9 extensions (7 + builtins codemode/llama), no errors", ready.extensions.length === 9 && ready.errors.length === 0, ready.errors);
+		check("ready lists 8 extensions (7 + builtin codemode), no errors", ready.extensions.length === 8 && ready.errors.length === 0, ready.errors);
 
 		// (b2) WP-701: ready.providers is the object shape [{name, models:[...]}].
 		const smokeProv = ready.providers?.find((p) => p?.name === "smokeprovider");
 		check(
 			"ready providers are objects with model entries",
-			Array.isArray(ready.providers) && ready.providers.length === 3 &&
+			Array.isArray(ready.providers) && ready.providers.length === 2 &&
 				ready.providers.every((p) => p && typeof p.name === "string" && Array.isArray(p.models)),
 			ready.providers,
 		);
@@ -341,12 +341,14 @@ async function main() {
 			),
 			ready.providers?.map((p) => p?.name),
 		);
-		// WP-1005: the unmodified built-in llama extension registers its native
-		// provider; without a router (no LLAMA_BASE_URL) the catalog is empty.
+		// E5S16 (ADR 0007/D22): the sidecar no longer registers the built-in
+		// llama extension — the core hosts the llama provider natively
+		// (src/provider/llama.rs); pin the negative (a re-added built-in
+		// hosting would make this fail).
 		const llamaProv = ready.providers?.find((p) => p?.name === "llama.cpp");
 		check(
-			"llama.cpp native provider registered (empty catalog without router)",
-			Boolean(llamaProv) && Array.isArray(llamaProv.models) && llamaProv.models.length === 0,
+			"llama.cpp NOT advertised (E5S16: core-native llama provider)",
+			llamaProv === undefined,
 			llamaProv,
 		);
 		check(
@@ -659,8 +661,8 @@ async function main() {
 		const ready3 = await core3.nextEvent((e) => e.type === "ready", "ready (gitlab-duo)");
 		const gld = ready3.providers?.find((p) => p?.name === "gitlab-duo");
 		check(
-			"gitlab-duo loads unmodified (1 user extension + builtins codemode/llama), no errors",
-			ready3.extensions.length === 3 && ready3.errors.length === 0,
+			"gitlab-duo loads unmodified (1 user extension + builtin codemode), no errors",
+			ready3.extensions.length === 2 && ready3.errors.length === 0,
 			ready3.errors,
 		);
 		check("gitlab-duo provider registered with 9 models", gld && gld.models.length === 9, gld && gld.models?.length);
@@ -886,7 +888,7 @@ async function main() {
 		});
 		check("D13 sidecar init (registering extension)", init8.success === true, init8);
 		const ready8 = await core8.nextEvent((e) => e.type === "ready", "ready (D13)");
-		check("D13 fixture loads (1 user extension + builtins codemode/llama), no errors", ready8.extensions.length === 3 && ready8.errors.length === 0, ready8.errors);
+		check("D13 fixture loads (1 user extension + builtin codemode), no errors", ready8.extensions.length === 2 && ready8.errors.length === 0, ready8.errors);
 		const reqA = await core8.nextEvent(
 			(e) => e.type === "mcp_server_register" && e.name === "smokemcp-a",
 			"mcp_server_register (smokemcp-a)",

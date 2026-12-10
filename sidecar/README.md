@@ -47,8 +47,8 @@ cd sidecar && node smoke.mjs     # or: npm run smoke
 ## What the sidecar does
 
 - `init` (protocolVersion 6) → loads extensions with the original loader,
-  hosts the built-in llama extension (and, after
-  `bindCore`, the built-in codemode extension with `models: false`) on the
+  hosts the built-in codemode extension (after
+  `bindCore`, with `models: false`) on the
   shared runtime, binds
   `ExtensionRunner` (actions/context actions/provider actions), responds
   `success`, emits `ready` (tools with
