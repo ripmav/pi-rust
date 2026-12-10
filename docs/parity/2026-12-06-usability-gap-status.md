@@ -270,7 +270,7 @@ Plugin-Namen `xai`/`meta`/`github-copilot`).
 
 ---
 
-## Nicht angefangen (8) — Code-geprüft
+## Nicht angefangen (7) — Code-geprüft
 
 ### P1-4 — Model/Provider-CLI-Fläche dünn (E5S12) — ✅ DONE (2026-12-09)
 
@@ -297,12 +297,31 @@ exakt; `docs/cli-reference.md` diff-getestet):
 - Vorbestehend, separat follow-up (nicht in diesem Slice): explizites
   `-p` auf einem TTY öffnet weiterhin das TUI statt print.
 
-### P1-5 — MCP-Rest: Management, OAuth, Resources (E5S9, backlog)
+### P1-5 — MCP-Rest: Management, OAuth, Resources (E5S9) — ✅ DONE (v0-Slice, 2026-12-10)
 
-Kein `pi mcp` CLI, kein `/mcp` TUI-Manager, keine Resource-Tools
-(`list_mcp_resources`/…), keine OAuth-Server (typed skip), kein `mcp.log`.
-(Der Core-MCP-Client selbst — stdio, Tool-Declaration/Calls — funktioniert;
-Audit §1.1.)
+Geliefert in WP6 (#240, Upstream-mcp.md-Parität):
+
+- **Resource-Tools:** `list_mcp_resources`, `list_mcp_resource_templates`,
+  `read_mcp_resource` (Modell-deklariert, `mcp__<server>__...`-Naming,
+  aufgerufen gegen den Fixture-Server).
+- **`pi mcp` CLI:** `add`/`remove`/`list` verwalten das Agent-Dir
+  `mcp.json` (Upstream-Shape, bestehende Entries unberührt, typed
+  Errors); `login`/`logout` = typed Rejections mit E3S6-Verweis (kein
+  OAuth in diesem WP — D17).
+- **`/mcp` TUI-Command:** Server-Liste + Live-Status (connected/tool
+  count/error).
+- **mcp.log:** Agent-Dir-Lifecycle-Log (initialize/list/call) nach
+  Upstream-mcp.md.
+- **`mcp_servers` Prompt-Sektion:** listet konfigurierte Server + deren
+  Tools (E5S1-Section-Ordering).
+- Review: Completeness COMPLETE; Bug-Runde 1 (3 Bugs: HIGH-Deadlock
+  Re-Lock, Serve-Loop-ID-Reuse, mcp.json-Race) → Fix; Bug-Runde 2
+  (Pagination-ID-Undercount) → Fix; finale Re-Review clean. CI grün
+  (bench idle-RSS beim Re-Run within band — WP6 hebt idle-RSS von 5.4
+  auf ~8 real an, Re-Baseline-Entscheidung offen).
+- Dokumentierte v0-Limits: HTTP-Server-Resources, cursor-Pagination =
+  typed rejection, Sektion-Char-Caps, Binary-Resource-Temp-File,
+  `--local`/`--json`/scope-Spalte.
 
 ### P1-6 — js/ts-Builtins (codemode/llama/tool-search) fehlen im Release-Default (E5S15–E5S17, backlog)
 
