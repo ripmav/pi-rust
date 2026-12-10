@@ -22,7 +22,7 @@
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
 | P1-4 CLI-Fläche dünn | E5S12 | ✅ done (WP5a #237 + WP5b #239) | #237, #239 |
 | P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ❌ nicht angefangen | — |
-| P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | ❌ nicht angefangen | — |
+| P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | 🔶 partial (E5S15 done #241; E5S16/17 offen) | #241 |
 | P1-7 RPC 1/33, kein SDK | E5S3 + E5S14 | ❌ nicht angefangen | — |
 | P1-8 Paket-Management + Self-Update | E5S8 | ❌ nicht angefangen (D21-deferred) | — |
 | P2-1 TUI-Advanced-Terminal-Features | E5S10 | ❌ nicht angefangen | — |
@@ -332,7 +332,20 @@ Geliefert in WP6 (#240, Upstream-mcp.md-Parität):
   bleibt, die drei Builtins werden core-native portiert —
   **E5S15** tool-search (Bm25-Ranker), **E5S16** llama-Provider (GGUF +
   HuggingFace), **E5S17** codemode (eingebettetes QuickJS via `rquickjs`).
-- Kein Port angebrochen (kein `rquickjs`, keine Core-Tool-Implementationen).
+- **E5S15 tool-search: DONE (WP7, #241, 2026-12-10):** core-natives
+  `tool_search` (src/tool_search.rs, reines Rust-BM25, Upstream-Formeln
+  k1 1.2/b 0.75, name ×3/namespace ×0.5), Upstream-Aktivierung (aktiv bei
+  MCP-Tools), Sidecar-Hosting entfernt, Node-free-e2e + 11 Unit-Vektoren
+  (BM25-Score auf 1e-9 gepinnt). Review: Completeness COMPLETE; 2 Bugs
+  (MED limit-Float, LOW await_indirect-Re-Arm) → Fix → Re-Review clean.
+  v0-Limits (Shortcut-Kommentare): Tokenizer ohne NFC/Unicode-
+  Segmentierung; Codemode-Exposure-Autoaktivierung + `searchTools()` +
+  Resource-Tools-indirekte Erreichbarkeit → E5S17; geladener Set-State
+  pro Session (kein Transcript-Record). Vorbestehend (nicht hier):
+  `--mode rpc` hängt nicht-deterministisch auf Rust-only-Runs (auf Base
+  reproduziert) — Follow-up-WP vorgeschlagen.
+- **E5S16 llama + E5S17 codemode: offen** (kein `rquickjs`, keine
+  Core-Tool-Implementationen).
 
 ### P1-7 — RPC 1/33 Commands, kein Embedding-SDK (E5S3 + E5S14, backlog)
 
