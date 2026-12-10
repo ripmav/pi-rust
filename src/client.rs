@@ -9,6 +9,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// Blocking-command timeout, negotiated in the `init` capabilities (v0 default).
 pub const INIT_TIMEOUT_MS: u64 = 30_000;
 
+/// The peer's NDJSON line cap — the sidecar's `MAX_LINE` (sidecar/bridge.mjs)
+/// and the Rust peers' (pi-ext `process.rs`). Bug 3 (WP9 review): a line over
+/// the cap is rejected with an `{id: null}` parse response the core can never
+/// match — sending it stalls the request out the 30 s init timeout and
+/// degrades the whole bridge (extension tools lost for the rest of the run,
+/// exit 3). `request_inner` refuses such lines here instead: an immediate
+/// typed error the callers handle like any failed decision (the peer never
+/// sees the line, so the bridge stays healthy).
+const MAX_LINE: usize = 1024 * 1024;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Running,
@@ -226,11 +236,24 @@ impl BridgeClient {
 
     async fn request_inner(&self, ty: &str, mut payload: Value) -> Decision {
         let id = uuid::Uuid::new_v4().to_string();
-        let (otx, orx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.clone(), otx);
         payload["id"] = json!(id);
         payload["type"] = json!(ty);
-        if self.tx.send(payload.to_string()).is_err() {
+        let line = payload.to_string();
+        if line.len() > MAX_LINE {
+            // Bug 3 (WP9 review): refuse before sending — see MAX_LINE. The
+            // peer never sees the line, so no degradation: the caller gets a
+            // typed error it handles like any failed decision.
+            return Decision::Response(json!({
+                "id": id,
+                "type": "response",
+                "command": ty,
+                "success": false,
+                "error": format!("command line too long ({} bytes, max {MAX_LINE})", line.len()),
+            }));
+        }
+        let (otx, orx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), otx);
+        if self.tx.send(line).is_err() {
             self.pending.lock().unwrap().remove(&id);
             Self::degrade(&self.state_tx, &self.degraded_seen);
             return Decision::Unavailable;
@@ -337,5 +360,64 @@ impl BridgeClient {
             Some(ch) => ch.start_kill().map_err(std::io::Error::other),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Bug 3 (WP9 review): a blocking request whose serialized line exceeds
+    /// the peer's 1 MB NDJSON cap is refused immediately with a typed error —
+    /// before the fix the line went out, the peer rejected it with an
+    /// unmatched `{id: null}` response, and the core waited out the 30 s init
+    /// timeout and degraded the whole bridge (extension tools lost, exit 3).
+    /// The refusal writes nothing to the peer and leaves the bridge Running.
+    #[tokio::test]
+    async fn oversized_request_line_is_refused_without_stalling() {
+        // A child that stays alive (the bridge is Running only while the peer
+        // lives; the request itself never reaches it).
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "ping -n 31 127.0.0.1 >nul"]);
+            c
+        };
+        let child = cmd.spawn().expect("spawn the dummy peer");
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel::<Value>();
+        let (client, _events) = BridgeClient::connect(child, out_tx, in_rx);
+        client.set_running();
+
+        let huge =
+            json!({"event": {"type": "tool_call", "input": {"code": "x".repeat(1_100_000)}}});
+        let started = Instant::now();
+        let d = client.request("tool_call", huge).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the oversized request stalled instead of being refused"
+        );
+        match d {
+            Decision::Response(r) => {
+                assert_eq!(r.get("success"), Some(&json!(false)));
+                let err = r.get("error").and_then(Value::as_str).unwrap_or("");
+                assert!(err.contains("too long"), "{err}");
+            }
+            Decision::Unavailable => panic!("expected the typed refusal, got Unavailable"),
+        }
+        // Nothing was written to the peer and the bridge is NOT degraded.
+        assert!(
+            out_rx.try_recv().is_err(),
+            "the oversized line was written to the peer"
+        );
+        assert_eq!(client.state(), State::Running);
+        let _ = client.child_kill().await;
     }
 }

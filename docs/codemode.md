@@ -15,7 +15,7 @@ A script may start with an options line. It must be the first line; an options l
 ```
 
 - `max_output_tokens` (default 10000) limits the output. Longer output keeps its start and end, and the full text is written to a temp file whose path is included in the result. A script fails when its output passes 16777216 characters of text and base64 image data or 100000 `text()`, `image()`, and `console` calls; write large data to a file with a tool instead.
-- `timeout_ms` is a hard deadline for the whole script. It is unset by default. The deadline raises the sandbox interrupt, so a runaway script is cut off promptly.
+- `timeout_ms` is a hard deadline for the whole script. It is unset by default. The deadline raises the sandbox interrupt, so a runaway script is cut off promptly — including a nested tool call in flight: the deadline passing during a call settles it with a timeout error and interrupts the script (a call without its own timeout cannot outlive the deadline).
 
 The result starts with `Script completed` or `Script failed`, the wall time, and the output. Text and image items appear in order, each on its own line. When the output has more than one text item (from `text()` or `return`), each starts with a `==> text N/M <==` line. `console` calls follow in one `<console_output>` block with one line per call. A failed script keeps its partial output, followed by `Script error:` and the error. Tool calls are real: calls made before a failure are not undone. Calls still running when the script ends are cancelled.
 
@@ -89,6 +89,7 @@ declare const models: {
 
 ## Limits
 
+- The script source (`code`) is capped at 524288 bytes; oversized input fails immediately with a clear error instead of running. The cap keeps the tool-call decision line (which carries the full code) under the 1 MB NDJSON bridge limit.
 - A script's VM has 256 MB of memory and a 256 KiB stack; running out throws `InternalError: out of memory`. Filter or aggregate large data instead of accumulating it.
 - There are no timers: a script that waits on a promise that can never settle (no tool call pending) fails once its `timeout_ms` trips (or hangs until the run is interrupted, when no deadline is set).
 - Scripts cannot start other `codemode` scripts (codemode is filtered from the callable set).

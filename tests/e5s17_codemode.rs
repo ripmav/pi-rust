@@ -135,6 +135,15 @@ fn mk_fake_node(tmp: &Path) -> PathBuf {
     }
 }
 
+/// Drain a pipe to EOF on its own thread (the run's stdout/stderr buffers).
+fn drain_pipe<R: std::io::Read + Send + 'static>(mut r: R) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        buf
+    })
+}
+
 /// One codemode script on a Rust-only run: the fake model calls `codemode`
 /// with `code`, then ends. Returns the codemode toolResult (content blocks,
 /// isError, details) read from the session file. Asserts exit 0, the
@@ -168,18 +177,19 @@ fn run_codemode(tmp: &Path, core_ext_dir: &Path, fake_node_path: &Path, code: &s
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawning pi-rust");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    // Drain both pipes CONCURRENTLY while the run proceeds: a run's NDJSON
+    // log output can exceed the 64 KB pipe buffer — a codemode `tool_call`
+    // decision logs the FULL input (the oversized-input bug test alone is
+    // >600 KB) — and without the drain the child blocks writing to the full
+    // pipe while the loop below waits for it to exit: a deadlock.
+    let _drain_out = drain_pipe(stdout); // the stdout buffer is not asserted on; the drain is
+    let drain_err = drain_pipe(stderr_pipe);
     let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
-            if !status.success() {
-                let out = child.wait_with_output().expect("wait");
-                panic!(
-                    "pi-rust exited {}\n{}",
-                    status,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-            break;
+            break status;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -187,9 +197,11 @@ fn run_codemode(tmp: &Path, core_ext_dir: &Path, fake_node_path: &Path, code: &s
             panic!("pi-rust scenario hung (>120 s) — killed");
         }
         std::thread::sleep(Duration::from_millis(100));
+    };
+    let stderr = String::from_utf8_lossy(&drain_err.join().expect("stderr drain")).to_string();
+    if !status.success() {
+        panic!("pi-rust exited {status}\n{stderr}");
     }
-    let out = child.wait_with_output().expect("wait");
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(
         stderr.contains("Rust-only run (no TS extensions)"),
         "missing the sidecar-skip report: {stderr}"
@@ -593,4 +605,119 @@ fn e5s17_sidecar_drops_codemode_builtin() {
         smoke.contains("codemode NOT registered by the sidecar"),
         "the smoke does not pin the codemode removal"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Bug round 1 (WP9 review)
+// ---------------------------------------------------------------------------
+
+/// Bug 2 (MED): `timeout_ms` cuts an in-flight nested tool call — before the
+/// fix the deadline wrapped only `req_rx.recv()`; the dispatch ran unbounded,
+/// so `tools.bash({command:"sleep 8"})` ran the full 8 s and the timeout only
+/// tripped afterwards (the docs promise a "hard deadline for the whole
+/// script"). The call now settles with a timeout error at the deadline and
+/// `stop` is raised (the VM is cut). Red pre-fix: "Script completed" after
+/// ~8 s, no timeout message.
+#[test]
+fn e5s17_timeout_cuts_an_in_flight_nested_call() {
+    let tmp = tmp_dir("timeout-nested");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let code = "// @options: {\"timeout_ms\": 1000}\nawait tools.bash({ command: \"sleep 8\" }); text(\"NOT-REACHED\");";
+    let started = Instant::now();
+    let m = run_codemode(&tmp, &core_ext, &fake_node, code);
+    let elapsed = started.elapsed();
+    let text = result_text(&m);
+    assert!(
+        text.contains("Script timed out: Execution timed out after 1000 ms"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("NOT-REACHED"),
+        "the script continued after the deadline: {text}"
+    );
+    // Cut at the deadline, not after the 8 s sleep (the nested call is
+    // recorded, settled with the timeout error). The bound covers the run's
+    // process startup; pre-fix the result says "Script completed" after ~8 s.
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "the nested call ran to completion: {elapsed:?} elapsed"
+    );
+    let calls = m
+        .pointer("/details/calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].get("name").and_then(Value::as_str), Some("bash"));
+    assert_eq!(
+        calls[0].get("status").and_then(Value::as_str),
+        Some("error")
+    );
+    let err = calls[0].get("error").and_then(Value::as_str).unwrap_or("");
+    assert!(
+        err.contains("timed out"),
+        "the call settles with the timeout: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Bug 4 (LOW): the timeout of a runaway script is reported as a timeout —
+/// the interrupt fired during the initial `run.call` (the common shape: a
+/// script that loops before its first await) was misreported as
+/// "Exception generated by QuickJS", so the model could not tell a timeout
+/// from an engine fault and retried the same runaway script. Red pre-fix:
+/// "Script error:\nError: Exception generated by QuickJS".
+#[test]
+fn e5s17_runaway_timeout_reports_a_timeout() {
+    let tmp = tmp_dir("timeout-runaway");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let code = "// @options: {\"timeout_ms\": 1000}\nwhile(true){}";
+    let started = Instant::now();
+    let m = run_codemode(&tmp, &core_ext, &fake_node, code);
+    let elapsed = started.elapsed();
+    let text = result_text(&m);
+    assert!(
+        text.contains("Script timed out: Execution timed out after 1000 ms"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("QuickJS"),
+        "the timeout must not be misreported as an engine error: {text}"
+    );
+    assert_eq!(m.get("isError").and_then(Value::as_bool), Some(true));
+    // Cut at the deadline (bounded; the kill itself was prompt pre-fix too —
+    // the message was the bug).
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Bug 3 (MED): codemode input over the cap is rejected at input validation
+/// with a clear typed error — before the fix the full `code` rode the
+/// `tool_call` decision line; the sidecar's 1 MB NDJSON cap rejected it with
+/// an unmatched `{id: null}` response → a 30 s stall, a degraded bridge
+/// (extension tools lost), exit 3. Red pre-fix: no such error (the 600 KiB
+/// comment script runs to completion).
+#[test]
+fn e5s17_oversized_code_is_rejected_with_a_clear_error() {
+    let tmp = tmp_dir("oversized");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    // 600 KiB — well over the 512 KiB `code` cap (MAX_CODE_BYTES).
+    let code = format!("/*{}*/", "x".repeat(600 * 1024));
+    let started = Instant::now();
+    let m = run_codemode(&tmp, &core_ext, &fake_node, &code);
+    let elapsed = started.elapsed();
+    let text = result_text(&m);
+    assert_eq!(
+        m.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "{text}"
+    );
+    assert!(text.contains("codemode input too large"), "{text}");
+    assert!(text.contains("524288"), "the error names the cap: {text}");
+    // Rejected at input validation — no sandbox run, no bridge stall.
+    assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+    let _ = std::fs::remove_dir_all(&tmp);
 }

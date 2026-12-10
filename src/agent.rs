@@ -4603,7 +4603,7 @@ mod wp1216_tool_call_tests {
 }
 
 #[cfg(test)]
-mod wp1216_session_reset_tests {
+pub(crate) mod wp1216_session_reset_tests {
     use super::*;
     use pi_ext::host::CoreHost;
 

@@ -29,6 +29,14 @@ use std::time::{Duration, Instant};
 const DEFAULT_MAX_OUTPUT_TOKENS: i64 = 10_000;
 /// Upstream `CHARS_PER_TOKEN` (the output budget is in estimated tokens).
 const CHARS_PER_TOKEN: i64 = 4;
+/// Bug 3 (WP9 review): the `code` cap. The `tool_call` decision line carries
+/// the full `code`, and every NDJSON peer rejects a line over its 1 MB cap
+/// (sidecar `MAX_LINE`, pi-ext `process.rs`) with an unmatched `{id: null}`
+/// response — the core would wait out the 30 s init timeout and degrade the
+/// whole bridge (extension tools lost, exit 3). The cap keeps the serialized
+/// decision under that limit with room for JSON escaping, and rejects
+/// oversized scripts with a clear error instead.
+const MAX_CODE_BYTES: usize = 512 * 1024;
 // Upstream `ARGS_PREVIEW_CHARS` / `ERROR_PREVIEW_CHARS` live in the sandbox
 // (call records); the model-call cost is not tracked here (classifiers are
 // E5S11).
@@ -39,6 +47,21 @@ const CHARS_PER_TOKEN: i64 = 4;
 const E5S11_CLASSIFY: &str = "models.classify() is not available in pi-rust yet: the classifier runtime (upstream ModelRegistry.classify) is tracked as E5S11 and has no stub here. Use models.getModelsOfType(\"classifier\") to list the catalog classifiers.";
 const E5S11_IMAGES: &str = "models.generateImages() is not available in pi-rust yet: the image-generation runtime (upstream ModelRegistry.generateImages) is tracked as E5S11 and has no stub here. Use models.getModelsOfType(\"image\") to list the catalog image models.";
 
+/// Bug 1 (WP9 review): raises the sandbox interrupt flag when the host future
+/// ends — for ANY reason, cancellation included (the TUI-cancel shape is
+/// dropping the future; nothing else reaches the VM). The driver thread holds
+/// its own `stop` clone, so the flag itself never drops while the VM lives;
+/// this guard drops with the host future and cuts the VM — a runaway script
+/// with no `timeout_ms` cannot leak the driver thread and burn CPU forever
+/// (the docs' "hangs until the run is interrupted" becomes true).
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Run one codemode script. Never aborts the run: a script failure (bad
 /// options, a script error, a timeout, a sandbox failure) is an error tool
 /// result that keeps the partial output, like upstream.
@@ -48,6 +71,13 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
         Some(c) => c,
         None => return ExecResult::err("codemode input needs a `code` string".into()),
     };
+    // Bug 3 (WP9 review): cap the input at validation — see MAX_CODE_BYTES.
+    if code_raw.len() > MAX_CODE_BYTES {
+        return ExecResult::err(format!(
+            "codemode input too large: `code` is {} bytes, over the {MAX_CODE_BYTES}-byte limit. A script is source code, not a data carrier — write large data to a file with a tool and read it back from the script instead of embedding it.",
+            code_raw.len()
+        ));
+    }
     // Upstream executeCodemode line 1: parseCodemodeSource.
     let parsed = match super::parse_source(code_raw) {
         Ok(p) => p,
@@ -83,6 +113,9 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
     let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<DriverMsg>();
     let (res_tx, res_rx) = mpsc::channel::<HostSettle>();
     let stop = Arc::new(AtomicBool::new(false));
+    // Bug 1 (WP9 review): the VM is cut whenever the host future ends, for any
+    // reason — the guard drops with the future (cancellation included).
+    let _stop_on_drop = StopOnDrop(stop.clone());
     let stop_drv = stop.clone();
     let handle = std::thread::spawn(move || sandbox::run_driver(spec, stop_drv, req_tx, res_rx));
 
@@ -108,8 +141,39 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
         };
         match msg {
             Some(DriverMsg::Call(call)) => {
-                let (ok, payload) =
-                    dispatch(ctx, tool_call_id, &call, &mut seq, &output_schemas).await;
+                // Bug 2 (WP9 review): the deadline covers the in-flight call
+                // too — otherwise a nested call without its own timeout (an
+                // interactive permission prompt, a hung tool) hangs forever
+                // despite `timeout_ms` (the VM idles on `res_rx`, where the
+                // interrupt handler cannot fire). A call arriving after the
+                // deadline is not started at all (tokio polls the inner
+                // future before checking the deadline, so the past-deadline
+                // gate must be explicit).
+                let (ok, payload) = match deadline {
+                    None => dispatch(ctx, tool_call_id, &call, &mut seq, &output_schemas).await,
+                    Some(dl) => {
+                        let dl_tokio = tokio::time::Instant::from_std(dl);
+                        if tokio::time::Instant::now() >= dl_tokio {
+                            stop.store(true, Ordering::SeqCst);
+                            timed_out = true;
+                            call_timeout_settle(timeout_ms)
+                        } else {
+                            match tokio::time::timeout_at(
+                                dl_tokio,
+                                dispatch(ctx, tool_call_id, &call, &mut seq, &output_schemas),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    stop.store(true, Ordering::SeqCst);
+                                    timed_out = true;
+                                    call_timeout_settle(timeout_ms)
+                                }
+                            }
+                        }
+                    }
+                };
                 let _ = res_tx.send(HostSettle { ok, payload });
             }
             None => break,
@@ -139,6 +203,19 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
         max_output_tokens,
         timeout_ms,
         timed_out,
+    )
+}
+
+/// The settle of a nested call cut by the script deadline (bug 2): the call
+/// never completes — the script is interrupted right after (the driver sees
+/// `stop` at the top of its loop).
+fn call_timeout_settle(timeout_ms: Option<i64>) -> (bool, Option<String>) {
+    (
+        false,
+        Some(format!(
+            "Tool call timed out: the script's timeout_ms ({} ms) passed while the call was in flight",
+            timeout_ms.unwrap_or(0)
+        )),
     )
 }
 
@@ -948,5 +1025,192 @@ mod tests {
         let (ok, payload) = tool_result_to_script("bash", &trm, Some(&schema));
         assert!(!ok);
         assert!(payload.unwrap().contains("timed out"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Bug round 1 (WP9 review)
+    // -----------------------------------------------------------------------
+
+    /// Bug 1 (WP9 review): dropping the host end of a run — the cancel shape,
+    /// the host future is dropped mid-run — cuts the VM through the
+    /// StopOnDrop guard: the driver thread ends with an `Interrupted`
+    /// outcome instead of leaking and spinning forever. Before the fix nothing
+    /// raised `stop` off-deadline, and a pure `while(true){}` never touches
+    /// the channels, so dropping them changed nothing.
+    ///
+    /// The two bug-1 tests serialize on `BUG1_LOCK`: the cancel test below
+    /// finds THE thread spinning at ~100% CPU in the process, and this test's
+    /// driver is another (bounded) infinite spinner — running them together
+    /// could cross-target.
+    #[test]
+    fn dropping_the_host_end_cuts_a_runaway_vm() {
+        let _lock = BUG1_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel::<DriverMsg>();
+        let (res_tx, res_rx) = mpsc::channel::<HostSettle>();
+        let (out_tx, out_rx) = mpsc::channel::<ScriptOutcome>();
+        let stop_drv = stop.clone();
+        std::thread::spawn(move || {
+            let outcome = sandbox::run_driver(
+                ScriptSpec {
+                    code: "while(true){}".into(),
+                    tools: Vec::new(),
+                    globals: Vec::new(),
+                    store: json!({}),
+                },
+                stop_drv,
+                req_tx,
+                res_rx,
+            );
+            let _ = out_tx.send(outcome);
+        });
+        // The run starts (the VM spins in `while(true){}`). Give it a moment
+        // to get there — a real cancel drops the host end of a RUNNING run
+        // (dropping during the prelude eval would cut the VM before the
+        // script starts, an engine-level failure nobody observes).
+        std::thread::sleep(Duration::from_millis(500));
+        // The host end of the future — the guard, the flag clone, the settle
+        // sender, the call receiver — drops: the cancel shape. The guard
+        // raises the flag; the VM's interrupt handler trips and the driver
+        // thread ends.
+        let guard = StopOnDrop(stop.clone());
+        drop(res_tx);
+        drop(req_rx);
+        drop(stop);
+        drop(guard); // the cut point (the fix)
+        let outcome = out_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the VM was not cut — the driver thread leaked (no timeout_ms was set)");
+        assert_eq!(outcome.kind, OutcomeKind::Interrupted);
+    }
+
+    /// Bug 1 tests serialize (see `dropping_the_host_end_cuts_a_runaway_vm`).
+    static BUG1_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Linux: the process's thread ids (/proc/self/task entries).
+    #[cfg(target_os = "linux")]
+    fn thread_ids() -> Vec<u32> {
+        std::fs::read_dir("/proc/self/task")
+            .expect("read /proc/self/task")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                e.file_name()
+                    .into_string()
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
+            .collect()
+    }
+
+    /// Linux: one thread's cumulative CPU time in milliseconds
+    /// (/proc/self/task/<tid>/stat utime+stime; USER_HZ is 100 on Linux).
+    #[cfg(target_os = "linux")]
+    fn thread_cpu_millis(tid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
+        let rest = stat.rsplit_once(')')?.1;
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        // f[0] = state (field 3); utime = field 14 -> f[11], stime = field 15 -> f[12].
+        let utime: u64 = f.get(11)?.parse().ok()?;
+        let stime: u64 = f.get(12)?.parse().ok()?;
+        Some((utime + stime) * 10)
+    }
+
+    /// Bug 1 (WP9 review) through the real `execute()`: a runaway script with
+    /// NO `timeout_ms` is cut when the host future is cancelled (dropped —
+    /// the TUI-cancel shape). The leak is observed thread-specifically: the
+    /// driver thread is the one burning ~100% CPU (the spinning script); after
+    /// the cancel that exact thread must be gone within a bounded wait. Before
+    /// the fix nothing raised `stop` off-deadline and the spun thread leaked
+    /// forever (the reviewer's hand-repro ran past a 25 s kill with 19.5 s
+    /// user CPU). Linux-only: the observation is /proc-based.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // Safe across the awaits below: the lock holder is another test's harness
+    // thread (never a task on THIS runtime), and this body blocks on `lock()`
+    // before spawning anything — no task can deadlock on it.
+    #[allow(clippy::await_holding_lock)]
+    async fn runaway_script_without_timeout_is_cut_when_the_future_is_cancelled() {
+        let _lock = BUG1_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ctx, dir) = crate::agent::wp1216_session_reset_tests::minimal_core();
+        let before: std::collections::HashSet<u32> = thread_ids().into_iter().collect();
+        let ctx2 = ctx.clone();
+        let h = tokio::spawn(async move {
+            let _ = execute(&ctx2, "cm-cancel", &json!({"code": "while(true){}"})).await;
+        });
+        // The runaway script must be spinning: find THE thread burning CPU
+        // that did not exist before the run started (the driver thread). The
+        // VM takes a moment to start — bounded retry (200 ms CPU windows).
+        let mut prev: Option<std::collections::HashMap<u32, u64>> = None;
+        let mut spinner: Option<u32> = None;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let snap: std::collections::HashMap<u32, u64> = thread_ids()
+                .into_iter()
+                .filter_map(|t| thread_cpu_millis(t).map(|c| (t, c)))
+                .collect();
+            if let Some(p) = &prev {
+                if let Some((t, _)) = snap.iter().find(|(t, c)| {
+                    !before.contains(t) && c.saturating_sub(p.get(t).copied().unwrap_or(0)) >= 100
+                }) {
+                    spinner = Some(*t);
+                    break;
+                }
+            }
+            prev = Some(snap);
+        }
+        let spinner = spinner.expect(
+            "no new thread started burning CPU — the codemode driver thread never spun the runaway script",
+        );
+        // Cancel: the host future is dropped mid-run.
+        h.abort();
+        // The await resolves once the runtime processed the drop (the future,
+        // with its StopOnDrop guard, is gone).
+        assert!(h.await.is_err(), "the cancelled task never finished");
+        // The VM must be cut: the driver thread (the spinner) ends within a
+        // bounded wait. Before the fix it never does (5 s of polling never
+        // sees the tid go).
+        let mut gone = false;
+        for _ in 0..50 {
+            if !thread_ids().contains(&spinner) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            gone,
+            "the driver thread (tid {spinner}) leaked after the run was cancelled — the runaway VM was not cut"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Bug 3 (WP9 review): codemode input over the cap is rejected at input
+    /// validation with a clear typed error — before the fix the oversized
+    /// `code` rode the `tool_call` decision line into the NDJSON bridge, whose
+    /// 1 MB cap rejected it with an unmatched `{id: null}` response: a 30 s
+    /// stall, a degraded bridge (extension tools lost), exit 3.
+    #[tokio::test]
+    async fn oversized_code_is_rejected_with_a_clear_error() {
+        let (ctx, dir) = crate::agent::wp1216_session_reset_tests::minimal_core();
+        let code = "x".repeat(MAX_CODE_BYTES + 4096);
+        let r = execute(&ctx, "cm-big", &json!({"code": code})).await;
+        assert!(r.is_error, "the oversized code must be an error result");
+        let text = r
+            .content
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        assert!(text.contains("codemode input too large"), "{text}");
+        assert!(
+            text.contains(&MAX_CODE_BYTES.to_string()),
+            "the error names the cap: {text}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
