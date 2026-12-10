@@ -22,7 +22,7 @@
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
 | P1-4 CLI-Fläche dünn | E5S12 | ✅ done (WP5a #237 + WP5b #239) | #237, #239 |
 | P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ❌ nicht angefangen | — |
-| P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | 🔶 partial (E5S15 done #241; E5S16/17 offen) | #241 |
+| P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | 🔶 partial (E5S15 #241 + E5S16 #242 done; E5S17 offen) | #241, #242 |
 | P1-7 RPC 1/33, kein SDK | E5S3 + E5S14 | ❌ nicht angefangen | — |
 | P1-8 Paket-Management + Self-Update | E5S8 | ❌ nicht angefangen (D21-deferred) | — |
 | P2-1 TUI-Advanced-Terminal-Features | E5S10 | ❌ nicht angefangen | — |
@@ -344,8 +344,23 @@ Geliefert in WP6 (#240, Upstream-mcp.md-Parität):
   pro Session (kein Transcript-Record). Vorbestehend (nicht hier):
   `--mode rpc` hängt nicht-deterministisch auf Rust-only-Runs (auf Base
   reproduziert) — Follow-up-WP vorgeschlagen.
-- **E5S16 llama + E5S17 codemode: offen** (kein `rquickjs`, keine
-  Core-Tool-Implementationen).
+- **E5S16 llama: DONE (WP8, #242, 2026-12-10):** core-nativer llama-
+  Provider (src/provider/llama.rs): Router-Client (List/Props/Load/
+  Download, SSE-Watch + Poll-Cadences + Progress-Event-Shape nach
+  Upstream), HuggingFace-Client (Token-Discovery, Search, Details mit
+  handgeschriebenem Quantization-Matcher), Model-Resolution streamt über
+  den built-in `OpenAiDriver` (Upstream mappt llama auf
+  `openai-completions` — kein neuer Wire). Sidecar-llama-Hosting
+  entfernt. Node-free-e2e (Cache-Hit/miss, Tool-Call, `LLAMA_API_KEY`,
+  typed errors) + 14 Unit-Vektoren. Review: Completeness COMPLETE;
+  5 Bugs (3 MED: Unicode-Shard-Suffix-Panic, failed-download-still-
+  streams, kein Download-Deadline; 2 LOW: SSE-Watch-Timeout, Progress-
+  Overflow) + 1 Residual (HF-Size-Sum-Overflow) → 2 Fix-Runden →
+  Re-Review clean. v0-Scope (notiert): `/llama`-TUI-Manager (Progress-
+  Line als Ersatz), Classifier/Decision-Models, Chat-Template-Thinking-
+  Map, `auth login llama` (env-only), Runtime-`pi.setModel`.
+- **E5S17 codemode: offen** (kein `rquickjs`, keine Core-Tool-
+  Implementationen).
 
 ### P1-7 — RPC 1/33 Commands, kein Embedding-SDK (E5S3 + E5S14, backlog)
 
