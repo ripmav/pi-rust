@@ -298,3 +298,65 @@ fn e5s9_mcp_help_and_unknown_command() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Bug round 1 (WP6), bug 3 — the mcp.json race: 20 concurrent `pi mcp add`
+/// runs used to lose entries (the read-modify-write had no locking — 5 of
+/// 20 silently lost; a crash mid-write corrupted the file). The lock file +
+/// atomic temp-then-rename write must keep all 20. A corrupt file stays a
+/// typed error, and the lock is released even on that failure path (the
+/// next add works).
+#[test]
+fn e5s9_mcp_add_concurrent_no_lost_entries() {
+    let dir = tmp_dir("concurrent");
+    let agent = dir.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::thread::scope(|s| {
+        let agent = &agent;
+        let handles: Vec<_> = (0..20)
+            .map(|i| {
+                s.spawn(move || {
+                    let name = format!("server{i:02}");
+                    let args = ["add", name.as_str(), "--url", "http://127.0.0.1:9/m"];
+                    mcp(agent, &args)
+                })
+            })
+            .collect();
+        for (i, h) in handles.into_iter().enumerate() {
+            let run = h.join().expect("thread panicked");
+            assert_eq!(run.code, Some(0), "add #{i} failed\n{}", run.stderr);
+        }
+    });
+    let cfg = read_mcp_json(&agent);
+    let servers = cfg["mcpServers"].as_object().expect("mcpServers object");
+    assert_eq!(servers.len(), 20, "lost entries: {servers:?}");
+    for i in 0..20 {
+        assert!(
+            servers.contains_key(&format!("server{i:02}")),
+            "server{i:02} missing: {servers:?}"
+        );
+    }
+    // No lock/tmp leftovers after the runs.
+    assert!(!agent.join("mcp.json.lock").exists(), "stale lock file");
+    assert!(!agent.join("mcp.json.tmp").exists(), "stale tmp file");
+
+    // Corrupt file: still a typed error (exit 1) for add AND remove, the
+    // file is untouched, and the lock is released even on that failure
+    // path — a valid config afterwards adds fine (no stale lock).
+    std::fs::write(agent.join("mcp.json"), "not json {{{").unwrap();
+    let run = mcp(&agent, &["add", "x", "--url", "http://127.0.0.1:9/m"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("Could not update"), "{}", run.stderr);
+    let run = mcp(&agent, &["remove", "x"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("Could not update"), "{}", run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(agent.join("mcp.json")).unwrap(),
+        "not json {{{",
+        "the failed edits must not touch the corrupt file"
+    );
+    assert!(!agent.join("mcp.json.lock").exists(), "lock not released");
+    std::fs::write(agent.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let run = mcp(&agent, &["add", "x", "--url", "http://127.0.0.1:9/m"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

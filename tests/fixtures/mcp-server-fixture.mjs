@@ -14,6 +14,11 @@
  * spawns to pin that a configured server is connected exactly once (E3S3:
  * the core owns the connection; a live sidecar must not double-connect).
  *
+ * Bug round 1 (WP6): `--tools-only` — advertise no `resources` capability
+ * (the tools-only half of the list_mcp_resources deadlock repro); `--id-log
+ * <path>` — append `<method> <id>` for every JSON-RPC request received (the
+ * serve-loop id-continuation test reads the sequence).
+ *
  * E5S9: the server advertises the `resources` capability (two resources +
  * one template + `resources/read`) and sends `notifications/message` at the
  * initialize and tools/call lifecycle points — the core appends them to the
@@ -25,6 +30,9 @@ import { appendFileSync } from "node:fs";
 const dieAfterFirstCall = process.argv.includes("--die-after-first-call");
 const spawnLogIdx = process.argv.indexOf("--spawn-log");
 if (spawnLogIdx !== -1) appendFileSync(process.argv[spawnLogIdx + 1], `spawn ${process.pid}\n`);
+const toolsOnly = process.argv.includes("--tools-only");
+const idLogIdx = process.argv.indexOf("--id-log");
+const idLogPath = idLogIdx !== -1 ? process.argv[idLogIdx + 1] : null;
 let counter = 0;
 let calls = 0;
 
@@ -77,13 +85,18 @@ function send(obj) {
 }
 
 function handleMessage(msg) {
+	if (idLogPath !== null && msg.id !== undefined) {
+		appendFileSync(idLogPath, `${msg.method} ${msg.id}\n`);
+	}
 	if (msg.method === "initialize") {
 		send({
 			jsonrpc: "2.0",
 			id: msg.id,
 			result: {
 				protocolVersion: "2025-03-26",
-				capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
+				capabilities: toolsOnly
+					? { tools: { listChanged: false } }
+					: { tools: { listChanged: false }, resources: { listChanged: false } },
 				serverInfo: { name: "pi-rust-mcp-fixture", version: "1.0.0" },
 				instructions: "Fixture MCP server for pi-rust e2e tests",
 			},

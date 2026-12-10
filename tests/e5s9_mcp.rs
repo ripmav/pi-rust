@@ -9,6 +9,7 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -52,7 +53,9 @@ fn write_mcp_json(agent_dir: &std::path::Path, exposure: &str) {
 }
 
 /// One scenario run against the agent dir; asserts exit 0 and returns the
-/// event log + stdout.
+/// event log + stdout. Bounded (bug round 1): a hung run — e.g. the
+/// `list_mcp_resources` re-lock deadlock — is killed after 120 s so the
+/// test fails instead of hanging CI.
 fn scenario_run(
     dir: &std::path::Path,
     agent_dir: &std::path::Path,
@@ -64,21 +67,38 @@ fn scenario_run(
     });
     let scen = dir.join("scenario.json");
     std::fs::write(&scen, scenario.to_string()).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_pi-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-rust"))
         .arg("--agent-dir")
         .arg(agent_dir)
         .arg("--scenario")
         .arg(&scen)
         .arg("--session-file")
         .arg(dir.join("session.jsonl"))
-        .output()
-        .expect("running pi-rust");
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "pi-rust exited non-zero\n{stderr}"
-    );
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawning pi-rust");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            if !status.success() {
+                let out = child.wait_with_output().expect("wait");
+                panic!(
+                    "pi-rust exited {}\n{}",
+                    status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("pi-rust scenario hung (>120 s) — killed");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().expect("wait");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     (event_log(&stdout), stdout)
 }
@@ -350,6 +370,153 @@ fn e5s9_rpc_resource_tools_declared() {
         system["sections"].get("mcp_servers").is_none(),
         "direct-only server must not render the section: {}",
         system["sections"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Bug round 1 (WP6), bug 1 — the deadlock repro: a connected server
+/// WITHOUT resources + a `server` filter used to re-lock the `inner.servers`
+/// mutex inside `resource_server_names()` while the listing guard was held
+/// → the tool-call task blocked forever (the run hung; `scenario_run`'s
+/// bounded wait turns that into a fast failure). The typed "has no
+/// resources" error must come back instead, and the contrast paths (the
+/// unfiltered listing, the server WITH resources) must still work.
+#[test]
+fn e5s9_list_resources_server_filter_no_deadlock() {
+    let dir = tmp_dir("filter-deadlock");
+    let agent_dir = dir.join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let fixture = repo().join("tests/fixtures/mcp-server-fixture.mjs");
+    std::fs::write(
+        agent_dir.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "fixture": {
+                    "command": "node",
+                    "args": [fixture.to_string_lossy()],
+                    "exposure": "direct"
+                },
+                "toolsonly": {
+                    "command": "node",
+                    "args": [fixture.to_string_lossy(), "--tools-only"],
+                    "exposure": "direct"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (lines, stdout) = scenario_run(
+        &dir,
+        &agent_dir,
+        vec![
+            // The repro: the tools-only server, filtered — typed error, no hang.
+            json!({ "tool_call": { "name": "list_mcp_resources", "input": { "server": "toolsonly" } } }),
+            // Contrast: the server WITH resources still lists through the filter.
+            json!({ "tool_call": { "name": "list_mcp_resources", "input": { "server": "fixture" } } }),
+            json!({ "text": "filter done" }),
+        ],
+    );
+    let execs: Vec<&Value> = lines
+        .iter()
+        .filter(|l| l["kind"] == "tool_execution")
+        .collect();
+    let list_for = |server: &str| {
+        execs
+            .iter()
+            .find(|t| {
+                t["name"] == "list_mcp_resources"
+                    && t["input"]["server"] == Value::String(server.to_string())
+            })
+            .unwrap_or_else(|| panic!("list_mcp_resources for {server} missing\n{stdout}"))
+    };
+    // The tools-only filter: a typed tool error (is_error result, session
+    // continues), naming the server that HAS resources.
+    let denied = list_for("toolsonly");
+    assert_eq!(denied["blocked"], json!(false));
+    let summary = denied["result_summary"].as_str().unwrap();
+    assert!(
+        summary.contains("has no resources") && summary.contains("fixture"),
+        "typed error expected, got: {summary}"
+    );
+    // The contrast filter still lists the fixture's resources.
+    let allowed = list_for("fixture");
+    assert_eq!(allowed["blocked"], json!(false));
+    let summary = allowed["result_summary"].as_str().unwrap();
+    assert!(summary.contains("file://"), "{summary}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Bug round 1 (WP6), bug 2 — the id seam: the E5S9 handshake spends ids
+/// 2+ on tools/list + the resource pages, so the serve loop must continue
+/// that counter (a hardcoded restart at 3 reused the first page's id — a
+/// late/duplicate handshake response could be delivered to a later
+/// tools/call). The fixture's `--id-log` records every request id: the
+/// tools/call id must be past every handshake id, and no id is reused.
+#[test]
+fn e5s9_serve_loop_ids_continue_after_handshake() {
+    let dir = tmp_dir("id-seam");
+    let agent_dir = dir.join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let fixture = repo().join("tests/fixtures/mcp-server-fixture.mjs");
+    let id_log = dir.join("ids.log");
+    std::fs::write(
+        agent_dir.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "fixture": {
+                    "command": "node",
+                    "args": [fixture.to_string_lossy(), "--id-log", id_log.to_string_lossy()],
+                    "exposure": "direct"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_lines, stdout) = scenario_run(
+        &dir,
+        &agent_dir,
+        vec![
+            json!({ "tool_call": { "name": "mcp__fixture__echo", "input": { "text": "ids" } } }),
+            json!({ "text": "ids done" }),
+        ],
+    );
+    // The fixture is resource-capable: the handshake spends initialize=1,
+    // tools/list=2, resources/list=3, resources/templates/list=4.
+    let logged = std::fs::read_to_string(&id_log).expect("id log written");
+    let mut entries: Vec<(String, u64)> = logged
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let (method, id) = l.split_once(' ').expect("method id line");
+            (method.to_string(), id.parse().expect("numeric id"))
+        })
+        .collect();
+    entries.sort_by_key(|(_, id)| *id);
+    let ids: Vec<u64> = entries.iter().map(|(_, id)| *id).collect();
+    let mut sorted = ids.clone();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "reused request ids: {ids:?}");
+    let handshake_max = entries
+        .iter()
+        .filter(|(m, _)| {
+            matches!(
+                m.as_str(),
+                "initialize" | "tools/list" | "resources/list" | "resources/templates/list"
+            )
+        })
+        .map(|(_, id)| *id)
+        .max()
+        .expect("handshake requests logged");
+    let call_id = entries
+        .iter()
+        .find(|(m, _)| m == "tools/call")
+        .map(|(_, id)| *id)
+        .expect("tools/call logged");
+    assert!(
+        call_id > handshake_max,
+        "serve-loop id {call_id} reuses a handshake id (max {handshake_max}): {ids:?}\n{stdout}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,6 +15,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const HELP: &str = "\
 Usage:
@@ -128,6 +129,63 @@ fn valid_server_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// A sibling path of `path` with `suffix` appended to the file name
+/// (`mcp.json` → `mcp.json.lock` / `mcp.json.tmp`).
+fn sidecar_name(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("mcp.json");
+    path.with_file_name(format!("{name}{suffix}"))
+}
+
+/// Removes its lock file on drop.
+struct ConfigLock(PathBuf);
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Takes the `mcp.json.lock` lock file across the whole read-modify-write
+/// (bug round 1: 20 concurrent `pi mcp add` runs lost 5 entries — the
+/// read-modify-write had no locking). std-only advisory lock: `create_new`
+/// on the lock file, brief retry, then a typed error. A lock file older
+/// than 30 s is stale (its holder crashed) and is stolen.
+fn lock_config(path: &Path) -> Result<ConfigLock, String> {
+    let lock = sidecar_name(path, ".lock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(_) => return Ok(ConfigLock(lock)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(30));
+                if stale {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "another `pi mcp` process is editing the config (lock {}); retry",
+                        lock.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("{}: {e}", lock.display())),
+        }
+    }
+}
+
 /// Read an `mcp.json` (an empty config when missing), let `edit` change its
 /// `mcpServers`, and write it back (upstream `editMcpServers`; the file is
 /// created when missing, other content kept). Returns whether `edit` applied.
@@ -135,6 +193,8 @@ fn edit_mcp_servers(
     path: &Path,
     edit: &mut dyn FnMut(&mut serde_json::Map<String, Value>) -> bool,
 ) -> Result<bool, String> {
+    // Lock across the whole edit (bug round 1) — dropped on any return.
+    let _lock = lock_config(path)?;
     let text = if path.exists() {
         Some(std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
     } else {
@@ -170,8 +230,16 @@ fn edit_mcp_servers(
     }
     // v0: the rewrite normalizes to two-space indent + sorted keys
     // (serde_json has no preserve_order here) — entries untouched.
+    // Atomic write (bug round 1): temp file + rename — a crash mid-write
+    // can no longer leave a corrupt mcp.json. Serialized by the lock above,
+    // so the fixed temp name cannot collide.
     let out = serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{out}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    let tmp = sidecar_name(path, ".tmp");
+    std::fs::write(&tmp, format!("{out}\n")).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })?;
     Ok(true)
 }
 

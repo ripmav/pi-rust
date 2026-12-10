@@ -1314,11 +1314,26 @@ impl McpHost {
         }
         if let Some(name) = server {
             self.ensure_connected(name).await?;
-            let g = self.inner.servers.lock().unwrap();
-            let s = g
-                .get(name)
-                .ok_or_else(|| format!("unknown MCP server \"{name}\""))?;
-            if !s.has_resources {
+            // Clone the listing out under the lock, then drop the guard:
+            // `resource_server_names()` re-locks the same non-reentrant
+            // mutex (bug round 1 — holding the guard across it deadlocked
+            // the tool-call task forever on a server without resources).
+            let listing = {
+                let g = self.inner.servers.lock().unwrap();
+                let s = g
+                    .get(name)
+                    .ok_or_else(|| format!("unknown MCP server \"{name}\""))?;
+                if !s.has_resources {
+                    None
+                } else {
+                    let items = match key {
+                        "resources" => &s.resources,
+                        _ => &s.templates,
+                    };
+                    Some(Self::tagged_items(name, items))
+                }
+            };
+            let Some(items) = listing else {
                 let available = self.resource_server_names().join(", ");
                 return Err(format!(
                     "MCP server \"{name}\" has no resources{}",
@@ -1328,14 +1343,10 @@ impl McpHost {
                         format!(". Servers with resources: {available}")
                     }
                 ));
-            }
-            let items = match key {
-                "resources" => &s.resources,
-                _ => &s.templates,
             };
             let mut obj = serde_json::Map::new();
             obj.insert("server".into(), json!(name));
-            obj.insert(key.into(), json!(Self::tagged_items(name, items)));
+            obj.insert(key.into(), json!(items));
             return Ok(Value::Object(obj));
         }
         // No server filter: wait for every enabled server (upstream: the
@@ -2092,6 +2103,11 @@ async fn stdio_actor(
         Ok::<_, String>(init)
     }
     .await;
+    // One id counter across handshake AND serve loop (bug round 1): the
+    // handshake spends ids 2+ on tools/list and the resource pages, so the
+    // serve loop must continue it — a hardcoded restart could hand a late
+    // handshake response to a later tools/call.
+    let mut next_id = 2u64;
     let (tools, has_resources, resources, templates, instructions) = match handshake {
         Err(e) => {
             let _ = update_tx.send(ServerUpdate::Failed {
@@ -2107,7 +2123,6 @@ async fn stdio_actor(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string);
-            let mut next_id = 2u64;
             // Servers without the tools capability (prompts/resources only)
             // do not answer tools/list (upstream).
             let tools = if init
@@ -2214,8 +2229,8 @@ async fn stdio_actor(
     });
 
     // Serving loop: tools/call requests + the tools_list_changed refresh,
-    // until the host closes or the server exits.
-    let mut next_id = 3u64;
+    // until the host closes or the server exits. `next_id` continues the
+    // handshake's counter (hoisted above).
     let mut pending: HashMap<u64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
     let mut refresh: Option<u64> = None; // in-flight tools/list id
     loop {
