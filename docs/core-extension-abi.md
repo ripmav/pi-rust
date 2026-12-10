@@ -551,8 +551,10 @@ Rust user peer **or** a `core-ext/` dir holding at least one packed
 extensions are unavailable on a Rust-only run — `tool_search` is the
 exception since E5S15 (the core hosts it natively — `src/tool_search.rs`,
 declared while searchable MCP tools exist; the sidecar's built-in
-hosting was removed); llama/codemode stay sidecar-side until E5S16/E5S17
-— and the `BridgeClient` for the sidecar slot is
+hosting was removed), and `llama` since E5S16 (the core hosts the
+llama.cpp provider natively — `src/provider/llama.rs`; the sidecar's
+built-in hosting was removed); codemode stays sidecar-side until
+E5S17 — and the `BridgeClient` for the sidecar slot is
 dead — the existing "sidecar unavailable" protocol path (no `ready`,
 decisions resolve to protocol defaults).
 
@@ -562,8 +564,9 @@ What STILL forces a Node spawn:
 - **a run without Rust-native work** — no TS extension AND no Rust user
   peer AND no packed `core-ext/` libraries (a plain run, or the dev
   tree, whose `core-ext/` source dirs carry no packed libraries). The
-  sidecar's js/ts built-ins (llama/codemode) keep working until their
-  own core-native stories (tool_search is core-native since E5S15).
+  sidecar's js/ts built-ins (codemode) keep working until their
+  own core-native stories (tool_search is core-native since E5S15,
+  llama since E5S16).
 
 The pre-scan is **file-based** (`has_packed_libraries` — a directory
 listing, no load): a source tree that only *has* `core-ext/` crates
