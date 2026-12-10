@@ -371,6 +371,62 @@ fn e5s15_scenario_search_no_match_and_typed_errors() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// E5S15 bug round 1 (MED): `limit` is declared `"type": "number"` and
+/// upstream checks `Number.isInteger(max)` on a JS double — an integral
+/// float (`8.0`, what a float-serializing gateway emits for `8`) must
+/// behave like `8`, and a huge integral float (`1e19`, upstream-valid)
+/// must be accepted via the saturating cast. Genuinely non-integral /
+/// non-positive / non-number limits keep the typed error.
+#[test]
+fn e5s15_scenario_search_float_limit() {
+    let tmp = tmp_dir("float-limit");
+    let core_ext = packed_hello(&tmp);
+    let fake_node = fake_node(&tmp);
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    write_mcp_json(&agent, "deferred");
+    rust_only_scenario_run(
+        &tmp,
+        &core_ext,
+        &fake_node,
+        vec![
+            // `8.0` behaves like `8`: the same single-tool load as T-01.
+            json!({ "tool_call": { "name": "tool_search", "input": { "query": "text input", "limit": 8.0 } } }),
+            // Non-integral / non-positive / non-number: the typed error.
+            json!({ "tool_call": { "name": "tool_search", "input": { "query": "echo", "limit": 8.5 } } }),
+            json!({ "tool_call": { "name": "tool_search", "input": { "query": "echo", "limit": -1 } } }),
+            json!({ "tool_call": { "name": "tool_search", "input": { "query": "echo", "limit": "8" } } }),
+            // `1e19` passes the limit gate (saturating cast, upstream
+            // `Number.isInteger(1e19)`) — the query matches nothing, so a
+            // successful empty result, NOT a limit error.
+            json!({ "tool_call": { "name": "tool_search", "input": { "query": "zzz nothing matches", "limit": 1e19 } } }),
+            json!({ "text": "float limit done" }),
+        ],
+    );
+    let results = tool_results(&tmp.join("session.jsonl"), "tool_search");
+    assert_eq!(results.len(), 5, "five tool_search results");
+    // The float limit succeeds and loads exactly like the integer limit
+    // (the byte-exact upstream result text of T-01's first search).
+    assert_eq!(
+        results[0].0,
+        vec![
+            "Loaded 1 tool. They are available from your next call:\n- mcp__fixture__echo: Returns the input text prefixed with echo:"
+        ],
+        "{:?}",
+        results[0]
+    );
+    assert!(!results[0].1, "limit 8.0 must not be an error");
+    // The invalid limits keep the typed error (the session continues).
+    for r in results.iter().skip(1).take(3) {
+        assert_eq!(r.0, vec!["limit must be a positive integer"], "{r:?}");
+        assert!(r.1, "an invalid limit must be an error result");
+    }
+    // `1e19` passed the limit gate (a successful empty result).
+    assert_eq!(results[4].0, vec!["No matching tools found."]);
+    assert!(!results[4].1);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Wait until the fixture server's `initialized` line lands in mcp.log
 /// (the E5S9 lifecycle log) — the deterministic pre-prompt gate for the
 /// declaration tests (the deferred server connects in the background; the

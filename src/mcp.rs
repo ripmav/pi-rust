@@ -767,9 +767,6 @@ struct Inner {
     /// First-prompt wait already happened (upstream `waitedForStartup`,
     /// once per session = once per process here).
     waited: AtomicBool,
-    /// The first-`tool_search` indirect-server wait already happened (the
-    /// `waited` pattern for the searchable half, E5S15).
-    waited_indirect: AtomicBool,
 }
 
 impl McpHost {
@@ -816,7 +813,6 @@ impl McpHost {
                     gen_seq: AtomicU64::new(0),
                     closed: AtomicBool::new(false),
                     waited: AtomicBool::new(false),
-                    waited_indirect: AtomicBool::new(false),
                 }),
             },
             warnings,
@@ -1144,16 +1140,15 @@ impl McpHost {
         self.rebuild_tools();
     }
 
-    /// The first `tool_search` call waits for the servers whose configured
-    /// exposure can carry searchable tools (settled = connected or failed;
-    /// 10 s cap, once per session — the `await_direct` pattern for the
-    /// searchable half; upstream: "codemode scripts, `tool_search`, and
-    /// the resource tools wait for the servers they need when they run",
-    /// mcp/index.ts).
+    /// Waits for the servers whose configured exposure can carry
+    /// searchable tools (settled = connected or failed), ON EVERY call —
+    /// upstream's `tool_call` hook waits per call (`waitForServers`,
+    /// mcp/index.ts; `tool_search` declares `reachesTools: () => "all"`):
+    /// a search issued while a later server is still `Starting` must not
+    /// silently miss that server's tools. The 10 s cap PER CALL is the
+    /// house pattern (the `await_direct` analog): a dead server must not
+    /// hang a run — upstream's uncapped wait would.
     pub async fn await_indirect(&self) {
-        if self.inner.waited_indirect.swap(true, Ordering::SeqCst) {
-            return;
-        }
         let deadline = Instant::now() + Duration::from_millis(STARTUP_WAIT_MS);
         loop {
             let unsettled = {
@@ -3396,6 +3391,61 @@ mod tests {
         host.await_direct().await;
         host.close().await;
         assert!(host.declared_tools().is_empty());
+    }
+
+    // --- await_indirect (E5S15 bug round 1: the wait re-arms per call) ---
+
+    /// Flips a server's connection state (the tests never spawn actors).
+    fn set_conn_state(host: &McpHost, name: &str, state: ConnState) {
+        host.inner
+            .servers
+            .lock()
+            .unwrap()
+            .get_mut(name)
+            .unwrap()
+            .state = state;
+    }
+
+    /// Upstream waits for pending servers on EVERY `tool_search` call (the
+    /// `tool_call` hook → `waitForServers`; `reachesTools: () => "all"`).
+    /// The once-per-session gate made a search issued while a later server
+    /// was still `Starting` silently miss that server's tools. The wait
+    /// must re-arm per call: with a `Starting` indirect server present the
+    /// call blocks until it settles — the SECOND consecutive call waits
+    /// again (the old gate returned instantly here).
+    #[tokio::test]
+    async fn await_indirect_re_arms_per_call() {
+        let (host, _) = McpHost::new(
+            Some(&json!({"mcpServers": {
+                "slow": { "url": "http://127.0.0.1:1/m", "exposure": "codemode" }
+            }})),
+            Path::new("."),
+        );
+        let host = Arc::new(host);
+        // Settle `slow` so the first call is a no-op wait — this also
+        // consumed the old once-per-session gate.
+        set_conn_state(&host, "slow", ConnState::Connected);
+        host.await_indirect().await;
+
+        // The reviewer's failure mode: a later server is still `Starting`
+        // when the second search runs. A background task settles it after
+        // 150 ms; the re-armed wait cannot return before the settle, so an
+        // elapsed time under the settle delay proves the instant return of
+        // the consumed gate.
+        set_conn_state(&host, "slow", ConnState::Starting);
+        let settling = Arc::clone(&host);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            set_conn_state(&settling, "slow", ConnState::Connected);
+        });
+        let start = Instant::now();
+        host.await_indirect().await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "the second call must re-arm the wait (returned after {elapsed:?})"
+        );
+        host.close().await;
     }
 
     #[tokio::test]
