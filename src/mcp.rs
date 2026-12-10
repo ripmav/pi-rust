@@ -44,14 +44,16 @@
 //! OAuth/`auth` server fields (typed skip — E3S6 backlog), HTTP-server
 //! resources (the stdio fixture covers the acceptance; stdio only),
 //! resource-list pagination at call time (pages are fetched at connect),
-//! and codemode/deferred reachability (no core codemode/tool_search — such
-//! tools are registered but only reachable by explicit name; codemode
-//! auto-activation rides E5S17).
+//! and the resource tools' codemode/deferred reachability (they stay
+//! direct-only until E5S17). E5S15: the servers' codemode/deferred tools
+//! are searchable through the core-native `tool_search`
+//! (src/tool_search.rs) — a call declares the matches for the next model
+//! call; codemode auto-activation still rides E5S17.
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -199,6 +201,15 @@ pub fn configured_exposures(cfg: &ServerConfig) -> Vec<String> {
 /// first prompt waits for it (upstream `hasDirectTools`).
 pub fn has_direct_tools(cfg: &ServerConfig) -> bool {
     configured_exposures(cfg).contains(&"direct".to_string())
+}
+
+/// Whether some of the server's tools can have `codemode`/`deferred`
+/// exposure — the `tool_search` searchable set — so the first
+/// `tool_search` waits for its connection (upstream: tool_search waits
+/// for the servers it needs when it runs, mcp/index.ts).
+pub fn has_indirect_tools(cfg: &ServerConfig) -> bool {
+    let exposures = configured_exposures(cfg);
+    exposures.contains(&"codemode".to_string()) || exposures.contains(&"deferred".to_string())
 }
 
 /// Upstream `resolve-config-value` template resolution (minus command
@@ -590,6 +601,14 @@ pub struct ToolEntry {
     pub exposure: String,
 }
 
+/// One searchable tool for `tool_search` (E5S15): the ranker document +
+/// the description the result names (upstream
+/// `candidates.find(...).description`).
+pub struct SearchCandidate {
+    pub document: crate::tool_search::ToolSearchDocument,
+    pub description: String,
+}
+
 impl ToolEntry {
     /// The `ready.tools` entry shape the core's merged tool set consumes.
     fn to_json(&self) -> Value {
@@ -733,9 +752,13 @@ struct Inner {
     /// Sanitized tool name -> (server, original tool); hidden tools are
     /// excluded (unreachable, upstream).
     by_name: Mutex<HashMap<String, (String, String)>>,
-    /// `direct`-exposure tools in the `ready.tools` entry shape — what
-    /// the model is declared.
+    /// The tools declared to the model in the `ready.tools` entry shape:
+    /// the `direct`-exposure tools, the `tool_search`-loaded ones and the
+    /// `tool_search` tool itself while searchable tools exist (E5S15).
     declared: Mutex<Vec<Value>>,
+    /// The tool names `tool_search` loaded (E5S15): they join the declared
+    /// set (like `direct` tools) from the next model call on.
+    loaded: Mutex<BTreeSet<String>>,
     update_tx: mpsc::UnboundedSender<ServerUpdate>,
     update_rx: Mutex<Option<mpsc::UnboundedReceiver<ServerUpdate>>>,
     cwd: PathBuf,
@@ -744,6 +767,9 @@ struct Inner {
     /// First-prompt wait already happened (upstream `waitedForStartup`,
     /// once per session = once per process here).
     waited: AtomicBool,
+    /// The first-`tool_search` indirect-server wait already happened (the
+    /// `waited` pattern for the searchable half, E5S15).
+    waited_indirect: AtomicBool,
 }
 
 impl McpHost {
@@ -783,12 +809,14 @@ impl McpHost {
                     tools: Mutex::new(Vec::new()),
                     by_name: Mutex::new(HashMap::new()),
                     declared: Mutex::new(Vec::new()),
+                    loaded: Mutex::new(BTreeSet::new()),
                     update_tx,
                     update_rx: Mutex::new(Some(update_rx)),
                     cwd: cwd.to_path_buf(),
                     gen_seq: AtomicU64::new(0),
                     closed: AtomicBool::new(false),
                     waited: AtomicBool::new(false),
+                    waited_indirect: AtomicBool::new(false),
                 }),
             },
             warnings,
@@ -859,8 +887,10 @@ impl McpHost {
         self.inner.by_name.lock().unwrap().get(tool_name).cloned()
     }
 
-    /// The `direct`-exposure tools, in the `ready.tools` entry shape —
-    /// what the model is declared (E3S3: core-native, sidecar optional).
+    /// The tools declared to the model (E3S3: core-native, sidecar
+    /// optional): the `direct`-exposure tools, the `tool_search`-loaded
+    /// ones, and `tool_search` itself while searchable tools exist
+    /// (E5S15) — in the `ready.tools` entry shape.
     pub fn declared_tools(&self) -> Vec<Value> {
         self.inner.declared.lock().unwrap().clone()
     }
@@ -953,9 +983,12 @@ impl McpHost {
     /// winner does not depend on list order.
     fn rebuild_tools(&self) {
         let servers = self.inner.servers.lock().unwrap();
+        // E5S15: the tools `tool_search` loaded join the declared set.
+        let loaded = self.inner.loaded.lock().unwrap().clone();
         let mut by_name: HashMap<String, (String, String)> = HashMap::new();
         let mut tools: Vec<ToolEntry> = Vec::new();
         let mut declared: Vec<Value> = Vec::new();
+        let mut has_searchable = false;
         for (server, srv) in servers.iter() {
             if srv.state != ConnState::Connected {
                 continue;
@@ -995,8 +1028,11 @@ impl McpHost {
                     parameters: normalize_input_schema(&t.input_schema),
                     exposure: exposure.clone(),
                 };
-                if exposure == "direct" {
+                if exposure == "direct" || loaded.contains(&name) {
                     declared.push(entry.to_json());
+                }
+                if matches!(exposure.as_str(), "codemode" | "deferred") {
+                    has_searchable = true;
                 }
                 tools.push(entry);
             }
@@ -1005,8 +1041,8 @@ impl McpHost {
         // every connected server that offers resources (server exposure not
         // `hidden`) and are declared with the widest exposure among those
         // servers (`direct`, then `codemode` or `deferred`). v0: only
-        // `direct` is reachable — no codemode/tool_search to carry the
-        // others (E5S17).
+        // `direct` is declared — `tool_search` (E5S15) carries the servers'
+        // tools; the resource tools' indirect reachability rides E5S17.
         let res_exposures: Vec<String> = servers
             .values()
             .filter(|s| {
@@ -1029,9 +1065,114 @@ impl McpHost {
                 }));
             }
         }
+        // E5S15: `tool_search` is declared while searchable tools exist
+        // (the upstream activation: the MCP side activates it when servers
+        // carry deferred tools, mcp/index.ts; the core form covers both
+        // non-direct exposures until E5S17 brings codemode). No MCP tools
+        // → not declared.
+        if has_searchable {
+            declared.push(crate::tool_search::definition());
+        }
         *self.inner.tools.lock().unwrap() = tools;
         *self.inner.by_name.lock().unwrap() = by_name;
         *self.inner.declared.lock().unwrap() = declared;
+    }
+
+    /// The `tool_search` ranker documents (E5S15): the connected,
+    /// non-hidden tools whose exposure is `codemode`/`deferred` (the
+    /// upstream `isSearchable` set) and that are not loaded yet — in the
+    /// host table order (server name-sorted, tool list order —
+    /// deterministic). The namespace text is the upstream MCP namespace:
+    /// `mcp__<server>` + the config `description` + the initialize
+    /// `instructions` (mcp/index.ts `registerTools`).
+    pub fn tool_search_documents(&self) -> Vec<SearchCandidate> {
+        // Server namespace texts first (the `servers` lock releases before
+        // the table locks — one lock order everywhere).
+        let namespaces: HashMap<String, String> = {
+            let g = self.inner.servers.lock().unwrap();
+            g.iter()
+                .map(|(name, s)| {
+                    let description = s
+                        .cfg
+                        .raw
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let instructions = s.instructions.as_deref().unwrap_or("");
+                    (
+                        name.clone(),
+                        format!("{} {description} {instructions}", mcp_namespace(name)),
+                    )
+                })
+                .collect()
+        };
+        let loaded: BTreeSet<String> = self.inner.loaded.lock().unwrap().clone();
+        let tools = self.inner.tools.lock().unwrap();
+        let by_name = self.inner.by_name.lock().unwrap();
+        tools
+            .iter()
+            .filter(|t| {
+                (t.exposure == "codemode" || t.exposure == "deferred") && !loaded.contains(&t.name)
+            })
+            .filter_map(|t| {
+                let (server, _) = by_name.get(&t.name)?;
+                Some(SearchCandidate {
+                    document: crate::tool_search::create_document(
+                        &t.name,
+                        &t.description,
+                        &t.parameters,
+                        namespaces.get(server).map(String::as_str).unwrap_or(""),
+                    ),
+                    description: t.description.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// `tool_search` loaded these tools (E5S15 — upstream
+    /// `setActiveTools`): they join the declared set (like `direct`
+    /// tools) from the next model call on. The activation record is the
+    /// rebuilt declaration set; the loaded names survive a server
+    /// reconnect under the same name.
+    pub fn load_tools(&self, names: &[String]) {
+        {
+            let mut g = self.inner.loaded.lock().unwrap();
+            for n in names {
+                g.insert(n.clone());
+            }
+        }
+        self.rebuild_tools();
+    }
+
+    /// The first `tool_search` call waits for the servers whose configured
+    /// exposure can carry searchable tools (settled = connected or failed;
+    /// 10 s cap, once per session — the `await_direct` pattern for the
+    /// searchable half; upstream: "codemode scripts, `tool_search`, and
+    /// the resource tools wait for the servers they need when they run",
+    /// mcp/index.ts).
+    pub async fn await_indirect(&self) {
+        if self.inner.waited_indirect.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(STARTUP_WAIT_MS);
+        loop {
+            let unsettled = {
+                let g = self.inner.servers.lock().unwrap();
+                g.values().any(|s| {
+                    s.cfg.enabled && s.state == ConnState::Starting && has_indirect_tools(&s.cfg)
+                })
+            };
+            if !unsettled {
+                return;
+            }
+            if Instant::now() >= deadline {
+                crate::corelog::line(
+                    "[core] mcp: indirect servers are still connecting; tool_search sees their tools once connected",
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Starts one connect attempt for the server (idempotent per

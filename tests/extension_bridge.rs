@@ -2357,8 +2357,9 @@ fn wp702_mcp_config_stdio_round_trip() {
 /// same path as configured servers. Pins (the pre-follow-up RED: the tool
 /// was neither declared nor callable, the server never spawned, and the
 /// change event carried no extension server):
-/// - ready carries 5 extensions (fixture + probe + the 3 builtins — NO
-///   `builtin:mcp`: the sidecar still hosts nothing, E3S5);
+/// - ready carries 4 extensions (fixture + probe + the 2 builtins
+///   codemode/llama — NO `builtin:mcp`: the sidecar still hosts nothing,
+///   E3S5; NO `builtin:tool-search`: core-native since E5S15);
 /// - the registered server's tools ARE declared to the model (exposure
 ///   direct) and a call executes natively (the sidecar has no MCP host
 ///   code at all — pinned negative in sidecar/smoke.mjs (m) — so a bridge
@@ -2406,11 +2407,12 @@ fn wp1405_register_mcp_server_not_hosted_pin() {
         "pi-rust exited non-zero\n{stderr}"
     );
     // The extensions load (the API call is accepted by the unmodified
-    // runner): 5 = register fixture + mcp-tools-probe + the 3 builtins
-    // (the built-in mcp extension is gone — E3S5; a re-added sidecar host
-    // would be a 6th).
+    // runner): 4 = register fixture + mcp-tools-probe + the 2 builtins
+    // (codemode/llama — the built-in mcp extension is gone, E3S5; the
+    // built-in tool-search is core-native, E5S15; a re-added sidecar host
+    // would be a 5th).
     assert!(
-        stderr.contains("ready: 5 extensions"),
+        stderr.contains("ready: 4 extensions"),
         "the fixtures must load (positive control)\n{stderr}"
     );
 

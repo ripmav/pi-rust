@@ -931,6 +931,14 @@ async fn run_tool(
     {
         return Ok(core_resource_tool_call(ctx, name, input).await);
     }
+    // E5S15: the core-native `tool_search` (upstream
+    // `extensions/tool-search`) — ranks the host's searchable MCP tools
+    // (codemode/deferred exposure) and declares the matches for the next
+    // model call. An extension tool of the same name still wins (upstream:
+    // the built-in is replaceable).
+    if !ext_hit && name == crate::tool_search::TOOL_SEARCH_TOOL_NAME {
+        return Ok(core_tool_search_call(ctx, input).await);
+    }
     // WP-702: MCP tool names (upstream `mcp__<server>__<tool>` scheme and the
     // resource tools) are bridge-routable even when the server never connected
     // (no entry in ext_tools): the sidecar answers "Unknown extension tool" and
@@ -1066,6 +1074,60 @@ async fn core_resource_tool_call(ctx: &Core, name: &str, input: &Value) -> tools
             is_error: true,
             terminate: false,
         },
+    }
+}
+
+/// E5S15: one `tool_search` call (upstream
+/// `createToolSearchToolDefinition`'s execute): validate (typed errors —
+/// never a model-script abort), wait for the searchable servers, rank the
+/// host's documents (BM25, upstream), declare the matches (the host's
+/// loaded set → `rebuild_tools` → the next turn's `merged_tool_defs`),
+/// and answer with the upstream text shape + `details.loaded`.
+async fn core_tool_search_call(ctx: &Core, input: &Value) -> tools::ExecResult {
+    let typed_error = |text: &str| tools::ExecResult {
+        content: json!([{ "type": "text", "text": text }]),
+        details: json!({}),
+        is_error: true,
+        terminate: false,
+    };
+    let query = input.get("query").and_then(Value::as_str).unwrap_or("");
+    if query.trim().is_empty() {
+        return typed_error("query must not be empty");
+    }
+    // Upstream: `limit ?? DEFAULT`, then a positive integer.
+    let max = match input.get("limit") {
+        None => crate::tool_search::DEFAULT_TOOL_SEARCH_LIMIT,
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(v) if v > 0 => v,
+            _ => return typed_error("limit must be a positive integer"),
+        },
+        Some(_) => return typed_error("limit must be a positive integer"),
+    };
+    // Upstream: tool_search waits for the servers it needs when it runs.
+    ctx.mcp.await_indirect().await;
+    let candidates = ctx.mcp.tool_search_documents();
+    let documents: Vec<crate::tool_search::ToolSearchDocument> =
+        candidates.iter().map(|c| c.document.clone()).collect();
+    let matches = crate::tool_search::rank(query, &documents, max as usize);
+    let names: Vec<String> = matches.iter().map(|m| m.name.clone()).collect();
+    ctx.mcp.load_tools(&names);
+    let loaded: Vec<(&str, &str)> = matches
+        .iter()
+        .filter_map(|m| {
+            candidates
+                .iter()
+                .find(|c| c.document.name == m.name)
+                .map(|c| (m.name.as_str(), c.description.as_str()))
+        })
+        .collect();
+    tools::ExecResult {
+        content: json!([{
+            "type": "text",
+            "text": crate::tool_search::result_text(&loaded)
+        }]),
+        details: json!({ "loaded": names }),
+        is_error: false,
+        terminate: false,
     }
 }
 
