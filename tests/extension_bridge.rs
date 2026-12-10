@@ -2357,10 +2357,10 @@ fn wp702_mcp_config_stdio_round_trip() {
 /// same path as configured servers. Pins (the pre-follow-up RED: the tool
 /// was neither declared nor callable, the server never spawned, and the
 /// change event carried no extension server):
-/// - ready carries 3 extensions (fixture + probe + the 1 builtin codemode
-///   — NO `builtin:mcp`: the sidecar still hosts nothing, E3S5; NO
-///   `builtin:tool-search`: core-native since E5S15; NO `builtin:llama`:
-///   core-native since E5S16);
+/// - ready carries 2 extensions (fixture + probe — NO builtins: the sidecar
+///   hosts nothing since E5S17 (codemode is core-native, `src/codemode/`);
+///   NO `builtin:mcp` (E3S5); NO `builtin:tool-search` (E5S15); NO
+///   `builtin:llama` (E5S16));
 /// - the registered server's tools ARE declared to the model (exposure
 ///   direct) and a call executes natively (the sidecar has no MCP host
 ///   code at all — pinned negative in sidecar/smoke.mjs (m) — so a bridge
@@ -2408,12 +2408,12 @@ fn wp1405_register_mcp_server_not_hosted_pin() {
         "pi-rust exited non-zero\n{stderr}"
     );
     // The extensions load (the API call is accepted by the unmodified
-    // runner): 3 = register fixture + mcp-tools-probe + the 1 builtin
-    // (codemode — the built-in mcp extension is gone, E3S5; tool-search is
-    // core-native, E5S15; llama is core-native, E5S16; a re-added sidecar
-    // host would be a 4th).
+    // runner): 2 = register fixture + mcp-tools-probe (the sidecar hosts NO
+    // builtins — codemode is core-native, E5S17 `src/codemode/`; the built-in
+    // mcp extension is gone, E3S5; tool-search is core-native, E5S15; llama is
+    // core-native, E5S16; a re-added sidecar host would be a 3rd).
     assert!(
-        stderr.contains("ready: 3 extensions"),
+        stderr.contains("ready: 2 extensions"),
         "the fixtures must load (positive control)\n{stderr}"
     );
 
@@ -3732,12 +3732,14 @@ fn wp1003_deferred_tool_activated_mid_run() {
     );
 }
 
-// ---- WP-1004 (codemode hosting): sandbox execution + nested tools -----------
+// ---- WP-1004 (codemode): sandbox execution + nested tools ------------------
 
-/// The built-in codemode extension is hosted by the sidecar: a codemode tool
-/// call runs the QuickJS sandbox, and a `tools.<name>(...)` call inside the
-/// script round-trips through the bridge (tool_call_request → core → the
-/// normal tool_call decision → back into the sandbox).
+/// The codemode built-in (core-native since E5S17, `src/codemode/`) runs a
+/// QuickJS sandbox script, and a `tools.<name>(...)` call inside the script
+/// round-trips through the normal pipeline. This pins the nested call to an
+/// EXTENSION tool (`echo_param`, registered by a TS extension over the
+/// sidecar bridge) — the core-native sandbox reaches extension tools through
+/// `execute_tool_call` just like built-ins.
 #[test]
 fn wp1004_codemode_runs_script_and_nested_tool() {
     let tmp = std::env::temp_dir().join(format!("pi-rust-wp1004-{}", std::process::id()));

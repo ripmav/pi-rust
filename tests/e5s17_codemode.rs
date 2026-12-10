@@ -1,0 +1,556 @@
+//! E5S17 e2e (WP9): the core-native `codemode` built-in — a codemode script
+//! runs in the embedded QuickJS sandbox on a NODE-FREE run (the e5s15
+//! Rust-only harness: a packed `core-ext/` + a fake `node` that would mark a
+//! spawn — the sidecar-skip report is asserted on every run), and the
+//! reference script set produces the pinned outputs.
+//!
+//! Coverage (the task's acceptance criteria):
+//! - a reference set of scripts (text/tools/console/store/load/exit/image/
+//!   models) runs and yields the pinned result shape;
+//! - a nested tool call goes through the normal pipeline: the permission-gate
+//!   core extension blocks it and the block surfaces as the upstream error in
+//!   the script;
+//! - `store()`/`load()` round-trip through `codemode-store` session entries;
+//! - `models.classify()`/`generateImages()` reject with the typed E5S11 error;
+//! - the sidecar no longer registers the codemode built-in (source level).
+
+use serde_json::{json, Value};
+use sha2::Digest;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pi-rust-e5s17-{tag}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn lib_ext() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "dylib"
+    } else if cfg!(windows) {
+        "dll"
+    } else {
+        "so"
+    }
+}
+
+fn sha256_of(path: &Path) -> String {
+    let mut h = sha2::Sha256::new();
+    h.update(std::fs::read(path).unwrap());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Serialized core-ext builds: parallel tests would each spawn their own
+/// `cargo build -p <pkg>` into the SHARED target dir.
+static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Build the real core-extension cdylib for `pkg` and pack it into a
+/// `core-ext/`-layout dir (the e5s15/core_ext pattern) — the Rust-only
+/// sidecar-skip trigger.
+fn packed_ext(pkg: &str, tmp: &Path) -> PathBuf {
+    let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stem = pkg.replace('-', "_");
+    let candidates = || {
+        ["lib", ""]
+            .iter()
+            .map(|pre| format!("{pre}{stem}"))
+            .map(|s| {
+                repo()
+                    .join("target/debug")
+                    .join(format!("{s}.{}", lib_ext()))
+            })
+            .find(|p| p.exists())
+    };
+    let build = || {
+        let st = Command::new("cargo")
+            .args(["build", "-p", pkg])
+            .current_dir(repo())
+            .output()
+            .expect("cargo build of the core extension");
+        assert!(
+            st.status.success(),
+            "cargo build {pkg}: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+    };
+    build();
+    let built = candidates()
+        .or_else(|| {
+            build();
+            candidates()
+        })
+        .unwrap_or_else(|| panic!("{pkg} cdylib missing in target/debug after retry"));
+    let dir = tmp.join("core-ext");
+    std::fs::create_dir_all(&dir).unwrap();
+    let packed = dir.join(format!("libpi-ext-{pkg}.{}", lib_ext()));
+    std::fs::copy(&built, &packed).unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        json!({ "extensions": [{ "name": pkg, "apiVersion": 2, "sha256": sha256_of(&packed) }] })
+            .to_string(),
+    )
+    .unwrap();
+    dir
+}
+
+/// A fake `node` that leaves a marker file — `PI_RUST_NODE` (the sidecar's
+/// node); a spawned sidecar marks the run (the e5s15 pattern).
+fn mk_fake_node(tmp: &Path) -> PathBuf {
+    let marker = tmp.join("node-was-called");
+    if cfg!(windows) {
+        let p = tmp.join("fake-node.bat");
+        std::fs::write(
+            &p,
+            format!(
+                "@echo off\r\n> \"{}\" echo called\r\nexit /b 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        p
+    } else {
+        let p = tmp.join("fake-node.sh");
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\necho called > {}\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+}
+
+/// One codemode script on a Rust-only run: the fake model calls `codemode`
+/// with `code`, then ends. Returns the codemode toolResult (content blocks,
+/// isError, details) read from the session file. Asserts exit 0, the
+/// sidecar-skip report, and no Node spawn.
+fn run_codemode(tmp: &Path, core_ext_dir: &Path, fake_node_path: &Path, code: &str) -> Value {
+    // A fresh session per run (the scenario runner appends to an existing
+    // session file — reused tmp dirs would otherwise accumulate).
+    let _ = std::fs::remove_file(tmp.join("session.jsonl"));
+    let scenario = json!({
+        "user_messages": ["run the script"],
+        "model_scripts": [[
+            { "tool_call": { "name": "codemode", "input": { "code": code } } },
+            { "text": "done" }
+        ]]
+    });
+    let scen = tmp.join("scenario.json");
+    std::fs::write(&scen, scenario.to_string()).unwrap();
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-rust"))
+        .arg("--scenario")
+        .arg(&scen)
+        .arg("--session-file")
+        .arg(tmp.join("session.jsonl"))
+        .arg("--agent-dir")
+        .arg(&agent)
+        .current_dir(tmp) // the clean project dir (no TS extension anywhere)
+        .env("PI_RUST_CORE_EXT_DIR", core_ext_dir)
+        .env("PI_RUST_NODE", fake_node_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawning pi-rust");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            if !status.success() {
+                let out = child.wait_with_output().expect("wait");
+                panic!(
+                    "pi-rust exited {}\n{}",
+                    status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("pi-rust scenario hung (>120 s) — killed");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().expect("wait");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        stderr.contains("Rust-only run (no TS extensions)"),
+        "missing the sidecar-skip report: {stderr}"
+    );
+    assert!(
+        !tmp.join("node-was-called").exists(),
+        "a Node process was spawned on a Rust-only run; stderr: {stderr}"
+    );
+    // The codemode toolResult from the session.
+    let raw = std::fs::read_to_string(tmp.join("session.jsonl")).unwrap_or_default();
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let m = v.get("message").cloned().unwrap_or(Value::Null);
+        if m.get("role").and_then(Value::as_str) == Some("toolResult")
+            && m.get("toolName").and_then(Value::as_str) == Some("codemode")
+        {
+            return m;
+        }
+    }
+    panic!("no codemode toolResult in the session; stderr: {stderr}");
+}
+
+/// The joined text of a codemode toolResult's content (wall time normalized).
+fn result_text(m: &Value) -> String {
+    let texts: Vec<String> = m
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|c| {
+            c.iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let joined = texts.join("\n");
+    // The wall time is the only nondeterministic part of a deterministic script.
+    normalize_wall_time(&joined)
+}
+
+fn normalize_wall_time(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("Wall time ") {
+        out.push_str(&rest[..i + "Wall time ".len()]);
+        rest = &rest[i + "Wall time ".len()..];
+        // Skip the number + " seconds".
+        match rest.find(" seconds") {
+            Some(j) => {
+                out.push_str("T seconds");
+                rest = &rest[j + " seconds".len()..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A 1x1 transparent PNG (valid for the prelude's `image()` signature check).
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+// ---------------------------------------------------------------------------
+// Acceptance 1: the reference script set runs Node-free with the pinned shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e5s17_reference_scripts_run_node_free() {
+    // (1) text() + the returned value — several text items get the
+    //     `==> text N/M <==` headers.
+    let tmp = tmp_dir("text");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let m = run_codemode(
+        &tmp,
+        &core_ext,
+        &fake_node,
+        "text(\"alpha\"); text(\"beta\"); return \"gamma\";",
+    );
+    let text = result_text(&m);
+    assert!(text.contains("Script completed"), "{text}");
+    assert!(
+        text.contains("==> text 1/3 <==") && text.contains("alpha"),
+        "{text}"
+    );
+    assert!(
+        text.contains("==> text 2/3 <==") && text.contains("beta"),
+        "{text}"
+    );
+    assert!(
+        text.contains("==> text 3/3 <==") && text.contains("gamma"),
+        "{text}"
+    );
+    assert_eq!(m.get("isError").and_then(Value::as_bool), Some(false));
+
+    // (2) a nested tool call through the pipeline — `tools.read` of a file in
+    //     the run's cwd (same tmp — script 1 left it in place).
+    std::fs::write(tmp.join("note.txt"), "hello-from-file").unwrap();
+    let m = run_codemode(
+        &tmp,
+        &core_ext,
+        &fake_node,
+        "const c = await tools.read({ path: \"note.txt\" }); return \"len=\" + c.length;",
+    );
+    let text = result_text(&m);
+    assert!(
+        text.contains("Script completed") && text.contains("len=15"),
+        "{text}"
+    );
+    // The nested call is recorded in details (id `<codemode call id>/<n>`).
+    let calls = m
+        .pointer("/details/calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].get("name").and_then(Value::as_str), Some("read"));
+    assert_eq!(calls[0].get("status").and_then(Value::as_str), Some("ok"));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // (3) console.* — the console lines follow in one `<console_output>` block.
+    let tmp = tmp_dir("console");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let m = run_codemode(
+        &tmp,
+        &core_ext,
+        &fake_node,
+        "console.log(\"line\", 42); text(\"after\");",
+    );
+    let text = result_text(&m);
+    assert!(text.contains("<console_output>"), "{text}");
+    assert!(text.contains("line 42"), "{text}");
+    assert!(text.contains("after"), "{text}");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // (4) store()/load() within a script.
+    let tmp = tmp_dir("store");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let m = run_codemode(
+        &tmp,
+        &core_ext,
+        &fake_node,
+        "store(\"k\", { v: 7 }); text(\"got=\" + JSON.stringify(load(\"k\")));",
+    );
+    let text = result_text(&m);
+    assert!(text.contains("got={\"v\":7}"), "{text}");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // (5) exit() ends the script — the text after it never runs.
+    let tmp = tmp_dir("exit");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let m = run_codemode(
+        &tmp,
+        &core_ext,
+        &fake_node,
+        "text(\"first\"); exit(); text(\"never\");",
+    );
+    let text = result_text(&m);
+    assert!(
+        text.contains("Script completed") && text.contains("first"),
+        "{text}"
+    );
+    assert!(!text.contains("never"), "{text}");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // (6) the models catalog — `getModelsOfType` reaches the registry.
+    let tmp = tmp_dir("models-catalog");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let m = run_codemode(&tmp, &core_ext, &fake_node, "const chat = await models.getModelsOfType(\"chat\"); return \"chat-models=\" + (chat.length > 0);");
+    let text = result_text(&m);
+    assert!(text.contains("chat-models=true"), "{text}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The image() script: the image is saved to a temp file with its label (the
+/// path is the only nondeterministic part) and the image block reaches the
+/// result.
+#[test]
+fn e5s17_image_script_saves_to_temp_file() {
+    let tmp = tmp_dir("image");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let code = format!("image(\"data:image/png;base64,{PNG_1X1}\"); return \"shown\";");
+    let m = run_codemode(&tmp, &core_ext, &fake_node, &code);
+    let text = result_text(&m);
+    assert!(
+        text.contains("Script completed") && text.contains("shown"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[Image saved to") && text.contains("image/png"),
+        "{text}"
+    );
+    // The image block itself is in the content.
+    let has_image = m
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|c| {
+            c.iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+        })
+        .unwrap_or(false);
+    assert!(has_image, "no image block in the result: {m}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 3: store()/load() round-trip via codemode-store session entries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e5s17_store_load_roundtrip_via_session_entries() {
+    let tmp = tmp_dir("roundtrip");
+    let core_ext = packed_ext("hello", &tmp);
+    // Two codemode calls in one run: the first stores, the second loads (the
+    // write is a `codemode-store` session entry the next script reads).
+    let scenario = json!({
+        "user_messages": ["store then load"],
+        "model_scripts": [[
+            { "tool_call": { "name": "codemode", "input": { "code": "store(\"shared\", { n: 99 }); text(\"stored\");" } } },
+            { "tool_call": { "name": "codemode", "input": { "code": "text(\"loaded=\" + JSON.stringify(load(\"shared\")));" } } },
+            { "text": "done" }
+        ]]
+    });
+    let scen = tmp.join("scenario.json");
+    std::fs::write(&scen, scenario.to_string()).unwrap();
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pi-rust"))
+        .arg("--scenario")
+        .arg(&scen)
+        .arg("--session-file")
+        .arg(tmp.join("session.jsonl"))
+        .arg("--agent-dir")
+        .arg(&agent)
+        .current_dir(&tmp)
+        .env("PI_RUST_CORE_EXT_DIR", &core_ext)
+        .env("PI_RUST_NODE", mk_fake_node(&tmp))
+        .output()
+        .expect("running pi-rust");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The session carries the codemode-store entry with the written value.
+    let raw = std::fs::read_to_string(tmp.join("session.jsonl")).unwrap();
+    let mut store_entry = None;
+    let mut loaded = String::new();
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) == Some("custom")
+            && v.get("customType").and_then(Value::as_str) == Some("codemode-store")
+        {
+            store_entry = v.get("data").cloned();
+        }
+        let m = v.get("message").cloned().unwrap_or(Value::Null);
+        if m.get("role").and_then(Value::as_str) == Some("toolResult")
+            && m.get("toolName").and_then(Value::as_str) == Some("codemode")
+        {
+            let t = result_text(&m);
+            if t.contains("loaded=") {
+                loaded = t;
+            }
+        }
+    }
+    let data = store_entry.expect("no codemode-store session entry");
+    assert_eq!(
+        data.pointer("/set/shared/n").and_then(Value::as_i64),
+        Some(99),
+        "{data}"
+    );
+    assert!(
+        loaded.contains("loaded={\"n\":99}"),
+        "the second script did not load the write: {loaded}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 4: models.classify()/generateImages() → the typed E5S11 error
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e5s17_models_classify_and_generate_images_are_e5s11() {
+    let tmp = tmp_dir("e5s11");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let code = r#"
+        let c = "no-error";
+        try { await models.classify({}); } catch (e) { c = "classify-E5S11=" + /E5S11/.test(e.message); }
+        let g = "no-error";
+        try { await models.generateImages({}); } catch (e) { g = "images-E5S11=" + /E5S11/.test(e.message); }
+        return c + " " + g;
+    "#;
+    let m = run_codemode(&tmp, &core_ext, &fake_node, code);
+    let text = result_text(&m);
+    assert!(text.contains("classify-E5S11=true"), "{text}");
+    assert!(text.contains("images-E5S11=true"), "{text}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 2: a blocked permission surfaces as the upstream error in the
+// script (the permission-gate pattern — the nested bash call is blocked)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e5s17_permission_gate_blocks_the_nested_call() {
+    let tmp = tmp_dir("gate");
+    let core_ext = packed_ext("permission-gate", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    // The script calls the blocked `sudo true` through `tools.bash`; the gate
+    // blocks the nested call and the block surfaces as the rejected Error.
+    let code = r#"
+        try {
+            await tools.bash({ command: "sudo true" });
+            text("NOT-BLOCKED");
+        } catch (e) {
+            text("BLOCKED: " + e.message);
+        }
+    "#;
+    let m = run_codemode(&tmp, &core_ext, &fake_node, code);
+    let text = result_text(&m);
+    assert!(
+        text.contains("BLOCKED: Blocked by extension: Dangerous command blocked"),
+        "the gate block must surface in the script: {text}"
+    );
+    assert!(!text.contains("NOT-BLOCKED"), "{text}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 5: the sidecar no longer registers the codemode built-in
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e5s17_sidecar_drops_codemode_builtin() {
+    let bridge = std::fs::read_to_string(repo().join("sidecar/bridge.mjs")).unwrap();
+    assert!(
+        !bridge.contains("loadBuiltinCodemodeExtension"),
+        "the sidecar still hosts the codemode built-in"
+    );
+    assert!(
+        !bridge.contains("createCodemodeExtension"),
+        "the sidecar still imports the codemode factory"
+    );
+    assert!(
+        !bridge.contains("createBuiltinMcpApi"),
+        "the built-in pi surface is still present"
+    );
+    let smoke = std::fs::read_to_string(repo().join("sidecar/smoke.mjs")).unwrap();
+    assert!(
+        smoke.contains("codemode NOT registered by the sidecar"),
+        "the smoke does not pin the codemode removal"
+    );
+}

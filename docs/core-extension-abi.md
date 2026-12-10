@@ -551,12 +551,15 @@ Rust user peer **or** a `core-ext/` dir holding at least one packed
 extensions are unavailable on a Rust-only run — `tool_search` is the
 exception since E5S15 (the core hosts it natively — `src/tool_search.rs`,
 declared while searchable MCP tools exist; the sidecar's built-in
-hosting was removed), and `llama` since E5S16 (the core hosts the
+hosting was removed), `llama` since E5S16 (the core hosts the
 llama.cpp provider natively — `src/provider/llama.rs`; the sidecar's
-built-in hosting was removed); codemode stays sidecar-side until
-E5S17 — and the `BridgeClient` for the sidecar slot is
-dead — the existing "sidecar unavailable" protocol path (no `ready`,
-decisions resolve to protocol defaults).
+built-in hosting was removed), and `codemode` since E5S17 (the core
+hosts it natively — `src/codemode/`, an embedded QuickJS sandbox via
+`rquickjs`; the sidecar's built-in hosting was removed — the sidecar
+now loads user js/ts extensions only, ADR 0007 / D22) — and the
+`BridgeClient` for the sidecar slot is dead — the existing "sidecar
+unavailable" protocol path (no `ready`, decisions resolve to protocol
+defaults).
 
 What STILL forces a Node spawn:
 
