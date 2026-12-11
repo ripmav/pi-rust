@@ -4,6 +4,8 @@ use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
@@ -705,6 +707,44 @@ async fn bash(input: &Value, env: &BashEnv) -> ExecResult {
     .await
 }
 
+/// E5S17 (bug round 4, Windows deep fix): the shell-tool watchdog checks the
+/// child-done flag this often — the tick bounds both the deadline precision
+/// and the watchdog thread's lifetime after the call settles.
+const SHELL_WATCHDOG_TICK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// E5S17 (bug round 4, Windows deep fix): the watchdog's kill — a spawned
+/// helper process, so no libc/nix/windows-sys dependency. Windows: `taskkill
+/// /F /T` — the TREE kill is essential: Git Bash's children inherit the
+/// stdout/stderr pipe write ends, and killing only the direct child leaves
+/// them holding the pipes open (no EOF → `pump_child` would block forever).
+/// Unix: `kill -9 <pid>` — the direct child (the tokio timer is the primary
+/// mechanism on Unix; the watchdog is the backstop there). Errors are
+/// ignored: the child may have exited (or the helper is missing) — the call
+/// is a timeout either way.
+fn watchdog_kill(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let pid = pid.to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", pid.as_str()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let pid = pid.to_string();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid.as_str()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// E5S4: the shared shell execution (upstream `createShellToolDefinition`
 /// execute tail, bash + powershell): spawn with ignored stdin, the
 /// tail-truncating capture, the optional timeout, the "(no output)"
@@ -729,8 +769,52 @@ async fn run_shell(
     let (status, timed_out) = match timeout {
         None => (pump_child(&mut child, &mut capture).await, false),
         Some((_, dur)) => {
-            match tokio::time::timeout(dur, pump_child(&mut child, &mut capture)).await {
-                Ok(s) => (s, false),
+            // E5S17 (bug round 4, Windows deep fix): the OS-level watchdog.
+            // The tokio timer below does NOT fire on Windows while the
+            // call's child-pipe I/O is in flight (the runtime timer does not
+            // advance — and neither, as bug round 3's e2e showed, are task
+            // wakes), so a nested codemode call ran its child to completion.
+            // The watchdog is a plain std::thread — independent of the
+            // runtime: at `dur` it raises `fired` BEFORE killing the child by
+            // PID (helper process — no libc dependency), so `run_shell` sees
+            // the flag when the kill's pipe-EOF unblocks `pump_child`. The
+            // `child_done` flag (set when the pump returns) is checked every
+            // tick: the watchdog never kills a completed child — never a
+            // reused PID (the check-to-kill window is microseconds; the
+            // child is alive for the whole deadline by then). The tokio timer
+            // stays as the fast path wherever it fires (Unix): it kills +
+            // abandons the pump, as before.
+            let fired = Arc::new(AtomicBool::new(false));
+            let child_done = Arc::new(AtomicBool::new(false));
+            if let Some(pid) = child.id() {
+                let fired = Arc::clone(&fired);
+                let child_done = Arc::clone(&child_done);
+                std::thread::spawn(move || {
+                    let start = std::time::Instant::now();
+                    loop {
+                        if child_done.load(Ordering::SeqCst) {
+                            return; // settled first — never kill a reused PID
+                        }
+                        if start.elapsed() >= dur {
+                            fired.store(true, Ordering::SeqCst);
+                            watchdog_kill(pid);
+                            return;
+                        }
+                        std::thread::sleep(SHELL_WATCHDOG_TICK);
+                    }
+                });
+            }
+            let pumped = tokio::time::timeout(dur, pump_child(&mut child, &mut capture)).await;
+            // The child is done (completed, killed, or abandoned): the
+            // watchdog must not kill its PID any more.
+            child_done.store(true, Ordering::SeqCst);
+            match pumped {
+                // The pump completed: on Windows that is the watchdog's kill
+                // (tree-killed → pipe EOF) — the `fired` flag says it was a
+                // timeout; elsewhere a natural completion.
+                Ok(s) => (s, fired.load(Ordering::SeqCst)),
+                // The tokio timer fired first (the Unix fast path): kill +
+                // abandon the pump, as before the watchdog.
                 Err(_) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
@@ -3104,6 +3188,26 @@ mod tests {
         let r = bash_tool(json!({"command": "echo x", "timeout": 2147484})).await;
         assert!(r.is_error);
         assert_eq!(text(&r), "Invalid timeout: maximum is 2147483.647 seconds");
+    }
+
+    /// E5S17 (bug round 4): the watchdog's kill helper — kills a live child
+    /// by PID (spawned helper process, no libc dependency; the watchdog in
+    /// `run_shell` calls it at the deadline). The Windows variant (`taskkill
+    /// /F /T`) is judged by the e2e on Windows CI; this pins the Unix
+    /// mechanism + the reap (no zombie).
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_kill_kills_a_live_pid() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        watchdog_kill(pid);
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "the child must be killed: {status}");
     }
 
     #[tokio::test]
