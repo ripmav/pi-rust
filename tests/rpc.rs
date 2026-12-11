@@ -1331,8 +1331,10 @@ console.log(JSON.stringify({ ok: true, exitCode, types }));
 }
 
 /// (4) Protocol diff vs upstream: identical mock provider, identical command
-/// script; the normalized line streams (type + key sets) must match for the
-/// implemented command (`prompt`).
+/// script; the normalized line streams (type + key sets) must match. WP10/
+/// E5S3: extended with the new command surface (the harness drives the
+/// commands one at a time and documents the v0 event divergences — see
+/// tests/fixtures/rpc-diff.mjs).
 #[test]
 fn wp802_protocol_diff_vs_upstream() {
     let tmp = std::env::temp_dir().join(format!("pi-rust-rpc4-{}", std::process::id()));
@@ -3607,5 +3609,709 @@ fn e5s5_rpc_bug_report_content() {
     drop(stdin);
     let status = child.wait().expect("wait");
     assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// WP10 / E5S3 — the full RPC command surface (upstream rpc-commands.md
+// v1.6.0: 33 commands). Test (1): every documented command is accepted —
+// no `Unknown command` (typed errors for the not-in-v0 capabilities are
+// the documented, upstream-shaped outcome, never a silent success).
+// Test (2): the UNMODIFIED upstream RpcClient drives every command.
+// ============================================================================
+
+/// The binding list — upstream rpc-commands.md v1.6.0, doc order (the
+/// mirror of src/cli.rs `RPC_COMMANDS`; the wire tests own their own copy).
+const E5S3_COMMANDS: [&str; 33] = [
+    "prompt",
+    "steer",
+    "follow_up",
+    "abort",
+    "clear_queue",
+    "new_session",
+    "get_state",
+    "get_messages",
+    "set_model",
+    "cycle_model",
+    "get_available_models",
+    "set_thinking_level",
+    "cycle_thinking_level",
+    "get_available_thinking_levels",
+    "set_steering_mode",
+    "set_follow_up_mode",
+    "compact",
+    "set_auto_compaction",
+    "set_auto_retry",
+    "abort_retry",
+    "bash",
+    "abort_bash",
+    "get_session_stats",
+    "export_html",
+    "switch_session",
+    "fork",
+    "clone",
+    "get_fork_messages",
+    "get_entries",
+    "get_tree",
+    "get_last_assistant_text",
+    "set_session_name",
+    "get_commands",
+];
+
+/// (WP10-1) Every one of the 33 documented commands gets a response whose
+/// `command` echo matches and whose error (if any) is NOT `Unknown command`
+/// — the typed errors (set_auto_retry/abort_retry: no agent-level retry in
+/// v0) are the documented outcome, recognized commands all the way.
+#[test]
+fn e5s3_all_33_commands_no_unknown_command() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let session_file = tmp.join("s.jsonl");
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            agent.to_str().unwrap(),
+            "--session-file",
+            session_file.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pump_h = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    // The command payloads — one per documented command, in doc order.
+    // The run-triggering ones (prompt/steer/follow_up) are sent in a second
+    // wave so the session commands see a settled agent.
+    let send = |stdin: &mut std::process::ChildStdin, cmd: &str, id: &str| {
+        let v = json!({"id": id, "type": cmd});
+        writeln!(stdin, "{v}").unwrap();
+    };
+    // Wave 1: everything except prompt/steer/follow_up + the session
+    // mutators that need entries (fork/clone/switch_session/new_session).
+    let wave1: &[(&str, Value)] = &[
+        ("get_state", json!({})),
+        ("get_messages", json!({})),
+        (
+            "set_model",
+            json!({"provider": "openai", "modelId": "no-such-model"}),
+        ),
+        ("cycle_model", json!({})),
+        ("get_available_models", json!({})),
+        ("set_thinking_level", json!({"level": "high"})),
+        ("cycle_thinking_level", json!({})),
+        ("get_available_thinking_levels", json!({})),
+        ("set_steering_mode", json!({"mode": "all"})),
+        ("set_follow_up_mode", json!({"mode": "one-at-a-time"})),
+        ("compact", json!({})),
+        ("set_auto_compaction", json!({"enabled": true})),
+        ("set_auto_retry", json!({"enabled": true})),
+        ("abort_retry", json!({})),
+        ("abort", json!({})),
+        ("bash", json!({"command": "echo e5s3-raw"})),
+        ("abort_bash", json!({})),
+        ("get_session_stats", json!({})),
+        ("export_html", json!({})),
+        ("get_fork_messages", json!({})),
+        ("get_entries", json!({})),
+        ("get_tree", json!({})),
+        ("get_last_assistant_text", json!({})),
+        ("set_session_name", json!({"name": "e5s3-raw"})),
+        ("get_commands", json!({})),
+        ("clear_queue", json!({})),
+    ];
+    for (i, (cmd, extra)) in wave1.iter().enumerate() {
+        let id = format!("w1_{i}");
+        let mut v = extra.clone();
+        v["id"] = json!(id);
+        v["type"] = json!(cmd);
+        writeln!(stdin, "{v}").unwrap();
+    }
+    // Collect every wave-1 response; assert echoes + no Unknown command.
+    let mut seen: Vec<String> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while seen.len() < wave1.len() {
+        for l in lines_json(&sink) {
+            if l.get("type").and_then(Value::as_str) != Some("response") {
+                continue;
+            }
+            let id = l
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if id.starts_with("w1_") && !seen.contains(&id) {
+                let cmd = l.get("command").and_then(Value::as_str).unwrap_or_default();
+                assert!(!cmd.is_empty(), "response without a command echo: {l}");
+                if let Some(err) = l.get("error").and_then(Value::as_str) {
+                    assert!(
+                        !err.contains("Unknown command"),
+                        "{cmd} answered Unknown command: {err}"
+                    );
+                }
+                seen.push(id);
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout; got {seen:?} of {}",
+            wave1.len()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Spot-checks on the wave-1 payloads.
+    let resp = |id: &str| -> Value {
+        lines_json(&sink)
+            .into_iter()
+            .find(|l| l.get("id").and_then(Value::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("no response {id}"))
+    };
+    let bash = resp("w1_15");
+    assert_eq!(bash["success"], true, "{bash}");
+    assert!(
+        bash["data"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("e5s3-raw"),
+        "{bash}"
+    );
+    assert_eq!(bash["data"]["exitCode"], 0, "{bash}");
+    let no_such = resp("w1_2");
+    assert_eq!(no_such["success"], false, "{no_such}");
+    // The not-in-v0 capabilities answer the documented typed errors.
+    assert_eq!(resp("w1_12")["success"], false, "set_auto_retry");
+    assert!(
+        resp("w1_12")["error"]
+            .as_str()
+            .unwrap()
+            .contains("not supported in v0"),
+        "{:?}",
+        resp("w1_12")
+    );
+    assert_eq!(resp("w1_13")["success"], false, "abort_retry");
+    // set_auto_retry before bash: indices — w1_12 = set_auto_retry, w1_13 = abort_retry.
+
+    // Wave 2: the run-triggering commands + the session mutators (a settled
+    // agent between each run).
+    let settles = || {
+        lines_json(&sink)
+            .iter()
+            .filter(|l| l.get("type").and_then(Value::as_str) == Some("agent_settled"))
+            .count()
+    };
+    let wait_settled = |n: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while settles() < n {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout waiting for agent_settled #{n}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let base_settles = settles();
+    writeln!(
+        stdin,
+        r#"{{"id":"w2_prompt","type":"prompt","message":"e5s3 raw prompt"}}"#
+    )
+    .unwrap();
+    let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_prompt"));
+    assert_eq!(r["data"]["disposition"], "started", "{r}");
+    wait_settled(base_settles + 1);
+    // steer + follow_up queue (the v0 deviation: sequential runs, not
+    // mid-turn delivery) — each settles as its own run.
+    writeln!(
+        stdin,
+        r#"{{"id":"w2_steer","type":"steer","message":"steer one"}}"#
+    )
+    .unwrap();
+    let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_steer"));
+    assert_eq!(r["data"]["disposition"], "queued", "{r}");
+    wait_settled(base_settles + 2);
+    writeln!(
+        stdin,
+        r#"{{"id":"w2_follow","type":"follow_up","message":"follow one"}}"#
+    )
+    .unwrap();
+    let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_follow"));
+    assert_eq!(r["data"]["disposition"], "queued", "{r}");
+    wait_settled(base_settles + 3);
+    // The session mutators (idle agent, entries present). A FRESH
+    // get_fork_messages (wave 1 ran before any prompt — empty then).
+    writeln!(
+        stdin,
+        r#"{{"id":"w2_forkmsgs","type":"get_fork_messages"}}"#
+    )
+    .unwrap();
+    let fork_msgs = wait_for(&sink, "id", |v| v["id"] == json!("w2_forkmsgs"));
+    let msgs = fork_msgs["data"]["messages"].as_array().unwrap();
+    assert!(!msgs.is_empty(), "fork messages after prompts: {fork_msgs}");
+    let entry_id = msgs[0]["entryId"].as_str().unwrap().to_string();
+    writeln!(stdin, r#"{{"id":"w2_clone","type":"clone"}}"#).unwrap();
+    let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_clone"));
+    assert_eq!(
+        r,
+        json!({"id":"w2_clone","type":"response","command":"clone","success":true,"data":{"cancelled":false}}),
+        "{r}"
+    );
+    writeln!(
+        stdin,
+        r#"{{"id":"w2_fork","type":"fork","entryId":"{entry_id}"}}"#
+    )
+    .unwrap();
+    let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_fork"));
+    assert_eq!(r["success"], true, "{r}");
+    assert!(r["data"]["text"].is_string(), "{r}");
+    assert_eq!(r["data"]["cancelled"], false, "{r}");
+    writeln!(
+        stdin,
+        r#"{{"id":"w2_switch","type":"switch_session","sessionPath":"{}"}}"#,
+        session_file.display()
+    )
+    .unwrap();
+    let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_switch"));
+    assert_eq!(r["success"], true, "switch_session back: {r}");
+    assert_eq!(r["data"]["cancelled"], false, "{r}");
+    writeln!(stdin, r#"{{"id":"w2_new","type":"new_session"}}"#).unwrap();
+    let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_new"));
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["data"]["cancelled"], false, "{r}");
+    // prompt again in the fresh session + the last three commands.
+    writeln!(
+        stdin,
+        r#"{{"id":"w2_prompt2","type":"prompt","message":"fresh"}}"#
+    )
+    .unwrap();
+    let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_prompt2"));
+    assert_eq!(r["data"]["disposition"], "started", "{r}");
+    wait_settled(base_settles + 4);
+
+    // The full-list guarantee: every documented command answered, none
+    // `Unknown command` (the wave-2 ones are checked here).
+    for (id, cmd) in [
+        ("w2_prompt", "prompt"),
+        ("w2_steer", "steer"),
+        ("w2_follow", "follow_up"),
+        ("w2_clone", "clone"),
+        ("w2_fork", "fork"),
+        ("w2_switch", "switch_session"),
+        ("w2_new", "new_session"),
+        ("w2_prompt2", "prompt"),
+    ] {
+        let r = resp(id);
+        assert_eq!(r["command"], json!(cmd), "{id}");
+        if let Some(err) = r.get("error").and_then(Value::as_str) {
+            assert!(!err.contains("Unknown command"), "{cmd}: {err}");
+        }
+    }
+    assert_eq!(E5S3_COMMANDS.len(), 33);
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0));
+    let _ = pump_h.join();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// (WP10-2) The UNMODIFIED upstream RpcClient (pinned dist) drives EVERY
+/// documented command against the pi-rust binary: a mock OpenAI provider
+/// (chat/completions SSE, routed via OPENAI_BASE_URL) + `keepRecentTokens:
+/// 1` settings (so the session is compactable with two prompts).
+/// Per-command assertions run inside the script (it owns the typed
+/// client); the two retry commands use the client's own `send` (their
+/// public wrappers do not surface the typed error — upstream client
+/// design).
+#[test]
+fn e5s3_upstream_rpc_client_drives_all_commands() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s3-client-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    // keepRecentTokens=1: two prompts make the session compactable.
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"compaction":{"keepRecentTokens":1}}"#,
+    )
+    .unwrap();
+
+    let script = r#"
+import http from "node:http";
+import fs from "node:fs";
+const { RpcClient } = await import(process.env.UPSTREAM_INDEX);
+
+// The mock provider: one fixed text turn per request (chat/completions
+// SSE — the wire the pi-rust openai driver speaks for the catalog models;
+// routed via OPENAI_BASE_URL).
+const server = http.createServer((sreq, sres) => {
+	let body = "";
+	sreq.on("data", (d) => (body += d));
+	sreq.on("end", () => {
+		sres.writeHead(200, { "content-type": "text/event-stream" });
+		sres.end(
+			[
+				'data: {"choices":[{"delta":{"role":"assistant","content":"mock-turn"}}]}',
+				'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+				"data: [DONE]",
+			].join("\n\n") + "\n\n",
+		);
+	});
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+const results = [];
+const check = async (name, fn) => {
+	try { results.push({ name, ok: true, detail: (await fn()) ?? null }); }
+	catch (e) { results.push({ name, ok: false, detail: String((e && e.message) || e) }); }
+};
+
+const agentDir = process.argv[process.argv.length - 2];
+const sessionFile = process.argv[process.argv.length - 1];
+const client = new RpcClient({
+	cliPath: process.env.SHIM,
+	args: ["--provider", "openai", "--model", "gpt-4o", "--agent-dir", agentDir, "--session-file", sessionFile],
+	cwd: process.cwd(),
+	env: { ...process.env, PI_RUST_BIN: process.env.PI_RUST_BIN, OPENAI_API_KEY: "e2e-key", OPENAI_BASE_URL: base },
+});
+await client.start();
+let state0 = null;
+try {
+	await check("prompt", async () => {
+		const d = await client.prompt("hello e5s3");
+		if (d !== "started") throw new Error(`disposition ${d}`);
+		await client.waitForIdle(30000);
+		return d;
+	});
+	await check("get_state", async () => {
+		const s = await client.getState();
+		for (const k of ["thinkingLevel", "isStreaming", "isCompacting", "steeringMode", "followUpMode",
+			"sessionId", "autoCompactionEnabled", "messageCount", "pendingMessageCount"]) {
+			if (!(k in s)) throw new Error(`missing ${k}: ${JSON.stringify(s)}`);
+		}
+		if (!s.model || !s.model.provider || !s.model.id) throw new Error(`model: ${JSON.stringify(s.model)}`);
+		if (!s.sessionFile) throw new Error("sessionFile");
+		if (s.isStreaming !== false) throw new Error(`isStreaming ${s.isStreaming}`);
+		if (s.messageCount < 2) throw new Error(`messageCount ${s.messageCount}`);
+		state0 = s;
+		return { sessionId: s.sessionId, sessionFile: s.sessionFile };
+	});
+	await check("get_messages", async () => {
+		const msgs = await client.getMessages();
+		if (!Array.isArray(msgs) || msgs.length < 2) throw new Error(JSON.stringify(msgs).slice(0, 200));
+		return msgs.length;
+	});
+	await check("get_available_models", async () => {
+		const models = await client.getAvailableModels();
+		if (!Array.isArray(models) || models.length === 0) throw new Error("empty models");
+		const m = models[0];
+		for (const k of ["id", "name", "api", "provider", "reasoning", "input", "contextWindow", "maxTokens", "cost"]) {
+			if (!(k in m)) throw new Error(`Model object missing ${k}: ${JSON.stringify(m).slice(0, 200)}`);
+		}
+		return models.length;
+	});
+	await check("set_model", async () => {
+		const m = await client.setModel("openai", "gpt-4o-mini");
+		if (m.provider !== "openai" || m.id !== "gpt-4o-mini") throw new Error(JSON.stringify(m));
+		const back = await client.setModel("openai", "gpt-4o");
+		if (back.id !== "gpt-4o") throw new Error(JSON.stringify(back));
+		// The unknown model is the upstream typed error.
+		let err = null;
+		try { await client.setModel("openai", "no-such-model"); } catch (e) { err = e; }
+		if (!err || !err.message.startsWith("Model not found: openai/no-such-model")) throw new Error(`unknown model: ${err}`);
+		return m;
+	});
+	await check("cycle_model", async () => {
+		// The next model in the registry order (the same list get_available_models returns).
+		const models = await client.getAvailableModels();
+		const idx = models.findIndex((m) => m.provider === "openai" && m.id === "gpt-4o");
+		if (idx < 0 || idx + 1 >= models.length) throw new Error("current model not cycleable");
+		const next = models[idx + 1];
+		const r = await client.cycleModel();
+		if (!r) throw new Error("null data");
+		if (r.model.provider !== next.provider || r.model.id !== next.id) {
+			throw new Error(`expected ${next.provider}/${next.id}, got ${JSON.stringify(r.model)}`);
+		}
+		if (r.isScoped !== false) throw new Error(`isScoped ${r.isScoped}`);
+		if (typeof r.thinkingLevel !== "string") throw new Error(`thinkingLevel ${r.thinkingLevel}`);
+		await client.setModel("openai", "gpt-4o");
+		return r.model;
+	});
+	await check("get_available_thinking_levels", async () => {
+		const levels = await client.getAvailableThinkingLevels();
+		if (!Array.isArray(levels) || levels.length === 0) throw new Error(JSON.stringify(levels));
+		return levels;
+	});
+	await check("set_thinking_level", async () => {
+		await client.setThinkingLevel("high");
+		const s = await client.getState();
+		const levels = await client.getAvailableThinkingLevels();
+		// The level clamps to the model's capabilities — it must be one of them.
+		if (!levels.includes(s.thinkingLevel)) throw new Error(`${s.thinkingLevel} not in ${JSON.stringify(levels)}`);
+		return { levels, current: s.thinkingLevel };
+	});
+	await check("cycle_thinking_level", async () => {
+		const levels = await client.getAvailableThinkingLevels();
+		const r = await client.cycleThinkingLevel();
+		if (levels.length <= 1) {
+			if (r !== null) throw new Error(`expected null for ${JSON.stringify(levels)}, got ${JSON.stringify(r)}`);
+			return null;
+		}
+		if (!r || !levels.includes(r.level)) throw new Error(JSON.stringify(r));
+		return r;
+	});
+	await check("set_steering_mode", async () => {
+		await client.setSteeringMode("all");
+		const s = await client.getState();
+		if (s.steeringMode !== "all") throw new Error(JSON.stringify(s.steeringMode));
+		await client.setSteeringMode("one-at-a-time");
+		const s2 = await client.getState();
+		if (s2.steeringMode !== "one-at-a-time") throw new Error(JSON.stringify(s2.steeringMode));
+		return "all";
+	});
+	await check("set_follow_up_mode", async () => {
+		await client.setFollowUpMode("all");
+		const s = await client.getState();
+		if (s.followUpMode !== "all") throw new Error(JSON.stringify(s.followUpMode));
+		await client.setFollowUpMode("one-at-a-time");
+		return "all";
+	});
+	await check("set_auto_compaction", async () => {
+		await client.setAutoCompaction(false);
+		let s = await client.getState();
+		if (s.autoCompactionEnabled !== false) throw new Error("off not reflected");
+		await client.setAutoCompaction(true);
+		s = await client.getState();
+		if (s.autoCompactionEnabled !== true) throw new Error("on not reflected");
+		return true;
+	});
+	// The two retry commands: the upstream client's public wrappers do not
+	// surface the typed error (no getData) — the wire shape is checked via
+	// the client's own send (runtime-accessible; the file is unmodified).
+	await check("set_auto_retry (typed error)", async () => {
+		const r = await client.send({ type: "set_auto_retry", enabled: true });
+		if (r.success !== false || !r.error || !r.error.includes("not supported in v0")) throw new Error(JSON.stringify(r));
+		return r.error;
+	});
+	await check("abort_retry (typed error)", async () => {
+		const r = await client.send({ type: "abort_retry" });
+		if (r.success !== false || !r.error) throw new Error(JSON.stringify(r));
+		return r.error;
+	});
+	await check("bash", async () => {
+		const r = await client.bash("echo e5s3-client");
+		if (!r.output.includes("e5s3-client")) throw new Error(JSON.stringify(r));
+		if (r.exitCode !== 0) throw new Error(`exitCode ${r.exitCode}`);
+		if (r.cancelled !== false || r.truncated !== false) throw new Error(JSON.stringify(r));
+		return r;
+	});
+	await check("abort_bash", async () => {
+		await client.abortBash();
+		return "ok";
+	});
+	await check("abort (idle)", async () => {
+		await client.abort();
+		return "ok";
+	});
+	await check("get_session_stats", async () => {
+		const s = await client.getSessionStats();
+		for (const k of ["sessionFile", "sessionId", "userMessages", "assistantMessages", "toolCalls",
+			"toolResults", "totalMessages", "tokens", "cost"]) {
+			if (!(k in s)) throw new Error(`missing ${k}: ${JSON.stringify(s).slice(0, 200)}`);
+		}
+		if (s.userMessages < 1 || s.assistantMessages < 1) throw new Error(JSON.stringify(s));
+		return s.totalMessages;
+	});
+	await check("export_html", async () => {
+		const r = await client.exportHtml();
+		if (!r.path || !fs.existsSync(r.path)) throw new Error(JSON.stringify(r));
+		return r.path;
+	});
+	// compact: a second prompt makes the session compactable (keep=1).
+	await check("compact", async () => {
+		await client.prompt("second prompt for compaction");
+		await client.waitForIdle(30000);
+		const r = await client.compact("focus on the test");
+		for (const k of ["summary", "firstKeptEntryId", "tokensBefore", "estimatedTokensAfter", "details"]) {
+			if (!(k in r)) throw new Error(`missing ${k}: ${JSON.stringify(r).slice(0, 200)}`);
+		}
+		if (typeof r.summary !== "string" || !r.summary) throw new Error(JSON.stringify(r).slice(0, 200));
+		// The second compact is the upstream typed error.
+		let err = null;
+		try { await client.compact(); } catch (e) { err = e; }
+		if (!err || err.message !== "Already compacted") throw new Error(`second compact: ${err}`);
+		return r;
+	});
+	await check("get_entries", async () => {
+		const r = await client.getEntries();
+		if (!Array.isArray(r.entries) || r.entries.length === 0) throw new Error(JSON.stringify(r).slice(0, 200));
+		if (!r.leafId) throw new Error("leafId");
+		const last = r.entries[r.entries.length - 1].id;
+		const after = await client.getEntries(last);
+		if (after.entries.length !== 0) throw new Error(JSON.stringify(after).slice(0, 200));
+		let err = null;
+		try { await client.getEntries("no-such-entry"); } catch (e) { err = e; }
+		if (!err || err.message !== "Entry not found: no-such-entry") throw new Error(`bogus since: ${err}`);
+		return r.entries.length;
+	});
+	await check("get_tree", async () => {
+		const r = await client.getTree();
+		if (!Array.isArray(r.tree) || r.tree.length === 0) throw new Error(JSON.stringify(r).slice(0, 200));
+		if (!r.leafId) throw new Error("leafId");
+		const node = r.tree[0];
+		if (!("entry" in node) || !("children" in node)) throw new Error(JSON.stringify(node).slice(0, 200));
+		return r.tree.length;
+	});
+	await check("get_last_assistant_text", async () => {
+		const t = await client.getLastAssistantText();
+		if (typeof t !== "string" || !t.includes("mock-turn")) throw new Error(JSON.stringify(t));
+		return t;
+	});
+	await check("get_fork_messages", async () => {
+		const msgs = await client.getForkMessages();
+		if (!Array.isArray(msgs) || msgs.length === 0) throw new Error(JSON.stringify(msgs).slice(0, 200));
+		for (const m of msgs) {
+			if (!m.entryId || typeof m.text !== "string") throw new Error(JSON.stringify(m));
+		}
+		return msgs.length;
+	});
+	await check("set_session_name", async () => {
+		await client.setSessionName("e5s3-client");
+		const s = await client.getState();
+		if (s.sessionName !== "e5s3-client") throw new Error(JSON.stringify(s.sessionName));
+		return "e5s3-client";
+	});
+	// The queue commands: steer/follow_up queue as sequential runs (the
+	// documented v0 deviation); clear_queue answers the messages still
+	// pending at drain time — in the sequential queue those are typically
+	// already dequeued (running), so the arrays are empty.
+	await check("steer (queued)", async () => {
+		const before = (await client.getState()).messageCount;
+		const d = await client.prompt("busy steer test");
+		if (d !== "started") throw new Error(d);
+		const q = await client.steer("steer-msg-e5s3");
+		if (q !== "queued") throw new Error(q);
+		// The steered message runs as its own run (the v0 deviation): wait
+		// for BOTH runs' messages (prompt + steered, +2 each) AND idleness —
+		// a single waitForIdle would resolve on the first run and race the
+		// steered run's start.
+		const deadline = Date.now() + 30000;
+		for (;;) {
+			const s = await client.getState();
+			if (!s.isStreaming && s.messageCount >= before + 4) break;
+			if (Date.now() > deadline) throw new Error(`steer run did not settle: ${JSON.stringify(s)}`);
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		return q;
+	});
+	await check("follow_up (queued)", async () => {
+		const before = (await client.getState()).messageCount;
+		const d = await client.prompt("busy follow test");
+		if (d !== "started") throw new Error(d);
+		const q = await client.followUp("follow-msg-e5s3");
+		if (q !== "queued") throw new Error(q);
+		const deadline = Date.now() + 30000;
+		for (;;) {
+			const s = await client.getState();
+			if (!s.isStreaming && s.messageCount >= before + 4) break;
+			if (Date.now() > deadline) throw new Error(`follow-up run did not settle: ${JSON.stringify(s)}`);
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		return q;
+	});
+	await check("clear_queue", async () => {
+		const c = await client.clearQueue();
+		if (!Array.isArray(c.steering) || !Array.isArray(c.followUp)) throw new Error(JSON.stringify(c));
+		if (c.steering.length !== 0) throw new Error(`v0 has no steering distinction: ${JSON.stringify(c)}`);
+		return c;
+	});
+	// The session mutators (idle agent).
+	await check("clone", async () => {
+		const r = await client.clone();
+		if (r.cancelled !== false) throw new Error(JSON.stringify(r));
+		const s = await client.getState();
+		if (s.sessionId === state0.sessionId) throw new Error("session did not change");
+		return s.sessionId;
+	});
+	await check("fork", async () => {
+		const msgs = await client.getForkMessages();
+		if (msgs.length === 0) throw new Error("no fork messages in the clone");
+		const r = await client.fork(msgs[0].entryId);
+		if (r.cancelled !== false) throw new Error(JSON.stringify(r));
+		if (typeof r.text !== "string" || !r.text) throw new Error(JSON.stringify(r));
+		return r.text;
+	});
+	await check("switch_session", async () => {
+		const r = await client.switchSession(state0.sessionFile);
+		if (r.cancelled !== false) throw new Error(JSON.stringify(r));
+		const s = await client.getState();
+		if (s.sessionFile !== state0.sessionFile) throw new Error(JSON.stringify(s.sessionFile));
+		if (s.messageCount < 2) throw new Error(`switched session lost its messages: ${s.messageCount}`);
+		return s.sessionId;
+	});
+	await check("new_session", async () => {
+		const r = await client.newSession();
+		if (r.cancelled !== false) throw new Error(JSON.stringify(r));
+		const s = await client.getState();
+		if (s.sessionId === state0.sessionId) throw new Error("session did not change");
+		if (s.messageCount !== 0) throw new Error(`fresh session not empty: ${s.messageCount}`);
+		return s.sessionId;
+	});
+	await check("get_commands", async () => {
+		const cmds = await client.getCommands();
+		if (!Array.isArray(cmds)) throw new Error("not an array");
+		for (const c of cmds) {
+			if (!c.name || !["extension", "prompt", "skill"].includes(c.source) || !c.sourceInfo) {
+				throw new Error(JSON.stringify(c));
+			}
+		}
+		return cmds.length;
+	});
+} catch (e) {
+	results.push({ name: "FATAL", ok: false, detail: String((e && e.stack) || e) });
+}
+const failed = results.filter((r) => !r.ok);
+console.log(JSON.stringify({ ok: failed.length === 0, count: results.length, failed }));
+try { await client.stop(); } catch { /* already down */ }
+server.close();
+process.exit(failed.length === 0 ? 0 : 1);
+"#;
+    let script_path = tmp.join("drive.mjs");
+    std::fs::write(&script_path, script).unwrap();
+    let out = Command::new("node")
+        .current_dir(&tmp)
+        .env(
+            "SHIM",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rpc-shim.mjs"),
+        )
+        .env("PI_RUST_BIN", env!("CARGO_BIN_EXE_pi-rust"))
+        .env(
+            "UPSTREAM_INDEX",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/upstream/packages/coding-agent/dist/index.js"
+            ),
+        )
+        .arg(&script_path)
+        .arg(agent.to_str().unwrap())
+        .arg(tmp.join("s.jsonl").to_str().unwrap())
+        .output()
+        .expect("running node");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let v: Value = serde_json::from_str(stdout.trim().lines().last().unwrap_or("{}"))
+        .unwrap_or_else(|e| panic!("bad stdout {stdout:?}: {e}\nstderr: {stderr}"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "failed commands: {}\nstderr: {stderr}",
+        v["failed"]
+    );
+    let count = v["count"].as_u64().unwrap_or(0);
+    // One check per documented command (33) — every command driven.
+    assert_eq!(count, 33, "expected 33 per-command results: {v}");
+    assert_eq!(v["ok"], true, "failed commands: {}", v["failed"]);
     let _ = std::fs::remove_dir_all(&tmp);
 }

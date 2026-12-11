@@ -33,8 +33,17 @@ pub struct QueuedUser {
 
 pub enum Item {
     User(QueuedUser),
-    /// E5S5 slice 1: a manual `/compact [instructions]`.
-    Compact(Option<String>),
+    /// E5S5 slice 1: a manual `/compact [instructions]`. WP10/E5S3: the
+    /// optional reply carries the outcome back to the RPC `compact`
+    /// handler (None = the TUI fire-and-forget path).
+    Compact(
+        Option<String>,
+        Option<tokio::sync::oneshot::Sender<Result<Value, String>>>,
+    ),
+    /// WP10/E5S3: the RPC `clear_queue` — the agent loop is the single
+    /// queue consumer, so the drain (and the reply with the dropped
+    /// message texts) happens here, not in the RPC loop.
+    ClearQueue(tokio::sync::oneshot::Sender<Vec<String>>),
     End,
 }
 
@@ -268,6 +277,21 @@ pub struct Core {
     /// holds the `Arc<Core>` for the whole run and awaits the codemode
     /// execute inside it, so the core cannot drop under a running script.
     pub self_weak: std::sync::OnceLock<std::sync::Weak<Core>>,
+    /// WP10/E5S3: the RPC queue modes `(steeringMode, followUpMode)` —
+    /// stored by `set_steering_mode`/`set_follow_up_mode`, reported by
+    /// `get_state`. v0 delivers queued input as sequential runs (no
+    /// mid-turn steering), so the modes do not change delivery yet
+    /// (documented deviation).
+    pub queue_modes: Arc<Mutex<(String, String)>>,
+    /// WP10/E5S3: the runtime auto-compaction switch (`set_auto_compaction`,
+    /// read by `get_state` and `compaction_settings`). Seeded from the
+    /// settings `compaction.enabled` at startup (an explicit false starts
+    /// disabled).
+    pub auto_compaction: Arc<std::sync::atomic::AtomicBool>,
+    /// WP10/E5S3: true while a compaction runs (`get_state.isCompacting`) —
+    /// set around `run_compaction` (the single choke point for manual and
+    /// automatic compaction alike).
+    pub is_compacting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// WP-610: Json mode — write one upstream-shaped event line.
@@ -752,7 +776,7 @@ pub(crate) fn set_thinking_level_apply(ctx: &Core, level: Option<&str>) -> bool 
 /// E5S21 (upstream bash.ts, pinned): the session env for the bash tool —
 /// the current session id/file + the active model + the active thinking
 /// level, plus the settings `shellPath`.
-fn bash_env(ctx: &Core) -> tools::BashEnv {
+pub(crate) fn bash_env(ctx: &Core) -> tools::BashEnv {
     let model = ctx.model.lock().unwrap().0.clone();
     tools::BashEnv {
         shell_path: ctx.shell_path.clone(),
@@ -1506,9 +1530,59 @@ pub async fn agent_task(ctx: Arc<Core>, mut items: mpsc::UnboundedReceiver<Item>
             Item::End => break,
             // E5S5 slice 1: `/compact [instructions]` (audit 2.B) — runs
             // the existing compaction path on demand, reports the outcome
-            // in the transcript.
-            Item::Compact(instructions) => {
-                compact_on_demand(&ctx, instructions.as_deref()).await;
+            // in the transcript. WP10/E5S3: the RPC handler gets the
+            // outcome back over the reply channel (the upstream error
+            // strings for the two "cannot run" cases).
+            Item::Compact(instructions, reply) => {
+                if let Some(reply) = reply {
+                    // WP10/E5S3 — the RPC front door: the outcome JSON (or
+                    // the upstream typed-error strings) goes back over the
+                    // channel; the TUI outcome lines have no consumer in
+                    // RPC mode.
+                    let outcome = compact_run(&ctx, instructions.as_deref()).await;
+                    let mapped = outcome.map(|o| o.result).map_err(|f| match f {
+                        CompactFail::TooSmall => {
+                            "Nothing to compact (session too small)".to_string()
+                        }
+                        CompactFail::AlreadyCompacted => "Already compacted".to_string(),
+                        CompactFail::Other(m) => m,
+                    });
+                    let _ = reply.send(mapped);
+                } else {
+                    // E5S5 slice 1 — the TUI fire-and-forget path.
+                    compact_on_demand(&ctx, instructions.as_deref()).await;
+                }
+            }
+            // WP10/E5S3: the RPC `clear_queue` — drain everything already
+            // queued (the reply carries the dropped texts). A nested
+            // ClearQueue answers empty; a drained `End` sentinel exits the
+            // loop (the shutdown path must not hang on a re-blocked recv).
+            Item::ClearQueue(reply) => {
+                let mut texts = Vec::new();
+                let mut saw_end = false;
+                while let Ok(item) = items.try_recv() {
+                    match item {
+                        Item::User(u) => texts.push(u.text),
+                        Item::Compact(_, r) => {
+                            if let Some(r) = r {
+                                let _ = r.send(Err(
+                                    "compaction dropped — the queue was cleared".to_string()
+                                ));
+                            }
+                        }
+                        Item::ClearQueue(r) => {
+                            let _ = r.send(Vec::new());
+                        }
+                        Item::End => {
+                            saw_end = true;
+                            break;
+                        }
+                    }
+                }
+                let _ = reply.send(texts);
+                if saw_end {
+                    break;
+                }
             }
             Item::User(u) => {
                 index += 1;
@@ -2247,6 +2321,14 @@ fn compaction_settings(ctx: &Core) -> Option<(u64, u64, u64)> {
     if let Some(o) = ctx.compact_override {
         return Some(o);
     }
+    // WP10/E5S3: the runtime `set_auto_compaction` switch (the scenario
+    // override above still wins — it is the test knob).
+    if !ctx
+        .auto_compaction
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return None;
+    }
     let settings = ctx.compaction_settings.clone();
     if matches!(settings.as_ref().and_then(|s| s.enabled), Some(false)) {
         return None;
@@ -2325,7 +2407,36 @@ fn fire_compact_failed(
 /// SAME preparation/prompts/`CompactionEntry` semantics as the auto path,
 /// minus the threshold gate (the user asked for it); the outcome is
 /// reported as a transcript system line.
-async fn compact_on_demand(ctx: &Core, instructions: Option<&str>) {
+/// WP10/E5S3: why a manual compaction cannot run. The RPC `compact` maps
+/// the first two to the upstream typed-error strings (in `agent_task`);
+/// the TUI keeps its own transcript lines (`compact_on_demand`).
+pub(crate) enum CompactFail {
+    /// The session is too small to summarize (upstream: "Nothing to compact
+    /// (session too small)").
+    TooSmall,
+    /// The last entry is already a compaction (upstream: "Already compacted").
+    AlreadyCompacted,
+    Other(String),
+}
+
+/// WP10/E5S3: the manual-compaction outcome — the upstream
+/// `CompactionResult` JSON (the RPC `compact` response data) plus the
+/// entry id + token counts the TUI outcome line needs.
+pub(crate) struct CompactOutcome {
+    pub result: Value,
+    pub entry_id: String,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+}
+
+/// WP10/E5S3: the shared manual-compaction run — the RPC `compact` and the
+/// TUI `/compact` both go through here (one behavior, two front doors; no
+/// divergence). Prepares, runs the summarization and reads the persisted
+/// compaction entry back into the upstream result shape.
+async fn compact_run(
+    ctx: &Core,
+    instructions: Option<&str>,
+) -> Result<CompactOutcome, CompactFail> {
     let keep = ctx
         .compaction_settings
         .as_ref()
@@ -2335,20 +2446,16 @@ async fn compact_on_demand(ctx: &Core, instructions: Option<&str>) {
     let system_msg = json!({"role":"system","content":"","toolsAdded":merged_tool_defs(ctx),"timestamp":now_ms()});
     let Some(pre) = crate::session::prepare_compaction(&entries, &system_msg, keep) else {
         // Upstream: "Already compacted" / too small to summarize.
-        let msg = if entries
+        let already = entries
             .last()
             .and_then(|e| e.get("type"))
             .and_then(Value::as_str)
-            == Some("compaction")
-        {
-            "already compacted (no new context since the last compaction)"
+            == Some("compaction");
+        return Err(if already {
+            CompactFail::AlreadyCompacted
         } else {
-            "nothing to compact (session too small)"
-        };
-        crate::corelog::line(&format!("[core] /compact: {msg}"));
-        ctx.log
-            .emit_tui(json!({"kind":"system","text":format!("compact: {msg}")}));
-        return;
+            CompactFail::TooSmall
+        });
     };
     ctx.log
         .emit_tui(json!({"kind":"system","text":"compacting the session context..."}));
@@ -2364,30 +2471,77 @@ async fn compact_on_demand(ctx: &Core, instructions: Option<&str>) {
         && entries_after[entries_before..]
             .iter()
             .any(|e| e.get("type").and_then(Value::as_str) == Some("compaction"));
-    if appended && err.is_none() {
-        let e = entries_after
-            .iter()
-            .rev()
-            .find(|e| e.get("type").and_then(Value::as_str) == Some("compaction"))
-            .unwrap();
-        let tokens_before = e.get("tokensBefore").and_then(Value::as_u64).unwrap_or(0);
-        let tokens_after = crate::session::estimate_context_tokens(
-            &crate::session::project_messages(&entries_after),
-        );
-        crate::corelog::line(&format!(
-            "[core] /compact done: entry {}",
-            e.get("id").and_then(Value::as_str).unwrap_or("?")
+    if !appended || err.is_some() {
+        // No new entry: the run failed (or an extension cancelled) —
+        // run_compaction already fired compaction_failed + the extension
+        // event.
+        return Err(CompactFail::Other(
+            err.unwrap_or_else(|| "compaction failed (no new entry)".to_string()),
         ));
-        ctx.log.emit_tui(json!({"kind":"system","text":format!("compact: done — {tokens_before} → ~{tokens_after} context tokens (kept the most recent context)")}));
-        return;
     }
-    // No new entry: the run failed (or an extension cancelled) — run_compaction
-    // already fired compaction_failed + the extension event; the transcript
-    // gets the same outcome line the refusals get.
-    let msg = err.unwrap_or_else(|| "compaction failed (no new entry)".to_string());
-    crate::corelog::line(&format!("[core] /compact: {msg}"));
-    ctx.log
-        .emit_tui(json!({"kind":"system","text":format!("compact: failed — {msg}")}));
+    let e = entries_after
+        .iter()
+        .rev()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("compaction"))
+        .unwrap();
+    let entry_id = e
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let tokens_before = e.get("tokensBefore").and_then(Value::as_u64).unwrap_or(0);
+    let tokens_after =
+        crate::session::estimate_context_tokens(&crate::session::project_messages(&entries_after));
+    let mut result = json!({
+        "summary": e.get("summary").cloned().unwrap_or(Value::Null),
+        "firstKeptEntryId": e.get("firstKeptEntryId").cloned().unwrap_or(Value::Null),
+        "tokensBefore": tokens_before,
+        "estimatedTokensAfter": tokens_after,
+        "details": {},
+    });
+    if let Some(u) = e.get("usage") {
+        // The entry stores the four counters; the upstream Usage also
+        // carries totalTokens (the cost breakdown is not persisted).
+        let sum = ["input", "output", "cacheRead", "cacheWrite"]
+            .iter()
+            .filter_map(|k| u.get(k).and_then(Value::as_u64))
+            .sum::<u64>();
+        let mut usage = u.clone();
+        usage["totalTokens"] = json!(sum);
+        result["usage"] = usage;
+    }
+    Ok(CompactOutcome {
+        result,
+        entry_id,
+        tokens_before,
+        tokens_after,
+    })
+}
+
+async fn compact_on_demand(ctx: &Core, instructions: Option<&str>) {
+    match compact_run(ctx, instructions).await {
+        Ok(o) => {
+            crate::corelog::line(&format!("[core] /compact done: entry {}", o.entry_id));
+            ctx.log.emit_tui(json!({"kind":"system","text":format!("compact: done — {} → ~{} context tokens (kept the most recent context)", o.tokens_before, o.tokens_after)}));
+        }
+        Err(CompactFail::TooSmall) => {
+            let msg = "nothing to compact (session too small)";
+            crate::corelog::line(&format!("[core] /compact: {msg}"));
+            ctx.log
+                .emit_tui(json!({"kind":"system","text":format!("compact: {msg}")}));
+        }
+        Err(CompactFail::AlreadyCompacted) => {
+            let msg = "already compacted (no new context since the last compaction)";
+            crate::corelog::line(&format!("[core] /compact: {msg}"));
+            ctx.log
+                .emit_tui(json!({"kind":"system","text":format!("compact: {msg}")}));
+        }
+        Err(CompactFail::Other(msg)) => {
+            crate::corelog::line(&format!("[core] /compact: {msg}"));
+            ctx.log
+                .emit_tui(json!({"kind":"system","text":format!("compact: failed — {msg}")}));
+        }
+    }
 }
 
 /// E5S5 slice 1: the `/compact [instructions]` argument — upstream appends
@@ -2493,6 +2647,22 @@ fn session_swap_needs_file(ctx: &Core, action: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Upstream `switchSession` (the RPC `switch_session` half): load a different
+/// session file and swap the active session onto it in place (the WP-609
+/// `resume_from` seam — the load validates and migrates v1/v2 like every
+/// other open path). A run in flight blocks the swap (v0 has no abort
+/// primitive — the same gate as new/fork/clone). Returns the new session id.
+pub(crate) fn session_switch_apply(ctx: &Core, path: &str) -> Result<String, String> {
+    session_swap_blocked(ctx, "switch session")?;
+    let p = std::path::Path::new(path);
+    if !p.is_file() {
+        return Err(format!("session file not found: {path}"));
+    }
+    ctx.session.resume_from(p).map_err(|e| e.to_string())?;
+    post_session_swap(ctx);
+    Ok(ctx.session.id())
 }
 
 /// Upstream `newSession` (the `/new` + RPC `new_session` half): a NEW
@@ -3035,6 +3205,23 @@ fn bug_report_entry_line(e: &Value) -> String {
 }
 
 async fn run_compaction(
+    ctx: &Core,
+    fake_driver: Option<&dyn ModelDriver>,
+    system_msg: &Value,
+    pre: &crate::session::CompactionPreparation,
+    reason: &str,
+) -> Option<String> {
+    // WP10/E5S3: the `get_state.isCompacting` flag — the single choke point
+    // for manual and automatic compaction alike.
+    ctx.is_compacting
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = run_compaction_inner(ctx, fake_driver, system_msg, pre, reason).await;
+    ctx.is_compacting
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    out
+}
+
+async fn run_compaction_inner(
     ctx: &Core,
     fake_driver: Option<&dyn ModelDriver>,
     system_msg: &Value,
@@ -4685,6 +4872,12 @@ pub(crate) mod wp1216_session_reset_tests {
                 None, None, None, false, false,
             )),
             self_weak: std::sync::OnceLock::new(),
+            queue_modes: Arc::new(Mutex::new((
+                "one-at-a-time".to_string(),
+                "one-at-a-time".to_string(),
+            ))),
+            auto_compaction: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            is_compacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         // NOTE: the self-reference is NOT set here (a `Weak` would break
         // `Arc::get_mut` on the test core — the compact tests rely on it).

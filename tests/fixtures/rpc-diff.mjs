@@ -1,8 +1,28 @@
 // WP-802: protocol-diff harness. Spawns upstream `dist/cli.js --mode rpc`
 // and pi-rust `--mode rpc` against IDENTICAL mock OpenAI providers, feeds
 // both the identical command script, and compares the normalized line
-// streams (event type + recursive key structure). Diff must be empty for
-// the implemented command (`prompt`).
+// streams (event type + recursive key structure).
+// WP10/E5S3: extended with the new command surface (the rpc-commands.md
+// v1.6.0 list minus the commands whose data is catalog- or id-dependent —
+// set_model/cycle_model/fork/switch_session/new_session are covered by the
+// RpcClient e2e instead). Documented v0 divergences (exceptions):
+// - bash_execution_update: upstream streams the bash output; v0 runs bash
+//   inline and the response carries the result (no update events).
+// - compaction_start: upstream emits it at the start of a compact run;
+//   v0's compact response carries the outcome (the event is not wired).
+// - set_auto_retry/abort_retry: upstream sets the flag (success); v0 has
+//   no agent-level retry and answers the typed error — command only.
+// - get_state.model / get_available_models.models / get_commands: the
+//   content is catalog- or environment-dependent (two catalogs; the pinned
+//   upstream dist ships built-in extension commands) — the envelopes
+//   compare, the payloads are erased.
+// - get_messages/get_entries/get_tree: the session payload element shapes
+//   are the two session formats (upstream records the system message +
+//   model-change entries; pi-rust's v3 tree differs — session-format
+//   parity is tracked by the session tests, not here) — the envelope +
+//   the data key structure compare.
+// - queue_update / compaction_start / compaction_end / bash_execution_update:
+//   upstream events v0 does not emit (dropped symmetrically).
 import http from "node:http";
 import { spawn } from "node:child_process";
 import os from "node:os";
@@ -104,6 +124,69 @@ async function collect(s, ms = 45000) {
 }
 const [upLines, piLines] = await Promise.all([collect(S.up), collect(S.pi)]);
 
+// ---------------------------------------------------------------- WP10/E5S3: the extended command script
+// The commands whose response shapes are stable across the two catalogs
+// (and whose payloads do not need a dynamic id/path). Sent AFTER the
+// prompt run settled; the last one (compact) doubles as the completion
+// signal. `set_model`/`cycle_model`/`fork`/`switch_session`/`new_session`
+// are catalog- or id-dependent — the RpcClient e2e covers them. `bash` is
+// NOT here: upstream processes commands CONCURRENTLY (a slow bash response
+// lands after the fast commands queued behind it), so its position in the
+// line stream is not comparable — the RpcClient e2e covers its shape.
+const EXTENDED = [
+	{ type: "get_state" },
+	{ type: "set_thinking_level", level: "high" },
+	{ type: "cycle_thinking_level" },
+	{ type: "get_available_thinking_levels" },
+	{ type: "set_steering_mode", mode: "all" },
+	{ type: "set_follow_up_mode", mode: "all" },
+	{ type: "set_auto_compaction", enabled: false },
+	{ type: "set_auto_compaction", enabled: true },
+	{ type: "set_auto_retry", enabled: true },
+	{ type: "abort_retry" },
+	{ type: "get_available_models" },
+	{ type: "get_messages" },
+	{ type: "get_entries" },
+	{ type: "get_tree" },
+	{ type: "get_last_assistant_text" },
+	{ type: "get_fork_messages" },
+	{ type: "get_session_stats" },
+	{ type: "export_html" },
+	{ type: "get_commands" },
+	{ type: "abort_bash" },
+	{ type: "clear_queue" },
+	{ type: "abort" },
+	{ type: "compact" },
+];
+// One command at a time (each waits for both sides' response — the way a
+// real client drives them): upstream processes commands CONCURRENTLY, so a
+// bulk send lets slow responses (export_html) land out of order — the
+// positional stream comparison needs the deterministic order.
+async function sendAndWait(id, cmd) {
+	for (const k of ["up", "pi"]) {
+		S[k].p.stdin.write(JSON.stringify({ id, ...cmd }) + "\n");
+	}
+	const t0 = Date.now();
+	while (Date.now() - t0 < 30000) {
+		const answered = ["up", "pi"].every((k) =>
+			S[k].state.lines.some((l) => {
+				try {
+					const v = JSON.parse(l);
+					return v.type === "response" && v.id === id;
+				} catch {
+					return false;
+				}
+			}),
+		);
+		if (answered) break;
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	await new Promise((r) => setTimeout(r, 100)); // let any tail event land
+}
+for (let i = 0; i < EXTENDED.length; i++) {
+	await sendAndWait("x_" + EXTENDED[i].type + "_" + i, EXTENDED[i]);
+}
+
 // ---------------------------------------------------------------- normalize
 function keyShape(v) {
 	if (Array.isArray(v)) {
@@ -122,6 +205,57 @@ function topKeys(v) {
 }
 function normalize(line) {
 	const v = JSON.parse(line);
+	// WP10/E5S3 documented v0 divergences — dropped symmetrically (the
+	// lines only ever exist on the upstream side).
+	if (v.type === "bash_execution_update") return null; // v0: no bash update events
+	if (v.type === "compaction_start") return null; // v0: the response carries the outcome
+	if (v.type === "compaction_end") return null; // v0: no compaction lifecycle events
+	if (v.type === "queue_update") return null; // v0: no queue-introspection event
+	if (v.type === "response") {
+		// The retry commands: upstream succeeds, v0 answers the typed error
+		// (no agent-level retry) — the capability gap, compared by command.
+		if (v.command === "set_auto_retry" || v.command === "abort_retry") {
+			return JSON.stringify({ response: { command: v.command } });
+		}
+		// The model objects are catalog-vintage dependent (see the header);
+		// the rest of get_state compares as-is.
+		if (v.command === "get_state" && v.data && typeof v.data === "object") {
+			const d = { ...v.data };
+			delete d.model;
+			return JSON.stringify({
+				response: { command: v.command, success: v.success, data: keyShape(d) },
+			});
+		}
+		if (v.command === "get_available_models") {
+			return JSON.stringify({ response: { command: v.command, success: v.success } });
+		}
+		// get_commands: the content is environment-dependent (the pinned
+		// upstream dist ships built-in extension commands; pi-rust lists the
+		// agent dir's extensions/templates/skills) — the envelope compares.
+		if (v.command === "get_commands") {
+			return JSON.stringify({ response: { command: v.command, success: v.success } });
+		}
+		// The session payload commands: the element shapes are the two
+		// session formats (upstream records the system message + model-change
+		// entries; pi-rust's v3 tree differs — session-format parity is
+		// tracked by the session tests, not here). The response envelope +
+		// the data key structure compare as-is.
+		if (
+			(v.command === "get_messages" ||
+				v.command === "get_entries" ||
+				v.command === "get_tree") &&
+			v.data &&
+			typeof v.data === "object"
+		) {
+			const d = { ...v.data };
+			for (const k of ["messages", "entries", "tree"]) {
+				if (k in d) d[k] = ["["];
+			}
+			return JSON.stringify({
+				response: { command: v.command, success: v.success, data: keyShape(d) },
+			});
+		}
+	}
 	if (v.type === "message_start" || v.type === "message_end") {
 		const m = v.message;
 		if (m && m.role === "system") {
@@ -143,7 +277,10 @@ function normalize(line) {
 	return JSON.stringify(keyShape(v));
 }
 
-const norm = (lines) => lines.map(normalize);
+const norm = (lines) =>
+	lines
+		.map((raw) => ({ raw, norm: normalize(raw) }))
+		.filter((x) => x.norm !== null);
 const a = norm(upLines);
 const b = norm(piLines);
 
@@ -151,11 +288,13 @@ const b = norm(piLines);
 const max = Math.max(a.length, b.length);
 let diff = 0;
 for (let i = 0; i < max; i++) {
-	if (a[i] !== b[i]) {
+	const an = a[i]?.norm ?? "<missing>";
+	const bn = b[i]?.norm ?? "<missing>";
+	if (an !== bn) {
 		diff++;
 		console.log(`DIFF @${i}`);
-		console.log(`  up: ${upLines[i]}`);
-		console.log(`  pi: ${piLines[i] ?? "<missing>"}`);
+		console.log(`  up: ${(a[i]?.norm ?? "<missing>").slice(0, 220)}`);
+		console.log(`  pi: ${(b[i]?.norm ?? "<missing>").slice(0, 220)}`);
 	}
 }
 if (process.env.PRINT_LINES) {
