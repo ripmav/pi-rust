@@ -1,6 +1,6 @@
 {
   "cold_start_ms": 1196.6,
-  "idle_rss_mb": 5.4,
+  "idle_rss_mb": 8.0,
   "bridge_events_per_sec": 5429.8,
   "rust_peer_bridge_events_per_sec": 8675.5
 }
