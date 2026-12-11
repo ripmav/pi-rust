@@ -3863,12 +3863,12 @@ fn e5s3_all_33_commands_no_unknown_command() {
     assert_eq!(r["success"], true, "{r}");
     assert!(r["data"]["text"].is_string(), "{r}");
     assert_eq!(r["data"]["cancelled"], false, "{r}");
-    writeln!(
-        stdin,
-        r#"{{"id":"w2_switch","type":"switch_session","sessionPath":"{}"}}"#,
-        session_file.display()
-    )
-    .unwrap();
+    // Build with json!, not raw interpolation: a Windows session path carries
+    // backslashes, which are invalid JSON escapes. The raw form made the
+    // server answer a parse error (id null) and this wait_for stall to its
+    // deadline — the Windows CI failure. json! escapes the path correctly.
+    let line = json!({"id":"w2_switch","type":"switch_session","sessionPath": session_file.display().to_string()});
+    writeln!(stdin, "{line}").unwrap();
     let r = wait_for(&sink, "id", |v| v["id"] == json!("w2_switch"));
     assert_eq!(r["success"], true, "switch_session back: {r}");
     assert_eq!(r["data"]["cancelled"], false, "{r}");
@@ -3936,7 +3936,11 @@ fn e5s3_upstream_rpc_client_drives_all_commands() {
     let script = r#"
 import http from "node:http";
 import fs from "node:fs";
-const { RpcClient } = await import(process.env.UPSTREAM_INDEX);
+import { pathToFileURL } from "node:url";
+// Windows: a raw absolute path is not a valid ESM specifier — node reads
+// `D:\...` as the protocol `d:` and throws ERR_UNSUPPORTED_ESM_URL_SCHEME.
+// The file:// URL form imports on every platform.
+const { RpcClient } = await import(pathToFileURL(process.env.UPSTREAM_INDEX).href);
 
 // The mock provider: one fixed text turn per request (chat/completions
 // SSE — the wire the pi-rust openai driver speaks for the catalog models;
@@ -4310,6 +4314,87 @@ process.exit(failed.length === 0 ? 0 : 1);
     assert_eq!(count, 33, "expected 33 per-command results: {v}");
     assert_eq!(v["ok"], true, "failed commands: {}", v["failed"]);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Windows CI regression (WP10): the drive scripts ESM-import the upstream
+/// index by filesystem path. A raw Windows path (`D:\...`) is not a valid
+/// ESM specifier — node reads it as the protocol `d:` and throws
+/// ERR_UNSUPPORTED_ESM_URL_SCHEME — so the import is converted with
+/// `pathToFileURL` to a `file://` URL, which imports on every platform.
+/// Node rejects a raw drive-letter specifier on linux too, so both halves
+/// of the fix are pinned here.
+#[test]
+fn e5s3_upstream_index_imports_via_file_url() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s3-fileurl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fixture = tmp.join("mod.mjs");
+    std::fs::write(&fixture, "export const tag = \"e5s3\";\n").unwrap();
+    let script = tmp.join("check.mjs");
+    std::fs::write(
+        &script,
+        r#"
+import { pathToFileURL } from "node:url";
+// the conversion the drive scripts use — must import cleanly
+const m = await import(pathToFileURL(process.argv[2]).href);
+if (m.tag !== "e5s3") {
+    console.error("bad tag");
+    process.exit(1);
+}
+// the old raw form — a windows drive-letter path must be rejected
+try {
+    await import("D:/pi-rust/upstream/packages/coding-agent/dist/index.js");
+    console.error("raw windows specifier unexpectedly imported");
+    process.exit(1);
+} catch (e) {
+    if (e.code !== "ERR_UNSUPPORTED_ESM_URL_SCHEME") {
+        console.error("unexpected error: " + e.code);
+        process.exit(1);
+    }
+}
+console.log("ok");
+"#,
+    )
+    .unwrap();
+    let out = Command::new("node")
+        .arg(&script)
+        .arg(&fixture)
+        .output()
+        .expect("running node");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+}
+
+/// Windows CI regression (WP10): the w2_switch command built its JSON line
+/// by raw interpolation of the session path. A Windows path carries
+/// backslashes (`C:\Users\...`), which are invalid JSON escapes — the server
+/// answered a parse error (id null) and the test's wait_for stalled to its
+/// 60 s deadline. Building the line with json! escapes the path. Backslashes
+/// are ordinary characters on linux, so the escaping problem reproduces here:
+/// the json! form must be valid JSON and round-trip the path, while the old
+/// raw-interpolation form must be invalid.
+#[test]
+fn e5s3_rpc_switch_session_line_escapes_windows_paths() {
+    let win_path = r"C:\Users\runner\AppData\Local\Temp\pi-rust-e5s3-4264\s.jsonl";
+    // the fixed construction (json!) — valid JSON, path round-trips exactly
+    let line =
+        json!({"id":"w2_switch","type":"switch_session","sessionPath": win_path}).to_string();
+    let v: Value = serde_json::from_str(&line).expect("json! line must be valid JSON");
+    assert_eq!(v["sessionPath"], json!(win_path));
+    // the old raw-interpolation form is invalid JSON for such a path
+    let raw = format!(
+        r#"{{"id":"w2_switch","type":"switch_session","sessionPath":"{}"}}"#,
+        win_path
+    );
+    assert!(
+        serde_json::from_str::<Value>(&raw).is_err(),
+        "raw interpolation of a backslash path must be invalid JSON"
+    );
 }
 
 /// E5S3 bug round 1 (finding 1): steer/follow_up answered
