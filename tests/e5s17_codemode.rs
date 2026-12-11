@@ -674,6 +674,41 @@ fn e5s17_timeout_cuts_an_in_flight_nested_call() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// E5S17 follow-up (Windows mitigation): a nested `tools.bash` call WITHOUT
+/// its own `timeout` is bounded by the injected default derived from the
+/// script's `timeout_ms` — the tool's own (cross-platform) timeout cuts the
+/// call even where the script deadline cannot preempt the dispatch (Windows:
+/// the child-pipe dispatch keeps the runtime timer from firing until the
+/// child exits — docs/codemode.md). The call must settle with a timeout well
+/// before the command's full length.
+#[test]
+fn e5s17_nested_shell_call_is_bounded_by_the_injected_default() {
+    let tmp = tmp_dir("timeout-injected");
+    let core_ext = packed_ext("hello", &tmp);
+    let fake_node = mk_fake_node(&tmp);
+    let code = "// @options: {\"timeout_ms\": 1000}\nawait tools.bash({ command: \"sleep 8\" }); text(\"NOT-REACHED\");";
+    let started = Instant::now();
+    let m = run_codemode(&tmp, &core_ext, &fake_node, code);
+    let elapsed = started.elapsed();
+    let text = result_text(&m);
+    // Settles with a timeout — the script deadline's message (Linux/macOS,
+    // the deadline preempts) or the tool's own "Command timed out after ..."
+    // (Windows, where the injected tool timeout cuts the call).
+    assert!(text.to_lowercase().contains("timed out"), "{text}");
+    assert!(
+        !text.contains("NOT-REACHED"),
+        "the script continued after the cut: {text}"
+    );
+    // The command is 8 s — anything past that means the call ran to
+    // completion (the Windows pre-fix shape). The bound covers process
+    // startup.
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "the nested call ran to completion: {elapsed:?} elapsed"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Bug 4 (LOW): the timeout of a runaway script is reported as a timeout —
 /// the interrupt fired during the initial `run.call` (the common shape: a
 /// script that loops before its first await) was misreported as

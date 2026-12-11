@@ -20,7 +20,7 @@ use super::{to_identifier, CODEMODE_STORE_ENTRY_TYPE};
 use crate::agent::{execute_tool_call, merged_tool_defs, Core};
 use crate::tools::ExecResult;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Weak};
 use std::time::{Duration, Instant};
@@ -88,6 +88,21 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
     let max_output_tokens = parsed.max_output_tokens;
     let defs = merged_tool_defs(ctx);
     let tools_json = callable_tools_json(&defs);
+    // E5S17 follow-up: the tools that declare a `timeout` input parameter
+    // (seconds) — a nested call to one carries an injected default derived
+    // from the script's `timeout_ms` (see `inject_default_timeout`).
+    let timeout_tools: Arc<HashSet<String>> = Arc::new(
+        defs.iter()
+            .filter_map(|t| {
+                let name = t.get("name").and_then(Value::as_str)?;
+                t.get("parameters")
+                    .and_then(|p| p.get("properties"))
+                    .and_then(|props| props.get("timeout"))
+                    .is_some()
+                    .then(|| name.to_string())
+            })
+            .collect(),
+    );
     // E5S17 gap 1: the tools that declare an `outputSchema` (upstream
     // `tool.outputSchema`) — the bridge resolves their structured content,
     // not their text.
@@ -153,7 +168,18 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
                 // dispatch before the sleep branch, so the past-deadline gate
                 // must be explicit).
                 let (ok, payload) = match deadline {
-                    None => dispatch(ctx, tool_call_id, &call, &seq, &output_schemas).await,
+                    None => {
+                        dispatch(
+                            ctx,
+                            tool_call_id,
+                            &call,
+                            &seq,
+                            &output_schemas,
+                            &timeout_tools,
+                            timeout_ms,
+                        )
+                        .await
+                    }
                     Some(dl) => {
                         let dl_tokio = tokio::time::Instant::from_std(dl);
                         if tokio::time::Instant::now() >= dl_tokio {
@@ -190,6 +216,7 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
                             let id = tool_call_id.to_string();
                             let schemas = Arc::clone(&output_schemas);
                             let seq2 = Arc::clone(&seq);
+                            let timeout_tools2 = Arc::clone(&timeout_tools);
                             let mut worker = tokio::task::spawn_blocking(move || {
                                 rt_handle.block_on(async move {
                                     // The core cannot drop under a running
@@ -202,7 +229,16 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
                                             Some("Tool call failed: the core is gone".to_string()),
                                         );
                                     };
-                                    dispatch(&ctx, &id, &call, &seq2, &schemas).await
+                                    dispatch(
+                                        &ctx,
+                                        &id,
+                                        &call,
+                                        &seq2,
+                                        &schemas,
+                                        &timeout_tools2,
+                                        timeout_ms,
+                                    )
+                                    .await
                                 })
                             });
                             let outcome = tokio::select! {
@@ -320,6 +356,8 @@ async fn dispatch(
     call: &HostCall,
     seq: &AtomicI64,
     output_schemas: &HashMap<String, Value>,
+    timeout_tools: &HashSet<String>,
+    timeout_ms: Option<i64>,
 ) -> (bool, Option<String>) {
     if call.target == "global" {
         return models_call(ctx, call);
@@ -328,15 +366,46 @@ async fn dispatch(
     let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
     let nested_id = format!("{tool_call_id}/{n}");
     // The prelude spreads a tool's single args object as the JSON payload.
-    let input: Value = call
+    let mut input: Value = call
         .args
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_else(|| json!({}));
+    // E5S17 follow-up (Windows mitigation): bound a nested shell call with
+    // the tool's own (cross-platform) timeout when the script set none.
+    inject_default_timeout(&mut input, timeout_tools.contains(&call.name), timeout_ms);
     match execute_tool_call(ctx, &nested_id, &call.name, &input, false).await {
         Ok((trm, _)) => tool_result_to_script(&call.name, &trm, output_schemas.get(&call.name)),
         Err(msg) => (false, Some(msg)),
     }
+}
+
+/// The shell tools' maximum timeout (`parse_shell_timeout`: 2^31-1 ms — JS
+/// prints the maximum as 2147483.647 s): the cap for an injected default.
+const INJECTED_TIMEOUT_MAX_SECS: f64 = 2_147_483.647;
+
+/// E5S17 follow-up (Windows mitigation): the script deadline cannot preempt
+/// an in-flight nested call on Windows (docs/codemode.md's platform note),
+/// but the shell tools enforce their OWN `timeout` input (seconds) via an
+/// internal timer + `start_kill` — cross-platform. So a nested call to a tool
+/// that declares a `timeout` parameter gets one derived from the script's
+/// `timeout_ms` when the script did not set it: the call stays bounded even
+/// where the deadline preemption does not. Never overrides a
+/// caller-specified timeout; with no script deadline there is nothing to
+/// honor — the call stays unbounded.
+fn inject_default_timeout(input: &mut Value, declares_timeout: bool, timeout_ms: Option<i64>) {
+    let Some(ms) = timeout_ms else { return };
+    let Some(obj) = input.as_object_mut() else {
+        return;
+    };
+    if !declares_timeout || obj.contains_key("timeout") {
+        return;
+    }
+    // Seconds, per the tool's parameter: the floor is 1 s (0/negative is
+    // invalid input to the tool), the cap its maximum (a larger injection
+    // would be rejected as an invalid timeout).
+    let secs = ((ms as f64) / 1000.0).clamp(1.0, INJECTED_TIMEOUT_MAX_SECS);
+    obj.insert("timeout".into(), json!(secs));
 }
 
 /// Upstream `toScriptValue`: a tool that declares an `outputSchema` resolves
@@ -1359,6 +1428,44 @@ mod tests {
             "the call settles with the timeout: {err}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // E5S17 follow-up: the injected default timeout for nested shell calls
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn nested_shell_calls_carry_an_injected_default_timeout() {
+        // The tool declares `timeout` + the script set a deadline → the
+        // injected default (seconds, derived from timeout_ms).
+        let mut input = json!({"command": "sleep 8"});
+        inject_default_timeout(&mut input, true, Some(1500));
+        assert_eq!(input["timeout"].as_f64(), Some(1.5));
+        // The floor: 1 s (0/negative is invalid input to the tool).
+        let mut input = json!({"command": "x"});
+        inject_default_timeout(&mut input, true, Some(100));
+        assert_eq!(input["timeout"].as_f64(), Some(1.0));
+        // The cap: the tool's maximum — a larger injection would be rejected
+        // as an invalid timeout.
+        let mut input = json!({"command": "x"});
+        inject_default_timeout(&mut input, true, Some(i64::MAX));
+        assert_eq!(input["timeout"].as_f64(), Some(INJECTED_TIMEOUT_MAX_SECS));
+        // A caller-specified timeout is never overridden.
+        let mut input = json!({"command": "x", "timeout": 30});
+        inject_default_timeout(&mut input, true, Some(1500));
+        assert_eq!(input["timeout"].as_f64(), Some(30.0));
+        // No script deadline → nothing to honor: no injection.
+        let mut input = json!({"command": "x"});
+        inject_default_timeout(&mut input, true, None);
+        assert!(input.get("timeout").is_none());
+        // A tool without a `timeout` parameter is unaffected.
+        let mut input = json!({"path": "x"});
+        inject_default_timeout(&mut input, false, Some(1500));
+        assert!(input.get("timeout").is_none());
+        // A non-object input (the pipeline rejects it later) is untouched.
+        let mut input = json!("x");
+        inject_default_timeout(&mut input, true, Some(1500));
+        assert_eq!(input, json!("x"));
     }
 
     /// Bug 3 (WP9 review): codemode input over the cap is rejected at input
