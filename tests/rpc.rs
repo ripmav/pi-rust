@@ -3687,10 +3687,6 @@ fn e5s3_all_33_commands_no_unknown_command() {
     // The command payloads — one per documented command, in doc order.
     // The run-triggering ones (prompt/steer/follow_up) are sent in a second
     // wave so the session commands see a settled agent.
-    let send = |stdin: &mut std::process::ChildStdin, cmd: &str, id: &str| {
-        let v = json!({"id": id, "type": cmd});
-        writeln!(stdin, "{v}").unwrap();
-    };
     // Wave 1: everything except prompt/steer/follow_up + the session
     // mutators that need entries (fork/clone/switch_session/new_session).
     let wave1: &[(&str, Value)] = &[
