@@ -1809,7 +1809,11 @@ pub async fn run() -> Result<i32> {
                 None
             }
         },
+        self_weak: std::sync::OnceLock::new(),
     });
+    // E5S17 bug round 2: the codemode nested-call deadline race spawns its
+    // dispatch task — the task upgrades this self-reference (see Core::self_weak).
+    let _ = ctx.self_weak.set(Arc::downgrade(&ctx));
     // WP-610: the json stream opens with the session header (upstream parity).
     if ctx.out_mode == crate::agent::OutputMode::Json {
         if let Some(h) = session.header() {

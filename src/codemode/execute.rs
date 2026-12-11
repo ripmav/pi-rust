@@ -21,8 +21,8 @@ use crate::agent::{execute_tool_call, merged_tool_defs, Core};
 use crate::tools::ExecResult;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{mpsc, Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Upstream `DEFAULT_MAX_OUTPUT_TOKENS`.
@@ -91,13 +91,14 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
     // E5S17 gap 1: the tools that declare an `outputSchema` (upstream
     // `tool.outputSchema`) — the bridge resolves their structured content,
     // not their text.
-    let output_schemas: HashMap<String, Value> = defs
-        .iter()
-        .filter_map(|t| {
-            let name = t.get("name").and_then(Value::as_str)?;
-            Some((name.to_string(), t.get("outputSchema").cloned()?))
-        })
-        .collect();
+    let output_schemas: Arc<HashMap<String, Value>> = Arc::new(
+        defs.iter()
+            .filter_map(|t| {
+                let name = t.get("name").and_then(Value::as_str)?;
+                Some((name.to_string(), t.get("outputSchema").cloned()?))
+            })
+            .collect(),
+    );
     let globals = models_globals();
     let store = load_store(ctx);
     let spec = ScriptSpec {
@@ -121,7 +122,9 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
 
     let deadline = timeout_ms.map(|t| Instant::now() + Duration::from_millis(t.max(1) as u64));
     let mut timed_out = false;
-    let mut seq: i64 = 0;
+    // Shared across the spawned dispatch tasks (the deadline path spawns —
+    // bug round 2): the numbering must stay monotonic over the whole run.
+    let seq = Arc::new(AtomicI64::new(0));
     loop {
         let msg = if timed_out {
             // The deadline tripped: wait for the driver to notice `stop` and
@@ -146,11 +149,11 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
                 // interactive permission prompt, a hung tool) hangs forever
                 // despite `timeout_ms` (the VM idles on `res_rx`, where the
                 // interrupt handler cannot fire). A call arriving after the
-                // deadline is not started at all (tokio polls the inner
-                // future before checking the deadline, so the past-deadline
-                // gate must be explicit).
+                // deadline is not started at all (the deadline race polls the
+                // dispatch before the sleep branch, so the past-deadline gate
+                // must be explicit).
                 let (ok, payload) = match deadline {
-                    None => dispatch(ctx, tool_call_id, &call, &mut seq, &output_schemas).await,
+                    None => dispatch(ctx, tool_call_id, &call, &seq, &output_schemas).await,
                     Some(dl) => {
                         let dl_tokio = tokio::time::Instant::from_std(dl);
                         if tokio::time::Instant::now() >= dl_tokio {
@@ -158,19 +161,70 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
                             timed_out = true;
                             call_timeout_settle(timeout_ms)
                         } else {
-                            match tokio::time::timeout_at(
-                                dl_tokio,
-                                dispatch(ctx, tool_call_id, &call, &mut seq, &output_schemas),
-                            )
-                            .await
-                            {
-                                Ok(r) => r,
-                                Err(_) => {
+                            // Bug round 2 (Windows): the dispatch runs on its
+                            // OWN blocking-pool thread and the deadline races
+                            // it — the cut must not depend on the dispatch
+                            // future yielding. The old `timeout_at(dl,
+                            // dispatch(..))` polls the inner future FIRST
+                            // (tokio time/timeout.rs) and only registers the
+                            // timer once it returns Pending; on Windows the
+                            // child-pipe I/O (tokio's `io::blocking` wrapper,
+                            // process/windows.rs — vs the epoll pipes on Unix)
+                            // does not hand control to the timer before the
+                            // child completes, so the deadline was never
+                            // enforced during the call (CI: the `sleep 8`
+                            // nested call ran the full 8.33 s, the timeout
+                            // tripped only after). The race below settles at
+                            // the deadline no matter what the dispatch does:
+                            // the dispatch future is cyclic (execute →
+                            // dispatch → execute_tool_call → run_tool →
+                            // execute) and carries no `Send` bound, so it runs
+                            // through `Handle::block_on` on a `spawn_blocking`
+                            // thread — a blocking-pool thread is not a worker,
+                            // so the host task always yields and the timer is
+                            // pollable on ANY worker count. The orphaned
+                            // dispatch (and its child) die with the process —
+                            // the documented cancel semantics.
+                            let rt_handle = tokio::runtime::Handle::current();
+                            let weak = ctx.self_weak.clone();
+                            let id = tool_call_id.to_string();
+                            let schemas = Arc::clone(&output_schemas);
+                            let seq2 = Arc::clone(&seq);
+                            let mut worker = tokio::task::spawn_blocking(move || {
+                                rt_handle.block_on(async move {
+                                    // The core cannot drop under a running
+                                    // script (the agent task holds the
+                                    // Arc<Core> and awaits this execute) — the
+                                    // defensive branch only.
+                                    let Some(ctx) = weak.get().and_then(Weak::upgrade) else {
+                                        return (
+                                            false,
+                                            Some("Tool call failed: the core is gone".to_string()),
+                                        );
+                                    };
+                                    dispatch(&ctx, &id, &call, &seq2, &schemas).await
+                                })
+                            });
+                            let outcome = tokio::select! {
+                                biased;
+                                // Completion wins ties — the old `timeout_at`
+                                // polled the inner future first, too.
+                                r = &mut worker => match r {
+                                    Ok(pair) => pair,
+                                    Err(e) => panic!("codemode nested call failed: {e}"),
+                                },
+                                _ = tokio::time::sleep_until(dl_tokio) => {
                                     stop.store(true, Ordering::SeqCst);
                                     timed_out = true;
                                     call_timeout_settle(timeout_ms)
                                 }
-                            }
+                            };
+                            // The deadline branch leaves the dispatch orphaned
+                            // (a running blocking task is not cancellable — it
+                            // finishes or dies with the process); the abort
+                            // only spares a not-yet-started one.
+                            worker.abort();
+                            outcome
                         }
                     }
                 };
@@ -264,15 +318,15 @@ async fn dispatch(
     ctx: &Core,
     tool_call_id: &str,
     call: &HostCall,
-    seq: &mut i64,
+    seq: &AtomicI64,
     output_schemas: &HashMap<String, Value>,
 ) -> (bool, Option<String>) {
     if call.target == "global" {
         return models_call(ctx, call);
     }
     // A nested tool call: the normal pipeline (upstream `ctx.executeTool`).
-    *seq += 1;
-    let nested_id = format!("{tool_call_id}/{seq}");
+    let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let nested_id = format!("{tool_call_id}/{n}");
     // The prelude spreads a tool's single args object as the JSON payload.
     let input: Value = call
         .args
@@ -1180,6 +1234,129 @@ mod tests {
         assert!(
             gone,
             "the driver thread (tid {spinner}) leaked after the run was cancelled — the runaway VM was not cut"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Bug round 2 (Windows): the nested-call deadline must fire even when
+    /// the dispatch never yields. Root cause: `timeout_at` polls the inner
+    /// future FIRST (tokio time/timeout.rs) and only registers the timer
+    /// once the inner future returns Pending; on Windows the child-pipe I/O
+    /// (tokio's `io::blocking` wrapper, process/windows.rs — vs the epoll
+    /// pipes on Unix) does not hand control to the timer before the child
+    /// completes, so the deadline was only noticed AFTER the call ran to
+    /// completion (CI: the `sleep 8` nested call ran the full 8.33 s). The
+    /// fix runs the dispatch on a blocking-pool thread through
+    /// `Handle::block_on` and races the deadline — the race does not depend
+    /// on the dispatch yielding. A busy-waiting dispatch (blocks its thread,
+    /// never Pending) stands in for the Windows one on ANY platform: the
+    /// old shape runs to completion (the bug), the new shape settles at the
+    /// deadline (the fix).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nested_deadline_fires_when_the_dispatch_never_yields() {
+        // The OLD shape: `timeout` around a never-yielding inner future —
+        // the deadline is NOT enforced while the inner future runs (the
+        // Windows failure, reproduced here: the inner completes first).
+        let started = Instant::now();
+        let old = tokio::time::timeout(Duration::from_millis(100), async {
+            std::thread::sleep(Duration::from_millis(600));
+            "completed"
+        })
+        .await;
+        assert!(
+            matches!(old, Ok("completed")),
+            "the old shape must run the inner future to completion: {old:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "the old shape waited for the inner future: {:?}",
+            started.elapsed()
+        );
+
+        // The NEW shape (the fix): the dispatch never yields either — but
+        // the race settles at the deadline (the host task yields, so the
+        // timer is pollable; the dispatch occupies a blocking-pool thread,
+        // not a worker).
+        let started = Instant::now();
+        let rt_handle = tokio::runtime::Handle::current();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            rt_handle.block_on(async {
+                std::thread::sleep(Duration::from_millis(600));
+                "completed"
+            })
+        });
+        let settled = tokio::select! {
+            biased;
+            r = &mut worker => format!("dispatch:{r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => "deadline".to_string(),
+        };
+        worker.abort();
+        assert_eq!(
+            settled, "deadline",
+            "the deadline must cut the never-yielding dispatch"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the cut must happen at the deadline, not after the dispatch: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Bug round 2 (Windows) — the product contract on the REAL code path:
+    /// a nested tool call with `timeout_ms` set settles with a timeout error
+    /// AT the deadline. RED on Windows pre-fix (the `sleep 3` ran to
+    /// completion — the deadline was only noticed after, elapsed ~3 s);
+    /// green post-fix (the cut lands at ~300 ms). On Linux it pins the
+    /// deadline mechanism in-process (the e2e test covers it via the
+    /// binary).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nested_call_settles_with_a_timeout_at_the_deadline() {
+        let (ctx, dir) = crate::agent::wp1216_session_reset_tests::minimal_core();
+        // The deadline race spawns its dispatch through the core's
+        // self-reference (minimal_core leaves it unset — see there).
+        let _ = ctx.self_weak.set(Arc::downgrade(&ctx));
+        let code = "// @options: {\"timeout_ms\": 300}\nawait tools.bash({ command: \"sleep 3\" }); text(\"NOT-REACHED\");";
+        let started = Instant::now();
+        let r = execute(&ctx, "cm-deadline", &json!({"code": code})).await;
+        let elapsed = started.elapsed();
+        let text: String = r
+            .content
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        assert!(
+            text.contains("Script timed out: Execution timed out after 300 ms"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("NOT-REACHED"),
+            "the script continued after the deadline: {text}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the nested call ran to completion: {elapsed:?} elapsed"
+        );
+        let calls = r
+            .details
+            .get("calls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0].get("status").and_then(Value::as_str),
+            Some("error")
+        );
+        let err = calls[0].get("error").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            err.contains("timed out"),
+            "the call settles with the timeout: {err}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -259,6 +259,15 @@ pub struct Core {
     /// model set in `merged_tool_defs`. The session-start reset keeps it
     /// (a new session re-applies the startup selection).
     pub tool_selection: Arc<crate::tools::ToolSelection>,
+    /// E5S17 bug round 2 (Windows): the self-reference for the codemode
+    /// nested-call deadline race — the spawned dispatch needs a 'static
+    /// handle to the core (`Weak`: no Arc cycle, no leak). Set once right
+    /// after construction (cli.rs; `minimal_core` deliberately leaves it
+    /// unset — a Weak there would break `Arc::get_mut` on the test core);
+    /// the upgrade always succeeds while the run is alive — the agent task
+    /// holds the `Arc<Core>` for the whole run and awaits the codemode
+    /// execute inside it, so the core cannot drop under a running script.
+    pub self_weak: std::sync::OnceLock<std::sync::Weak<Core>>,
 }
 
 /// WP-610: Json mode — write one upstream-shaped event line.
@@ -4675,7 +4684,12 @@ pub(crate) mod wp1216_session_reset_tests {
             tool_selection: Arc::new(tools::compute_tool_selection(
                 None, None, None, false, false,
             )),
+            self_weak: std::sync::OnceLock::new(),
         });
+        // NOTE: the self-reference is NOT set here (a `Weak` would break
+        // `Arc::get_mut` on the test core — the compact tests rely on it).
+        // Production sets it in cli.rs; a codemode-deadline unit test sets
+        // it itself (see `nested_call_settles_with_a_timeout_at_the_deadline`).
         (ctx, dir)
     }
 
