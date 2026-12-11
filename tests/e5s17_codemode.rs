@@ -639,18 +639,11 @@ fn e5s17_timeout_cuts_an_in_flight_nested_call() {
     // Cut at the deadline, not after the 8 s sleep (the nested call is
     // recorded, settled with the timeout error). The bound covers the run's
     // process startup; pre-fix the result says "Script completed" after ~8 s.
-    //
-    // Windows limitation (docs/codemode.md): there the tokio::process dispatch
-    // keeps the runtime timer from firing until the call's child exits, so
-    // `timeout_ms` does not preempt an in-flight nested call — the call runs
-    // to completion and the timeout is reported afterwards (the message/status
-    // assertions above still hold). The tight preemption bound applies
-    // off-Windows; on Windows we only require the call to settle (bounded).
-    let max_elapsed = if cfg!(windows) {
-        Duration::from_secs(30)
-    } else {
-        Duration::from_secs(8)
-    };
+    // The TIGHT bound applies on ALL platforms (Windows deep fix, round 3):
+    // the deadline is a std::thread + oneshot signal, not a tokio timer, so
+    // the cut lands even while the Windows child-pipe I/O keeps the runtime
+    // timer from advancing.
+    let max_elapsed = Duration::from_secs(8);
     assert!(
         elapsed < max_elapsed,
         "the nested call ran to completion: {elapsed:?} elapsed"

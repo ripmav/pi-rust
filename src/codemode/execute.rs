@@ -37,6 +37,12 @@ const CHARS_PER_TOKEN: i64 = 4;
 /// decision under that limit with room for JSON escaping, and rejects
 /// oversized scripts with a clear error instead.
 const MAX_CODE_BYTES: usize = 512 * 1024;
+/// Bug round 3 (Windows deep fix): the non-tokio deadline thread checks the
+/// deadline and the call-done flag this often. A plain sleep-until-deadline
+/// thread would outlive a call that settles early (a leaked thread per
+/// nested call); the tick bounds that lifetime, at the cost of that much
+/// deadline precision.
+const DEADLINE_TICK: Duration = Duration::from_millis(25);
 // Upstream `ARGS_PREVIEW_CHARS` / `ERROR_PREVIEW_CHARS` live in the sandbox
 // (call records); the model-call cost is not tracked here (classifiers are
 // E5S11).
@@ -150,41 +156,46 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
                 // despite `timeout_ms` (the VM idles on `res_rx`, where the
                 // interrupt handler cannot fire). A call arriving after the
                 // deadline is not started at all (the deadline race polls the
-                // dispatch before the sleep branch, so the past-deadline gate
-                // must be explicit).
+                // dispatch before the deadline branch, so the past-deadline
+                // gate must be explicit).
                 let (ok, payload) = match deadline {
                     None => dispatch(ctx, tool_call_id, &call, &seq, &output_schemas).await,
                     Some(dl) => {
-                        let dl_tokio = tokio::time::Instant::from_std(dl);
-                        if tokio::time::Instant::now() >= dl_tokio {
+                        if Instant::now() >= dl {
                             stop.store(true, Ordering::SeqCst);
                             timed_out = true;
                             call_timeout_settle(timeout_ms)
                         } else {
-                            // Bug round 2 (Windows): the dispatch runs on its
-                            // OWN blocking-pool thread and the deadline races
-                            // it — the cut must not depend on the dispatch
-                            // future yielding. The old `timeout_at(dl,
-                            // dispatch(..))` polls the inner future FIRST
-                            // (tokio time/timeout.rs) and only registers the
-                            // timer once it returns Pending; on Windows the
-                            // child-pipe I/O (tokio's `io::blocking` wrapper,
-                            // process/windows.rs — vs the epoll pipes on Unix)
-                            // does not hand control to the timer before the
-                            // child completes, so the deadline was never
-                            // enforced during the call (CI: the `sleep 8`
-                            // nested call ran the full 8.33 s, the timeout
-                            // tripped only after). The race below settles at
-                            // the deadline no matter what the dispatch does:
-                            // the dispatch future is cyclic (execute →
-                            // dispatch → execute_tool_call → run_tool →
-                            // execute) and carries no `Send` bound, so it runs
-                            // through `Handle::block_on` on a `spawn_blocking`
-                            // thread — a blocking-pool thread is not a worker,
-                            // so the host task always yields and the timer is
-                            // pollable on ANY worker count. The orphaned
-                            // dispatch (and its child) die with the process —
-                            // the documented cancel semantics.
+                            // Bug round 3 (Windows deep fix): the dispatch
+                            // runs on its OWN blocking-pool thread — the
+                            // dispatch future is cyclic (execute → dispatch →
+                            // execute_tool_call → run_tool → execute) and
+                            // carries no `Send` bound, so it runs through
+                            // `Handle::block_on`; a blocking-pool thread is
+                            // not a worker, so the host task always yields on
+                            // ANY worker count — and the deadline races it.
+                            //
+                            // The deadline signal must NOT be a tokio timer.
+                            // Round 2 raced `sleep_until` here and Windows CI
+                            // STILL let the nested call run to completion
+                            // (`sleep 8` with `timeout_ms: 1000` took 8.3 s):
+                            // on Windows the child-pipe I/O (tokio's
+                            // `io::blocking` wrapper, process/windows.rs — vs
+                            // the epoll pipes on Unix) keeps the runtime timer
+                            // from advancing until the child exits, so the
+                            // timer never fires mid-call. The signal below is
+                            // a real OS thread (std::thread, no tokio runtime)
+                            // that sleeps until the deadline and sends on a
+                            // oneshot: the send wakes the parked `select!`
+                            // task through its WAKER — the task scheduler, not
+                            // the timer driver — so a free worker thread polls
+                            // it and the cut lands at the deadline even while
+                            // the child-pipe I/O is in flight. The `call_done`
+                            // flag ends the thread shortly after the call
+                            // settles (no leaked thread per call); the tick
+                            // bounds the deadline precision at DEADLINE_TICK.
+                            // The orphaned dispatch (and its child) die with
+                            // the process — the documented cancel semantics.
                             let rt_handle = tokio::runtime::Handle::current();
                             let weak = ctx.self_weak.clone();
                             let id = tool_call_id.to_string();
@@ -205,6 +216,21 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
                                     dispatch(&ctx, &id, &call, &seq2, &schemas).await
                                 })
                             });
+                            let (dl_tx, mut dl_rx) = tokio::sync::oneshot::channel::<()>();
+                            let call_done = Arc::new(AtomicBool::new(false));
+                            let thread_done = Arc::clone(&call_done);
+                            std::thread::spawn(move || {
+                                loop {
+                                    if Instant::now() >= dl {
+                                        let _ = dl_tx.send(());
+                                        return;
+                                    }
+                                    if thread_done.load(Ordering::SeqCst) {
+                                        return; // the call settled first — no signal needed
+                                    }
+                                    std::thread::sleep(DEADLINE_TICK);
+                                }
+                            });
                             let outcome = tokio::select! {
                                 biased;
                                 // Completion wins ties — the old `timeout_at`
@@ -213,12 +239,13 @@ pub async fn execute(ctx: &Core, tool_call_id: &str, input: &Value) -> ExecResul
                                     Ok(pair) => pair,
                                     Err(e) => panic!("codemode nested call failed: {e}"),
                                 },
-                                _ = tokio::time::sleep_until(dl_tokio) => {
+                                _ = &mut dl_rx => {
                                     stop.store(true, Ordering::SeqCst);
                                     timed_out = true;
                                     call_timeout_settle(timeout_ms)
                                 }
                             };
+                            call_done.store(true, Ordering::SeqCst);
                             // The deadline branch leaves the dispatch orphaned
                             // (a running blocking task is not cancellable — it
                             // finishes or dies with the process); the abort
@@ -1248,10 +1275,14 @@ mod tests {
     /// completion (CI: the `sleep 8` nested call ran the full 8.33 s). The
     /// fix runs the dispatch on a blocking-pool thread through
     /// `Handle::block_on` and races the deadline — the race does not depend
-    /// on the dispatch yielding. A busy-waiting dispatch (blocks its thread,
-    /// never Pending) stands in for the Windows one on ANY platform: the
-    /// old shape runs to completion (the bug), the new shape settles at the
-    /// deadline (the fix).
+    /// on the dispatch yielding. Round 3 (the Windows deep fix): the raced
+    /// deadline is a std::thread + oneshot signal, NOT a tokio timer —
+    /// Windows CI showed `sleep_until` does not fire during the child-pipe
+    /// I/O even with the dispatch on a blocking thread; the channel's wake
+    /// goes through the task scheduler (the waker) instead. A busy-waiting
+    /// dispatch (blocks its thread, never Pending) stands in for the Windows
+    /// one on ANY platform: the old shape runs to completion (the bug), the
+    /// new shape settles at the deadline (the fix).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nested_deadline_fires_when_the_dispatch_never_yields() {
         // The OLD shape: `timeout` around a never-yielding inner future —
@@ -1274,9 +1305,12 @@ mod tests {
         );
 
         // The NEW shape (the fix): the dispatch never yields either — but
-        // the race settles at the deadline (the host task yields, so the
-        // timer is pollable; the dispatch occupies a blocking-pool thread,
-        // not a worker).
+        // the deadline is a std::thread + oneshot channel, not a tokio
+        // timer: the send wakes the parked task through its waker (the task
+        // scheduler), independent of the timer driver, so the cut lands even
+        // where tokio timers do not advance during the dispatch (the
+        // Windows child-pipe I/O). The dispatch occupies a blocking-pool
+        // thread, not a worker, so a worker stays free to poll the woken task.
         let started = Instant::now();
         let rt_handle = tokio::runtime::Handle::current();
         let mut worker = tokio::task::spawn_blocking(move || {
@@ -1285,10 +1319,15 @@ mod tests {
                 "completed"
             })
         });
+        let (dl_tx, mut dl_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = dl_tx.send(());
+        });
         let settled = tokio::select! {
             biased;
             r = &mut worker => format!("dispatch:{r:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => "deadline".to_string(),
+            _ = &mut dl_rx => "deadline".to_string(),
         };
         worker.abort();
         assert_eq!(
