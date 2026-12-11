@@ -22,7 +22,9 @@ Protocol basics (identical to upstream):
 - The command loop is SEQUENTIAL: one command is processed at a time (upstream
   processes them concurrently — the observable difference is only response
   timing for slow commands like `bash`).
-- stdin EOF exits 0; SIGTERM (unix) / ctrl+c (windows) exits 143.
+- stdin EOF exits 0; SIGTERM (unix) / ctrl+c (windows) exits 143 — also
+  WHILE a command handler runs (the handler is raced against the termination
+  signal; the pending handler is abandoned and answers nothing).
 
 ## The 33 commands
 
@@ -31,8 +33,8 @@ Protocol basics (identical to upstream):
 | Command         | Request                                        | Response `data`                                              | Notes                                                                 |
 | --------------- | ---------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------- |
 | `prompt`        | `message`, `images`?, `streamingBehavior`?     | `{"disposition": "started"\|"queued"\|"handled"}`            | While a run is active, `streamingBehavior` (`steer`/`followUp`) is required or the command is refused (upstream shape). |
-| `steer`         | `message`, `images`?                           | `{"disposition": "queued"}`                                  | **Deviation:** no mid-turn steering in v0 — the message queues as the next sequential run. |
-| `follow_up`     | `message`, `images`?                           | `{"disposition": "queued"}`                                  | **Deviation:** delivered when the agent finishes — as its own sequential run. |
+| `steer`         | `message`, `images`?                           | `{"disposition": "queued"}`                                  | **Deviation:** no mid-turn steering in v0 — the message queues as the next sequential run. Refused with `Agent is not running` when the agent loop is dead (a prior run failed) — never a silent `queued`. |
+| `follow_up`     | `message`, `images`?                           | `{"disposition": "queued"}`                                  | **Deviation:** delivered when the agent finishes — as its own sequential run. Refused with `Agent is not running` when the agent loop is dead (same as `steer`). |
 | `abort`         | —                                              | —                                                            | Idle: success no-op (upstream shape). **Running: typed error** — v0 has no abort primitive (the run loop is not cancellable). |
 | `clear_queue`   | —                                              | `{"steering": [], "followUp": [...]}`                        | Drains the messages still pending when the drain runs. **Deviation:** no steering/follow-up distinction (everything answers under `followUp`); while a run is in flight the response waits for the run to settle — and because queued messages run immediately after the current run, the arrays are typically empty (the messages were already dequeued as runs). |
 | `new_session`   | `parentSession`? (accepted, ignored in v0)     | `{"cancelled": false}`                                       | The extension `session_before_switch` cancellation event is not wired — `cancelled` is always false (same for fork/clone/switch). |
@@ -49,7 +51,7 @@ Protocol basics (identical to upstream):
 | Command                | Request                        | Response `data`                                          | Notes                                            |
 | ---------------------- | ------------------------------ | -------------------------------------------------------- | ------------------------------------------------ |
 | `set_model`            | `provider`, `modelId`          | the full `Model` object                                  | The same cascade as the sidecar/core-ext paths (models.json owners, plugins, registry, extension models). Unknown model: `Model not found: <provider>/<modelId>`. |
-| `cycle_model`          | —                              | `{"model", "thinkingLevel", "isScoped": false}` or `null` | Cycles the registry order (provider/id key order — the order `get_available_models` lists). `null` data for a one-model registry. **Deviation:** `isScoped` is always false (v0 has no scoped models). |
+| `cycle_model`          | —                              | `{"model", "thinkingLevel", "isScoped": false}` or `null` | Cycles the registry order (provider/id key order — the order `get_available_models` lists). `null` data for a one-model registry. An active model that is not in the registry (extension-registered) cycles onto the FIRST model, as upstream's `getNextCycleIndex(-1, ...)` does. **Deviation:** `isScoped` is always false (v0 has no scoped models). |
 | `get_available_models` | —                              | `{"models": [Model, ...]}`                               | The effective registry (bundled catalog + models.json extras + provider plugins). |
 
 ### Thinking
@@ -85,7 +87,7 @@ Protocol basics (identical to upstream):
 
 | Command       | Request                                    | Response `data`                                                  | Notes                                                                                     |
 | ------------- | ------------------------------------------ | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `bash`        | `command`, `excludeFromContext`?           | `{"output", "exitCode", "cancelled", "truncated", "fullOutputPath"?}` | Runs the bash tool through the existing executor (session env included). **Deviation:** no `BashExecutionMessage` — the output is returned to the client but does NOT enter the next prompt's model context (`excludeFromContext` is accepted but moot); no `bash_execution_update` streaming events (the response carries the final result); the command loop is blocked while the command runs. |
+| `bash`        | `command`, `excludeFromContext`?           | `{"output", "exitCode", "cancelled", "truncated", "fullOutputPath"?}` | Runs the bash tool through the existing executor (session env included). **Deviation:** no `BashExecutionMessage` — the output is returned to the client but does NOT enter the next prompt's model context (`excludeFromContext` is accepted but moot); no `bash_execution_update` streaming events (the response carries the final result); the command loop is blocked while the command runs — SIGTERM/ctrl+c still exits (see protocol basics). |
 | `abort_bash`  | —                                          | —                                                                | Success no-op. **Limitation:** v0 runs bash inline (the sequential loop), so an `abort_bash` line can only arrive when no bash is running; a long-running bash cannot be interrupted by a later command. |
 
 ### Session

@@ -4311,3 +4311,221 @@ process.exit(failed.length === 0 ? 0 : 1);
     assert_eq!(v["ok"], true, "failed commands: {}", v["failed"]);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// E5S3 bug round 1 (finding 1): steer/follow_up answered
+/// `success:true {"disposition":"queued"}` and silently dropped the
+/// message when the agent loop was dead — any failed run (e.g. a provider
+/// 5xx) takes the loop's done sender, while the RPC loop stays alive on
+/// stdin. They now share the prompt/clear_queue/compact liveness gate:
+/// the typed "Agent is not running" refusal, never a silent success.
+#[test]
+fn e5s3_rpc_steer_follow_up_refused_when_agent_loop_dead() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s3-steer-dead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // The 500 mock: send_with_retry retries once, so serve up to 4
+    // connections (the same setup as the E5S5 stuck-flag test).
+    let body = r#"{"error":{"message":"boom"}}"#;
+    let resp = format!(
+        "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (base, _server) = slow_sse_mock(0, resp, 4);
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o-mini",
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[("OPENAI_API_KEY", "e2e-key"), ("OPENAI_BASE_URL", &base)],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    // The errored run exits the agent loop (the done sender is taken on
+    // exit) — the RPC loop stays alive on stdin.
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "p1",
+        "prompt",
+        &json!({"message":"boom please"}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+
+    // steer/follow_up into the dead loop: the typed refusal — the old
+    // answer was success + {"disposition":"queued"} with the message gone.
+    for (id, cmd) in [("s1", "steer"), ("f1", "follow_up")] {
+        let r = rpc_cmd(
+            &mut stdin,
+            &sink,
+            id,
+            cmd,
+            &json!({"message":"into the void"}),
+        );
+        assert_eq!(r["success"], false, "{cmd} must not report success: {r}");
+        assert_eq!(r["error"], "Agent is not running", "{cmd}: {r}");
+    }
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S3 bug round 1 (finding 2): SIGTERM was swallowed while the command
+/// loop blocked inside an async handler — tokio's signal handler captures
+/// the signal, and term_fut was not polled during the handler await, so a
+/// hanging `bash` (the RPC arm passes no timeout) pinned the process
+/// against SIGTERM/stdin-close until the handler resolved (clients had to
+/// SIGKILL). The handler now races the termination future: SIGTERM during
+/// a hanging bash exits 143.
+#[cfg(unix)]
+#[test]
+fn e5s3_rpc_sigterm_during_hanging_bash_exits_143() {
+    let tmp =
+        std::env::temp_dir().join(format!("pi-rust-e5s3-sigterm-bash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    // The loop is up and answering — the next handler runs inline.
+    let r = rpc_cmd(&mut stdin, &sink, "st", "get_state", &json!({}));
+    assert_eq!(r["success"], true, "{r}");
+
+    // A hanging bash command: 20 s is far beyond the exit deadline below
+    // (the pre-fix process ignores the SIGTERM until the command ends).
+    writeln!(stdin, r#"{{"id":"b1","type":"bash","command":"sleep 20"}}"#).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500)); // the handler is pending
+
+    // SIGTERM must exit the process even while the handler is pending.
+    let pid = child.id();
+    let kill = Command::new("sh")
+        .args(["-c", &format!("kill -TERM {pid}")])
+        .status()
+        .expect("running kill");
+    assert!(kill.success(), "kill -TERM failed");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut exited = false;
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => panic!("try_wait: {e}"),
+        }
+    }
+    if !exited {
+        // Regression guard: do not leak the pinned process.
+        let _ = child.kill();
+    }
+    let status = child.wait().expect("wait");
+    assert_eq!(
+        status.code(),
+        Some(143),
+        "SIGTERM during a hanging bash must exit 143"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S3 bug round 1 (finding 3): cycle_model on an extension-registered
+/// active model answered `data: null` and did not cycle — upstream's
+/// `getNextCycleIndex(-1, len, "forward")` returns 0 (cycle onto the
+/// first), and the arm's own comment said so. It now cycles onto the first
+/// registry model and answers the cycle result like the normal path.
+#[test]
+fn e5s3_rpc_cycle_model_from_extension_model_cycles_to_first() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s3-cycle-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // The fixture registers the extension provider "faketest" with the
+    // model "faketest/echo-1" — active from startup (the --provider check
+    // verifies it against the extension list), NOT in the bundled
+    // registry. models[0] of the registry is an amazon-bedrock model, so
+    // the cycle target's env credentials must exist (driver build only —
+    // no request is made).
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake-provider.ts"
+    );
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--extension",
+            fixture,
+            "--provider",
+            "faketest",
+            "--model",
+            "faketest/echo-1",
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[
+            ("AWS_ACCESS_KEY_ID", "e2e-key"),
+            ("AWS_SECRET_ACCESS_KEY", "e2e-key"),
+        ],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    // The active model is the extension one (registry miss → {id, provider}).
+    let r = rpc_cmd(&mut stdin, &sink, "gs1", "get_state", &json!({}));
+    assert_eq!(r["data"]["model"]["provider"], "faketest", "{r}");
+    assert_eq!(r["data"]["model"]["id"], "faketest/echo-1", "{r}");
+
+    // The cycle base: the registry list get_available_models reports.
+    let r = rpc_cmd(&mut stdin, &sink, "am", "get_available_models", &json!({}));
+    let models = r["data"]["models"].as_array().expect("models array");
+    assert!(!models.is_empty(), "{r}");
+    let first = &models[0];
+
+    // Cycle from the extension model: onto the FIRST registry model
+    // (upstream getNextCycleIndex(-1, ...) → 0) — not `null`.
+    let r = rpc_cmd(&mut stdin, &sink, "cm", "cycle_model", &json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    assert!(
+        !r["data"].is_null(),
+        "an extension model must cycle, not answer null: {r}"
+    );
+    assert_eq!(r["data"]["model"]["provider"], first["provider"], "{r}");
+    assert_eq!(r["data"]["model"]["id"], first["id"], "{r}");
+    assert_eq!(r["data"]["isScoped"], false, "{r}");
+
+    // The switch really happened.
+    let r = rpc_cmd(&mut stdin, &sink, "gs2", "get_state", &json!({}));
+    assert_eq!(r["data"]["model"]["id"], first["id"], "{r}");
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

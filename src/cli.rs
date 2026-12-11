@@ -2655,22 +2655,41 @@ async fn rpc_command_loop(ctx: Arc<crate::agent::Core>) -> i32 {
     let mut lines = BufReader::new(stdin).lines();
     // WP-1008: tokio::signal::unix is not available on windows — the
     // console ctrl+c is the platform equivalent of the SIGTERM kill.
+    // E5S3 bug round: the termination future is created ONCE and pinned
+    // across the whole loop — while an async handler is pending (bash runs
+    // inline with no timeout; compact/clear_queue await the agent loop),
+    // term_fut must stay polled. Otherwise tokio captures the signal and
+    // the process is unkillable (clients must SIGKILL) until the handler
+    // resolves.
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("SIGTERM handler");
+    #[cfg(unix)]
+    let term_fut = sigterm.recv();
+    #[cfg(not(unix))]
+    let term_fut = tokio::signal::ctrl_c();
+    tokio::pin!(term_fut);
     let mut exit_code = 0i32;
     loop {
-        #[cfg(unix)]
-        let term_fut = sigterm.recv();
-        #[cfg(not(unix))]
-        let term_fut = tokio::signal::ctrl_c();
         tokio::select! {
-            _ = term_fut => {
+            _ = &mut term_fut => {
                 exit_code = 143;
                 break;
             }
             line = lines.next_line() => match line {
-                Ok(Some(l)) => handle_rpc_line(&ctx, &l).await,
+                Ok(Some(l)) => {
+                    // The handler runs with term_fut still live: a hanging
+                    // command must not pin the process against SIGTERM /
+                    // ctrl+c. The termination wins and the pending handler
+                    // is abandoned (no response for it is sent).
+                    tokio::select! {
+                        _ = &mut term_fut => {
+                            exit_code = 143;
+                            break;
+                        }
+                        _ = handle_rpc_line(&ctx, &l) => {}
+                    }
+                }
                 Ok(None) => break, // EOF: the client closed stdin
                 Err(_) => break,
             },
@@ -3120,17 +3139,31 @@ async fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
             if v.get("images").is_some() {
                 crate::corelog::line("[core] rpc: `images` is accepted but unmapped in v0");
             }
-            // Upstream order (as for `prompt`): the response lands before
-            // the queue send.
-            respond(true, Some(json!({"disposition":"queued"})), None);
-            let _ = ctx.msg_tx.send(crate::agent::Item::User(crate::agent::QueuedUser {
-                text: message,
-                source: "rpc",
-                steps: Vec::new(),
-                images: Vec::new(),
-                compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
-                custom_trigger: None,
-            }));
+            // E5S3 bug round (never a silent success): the agent loop
+            // `take()`s its ctx.done oneshot exactly once, on exit — None
+            // means the loop is dead (a prior run failed), and a "queued"
+            // answer would drop the message. Same liveness gate as
+            // clear_queue/compact; the loop dying between the check and the
+            // send answers as the honest tail (as for `prompt`).
+            if ctx.done.lock().unwrap().is_none() {
+                respond(false, None, Some("Agent is not running".to_string()));
+            } else {
+                // Upstream order (as for `prompt`): the response lands
+                // before the queue send.
+                respond(true, Some(json!({"disposition":"queued"})), None);
+                if ctx.msg_tx.send(crate::agent::Item::User(crate::agent::QueuedUser {
+                    text: message,
+                    source: "rpc",
+                    steps: Vec::new(),
+                    images: Vec::new(),
+                    compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                    custom_trigger: None,
+                }))
+                .is_err()
+                {
+                    respond(false, None, Some("Agent is not running".to_string()));
+                }
+            }
         }
         // v0 has no abort primitive (the run loop is not cancellable):
         // aborting an IDLE session is the upstream no-op; aborting a running
@@ -3245,14 +3278,13 @@ async fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                 Some((p, i)) => models
                     .iter()
                     .position(|(mp, mi)| *mp == p && *mi == i)
-                    .map(|idx| (idx + 1) % models.len()),
-                None => Some(0),
-            };
-            let Some(next_idx) = next_idx else {
-                // The active model is not in the registry (extension model):
-                // nothing to cycle from — cycle onto the first.
-                respond(true, Some(Value::Null), None);
-                return;
+                    // E5S3 bug round: an extension-registered model is not
+                    // in the registry — upstream's `getNextCycleIndex(-1,
+                    // len, "forward")` returns 0: cycle onto the first
+                    // (the old null answer contradicted upstream and this
+                    // comment).
+                    .map_or(0, |idx| (idx + 1) % models.len()),
+                None => 0,
             };
             let (np, ni) = &models[next_idx];
             match crate::agent::set_model_apply(ctx, np, ni) {
