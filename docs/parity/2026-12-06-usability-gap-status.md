@@ -22,7 +22,7 @@
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
 | P1-4 CLI-Fläche dünn | E5S12 | ✅ done (WP5a #237 + WP5b #239) | #237, #239 |
 | P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ❌ nicht angefangen | — |
-| P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | 🔶 partial (E5S15 #241 + E5S16 #242 done; E5S17 offen) | #241, #242 |
+| P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | ✅ done (E5S15 #241 + E5S16 #242 + E5S17 #244) | #241, #242, #244 |
 | P1-7 RPC 1/33, kein SDK | E5S3 + E5S14 | ❌ nicht angefangen | — |
 | P1-8 Paket-Management + Self-Update | E5S8 | ❌ nicht angefangen (D21-deferred) | — |
 | P2-1 TUI-Advanced-Terminal-Features | E5S10 | ❌ nicht angefangen | — |
@@ -359,8 +359,24 @@ Geliefert in WP6 (#240, Upstream-mcp.md-Parität):
   Re-Review clean. v0-Scope (notiert): `/llama`-TUI-Manager (Progress-
   Line als Ersatz), Classifier/Decision-Models, Chat-Template-Thinking-
   Map, `auth login llama` (env-only), Runtime-`pi.setModel`.
-- **E5S17 codemode: offen** (kein `rquickjs`, keine Core-Tool-
-  Implementationen).
+- **E5S17 codemode: DONE (WP9, #244, 2026-12-11):** core-natives codemode
+  — eingebettetes QuickJS via `rquickjs` (die einzige autorisierte neue
+  Dep; Cargo.toml mit E5S17/ADR-0007-Kommentar), Prelude-Surface
+  byte-identisch zu Upstream, Tool-Bridge durch die
+  Permission-Gate-Pipeline, `models.*` mit typed E5S11-Fehler,
+  `store()`/`load()` via `codemode-store`-Entries, `@options`/
+  `inlineBudget`, Sidecar-codemode-Hosting entfernt. Kuratiertes
+  6-Skript-Referenzset ist die gepinnte Abnahme (Upstream-Corpus nicht
+  vendored). Review: Completeness COMPLETE (nach 4-Gap-Fix-Runde);
+  Bug-Runde 1 (4 Bugs: HIGH unkillable Runaway → StopOnDrop, MED
+  nested-call-Timeout, MED >1MB-Input-Cap, LOW Timeout-Misreport) → Fix;
+  Bug-Re-Review clean. **Windows-Limitierung (dokumentiert, nicht
+  vollbehoben):** `timeout_ms` unterbricht auf Windows einen In-Flight-
+  Nested-Call nicht (der tokio::process-Dispatch verhindert das Feuern des
+  Runtime-Timers bis das Kind endet — der Call läuft zu Ende, der Timeout
+  wird danach gemeldet); ein standalone Runaway-Skript wird weiterhin
+  prompt abgeschnitten. Bench-`idle_rss_mb`-Re-Baseline (seit WP6 veraltet)
+  bleibt offene PO/User-Entscheidung.
 
 ### P1-7 — RPC 1/33 Commands, kein Embedding-SDK (E5S3 + E5S14, backlog)
 
