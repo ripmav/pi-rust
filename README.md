@@ -621,6 +621,7 @@ results), so extensions with tools work unchanged against real models.
 | `anthropic` | `messages` SSE (`content_block_*`, `tool_use`) | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` |
 | `openai` | `chat/completions` SSE | `OPENAI_API_KEY` | `OPENAI_BASE_URL` |
 | `groq` `cerebras` `deepseek` `together` `huggingface` `openrouter` | `chat/completions` SSE (upstream defaults per family) | `<PROVIDER>_API_KEY` | `<PROVIDER>_BASE_URL` |
+| `ant-ling` `baseten` `moonshotai` `moonshotai-cn` `nvidia` `qwen-token-plan` `qwen-token-plan-cn` `qwen-token-plan-individual` `qwen-token-plan-individual-cn` `xiaomi` `xiaomi-token-plan-ams` `xiaomi-token-plan-cn` `xiaomi-token-plan-sgp` `zai` `zai-coding-cn` | `chat/completions` SSE (base URLs from the frozen catalog — E5S6 slice a) | `auth.json` api_key (plus ambient `ZAI_API_KEY` for `zai`/`zai-coding-cn`) | `<PROVIDER>_BASE_URL` |
 | `google` | `generateContent` SSE (text + `functionCall`) | `GEMINI_API_KEY` | `GOOGLE_BASE_URL` |
 | `google-vertex` | `generateContent` SSE (API key auth) | `GEMINI_API_KEY` | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
 | `azure` | `chat/completions?api-version`, `api-key` header | `AZURE_OPENAI_API_KEY` | `AZURE_OPENAI_BASE_URL` or `AZURE_OPENAI_RESOURCE_NAME`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` |

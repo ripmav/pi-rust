@@ -317,6 +317,155 @@ fn wp802_rpc_tool_events_via_mock() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// E5S6 slice a: all 15 openai-completions catalog providers stream a
+/// mocked tool-call run e2e (tool_call + tool_result in the transcript),
+/// built through the same compat-family arm as openai/groq/…
+/// Sequential loop: the shared two-response mock serves connections in
+/// order, and each run takes conn 2i (tool turn) then 2i+1 (final turn).
+#[test]
+fn e5s6a_tool_call_run_per_openai_completions_provider() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6a-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Provider → one committed-catalog model id (the run's --model).
+    const FAMILY: [(&str, &str); 15] = [
+        ("ant-ling", "Ling-2.6-1T"),
+        ("baseten", "deepseek-ai/DeepSeek-V4-Flash-0731"),
+        ("moonshotai", "kimi-k2.6"),
+        ("moonshotai-cn", "kimi-k2.6"),
+        ("nvidia", "deepseek-ai/deepseek-v4.1-flash"),
+        ("qwen-token-plan", "MiniMax-M2.5"),
+        ("qwen-token-plan-cn", "MiniMax-M2.5"),
+        ("qwen-token-plan-individual", "deepseek-v4-flash-0731"),
+        ("qwen-token-plan-individual-cn", "deepseek-v4-flash-0731"),
+        ("xiaomi", "mimo-v2.6-flash"),
+        ("xiaomi-token-plan-ams", "mimo-v2.6-flash"),
+        ("xiaomi-token-plan-cn", "mimo-v2.6-flash"),
+        ("xiaomi-token-plan-sgp", "mimo-v2.6-flash"),
+        ("zai", "glm-4.7"),
+        ("zai-coding-cn", "glm-4.6v"),
+    ];
+
+    let turn1 = sse_body(&[
+        r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tc_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo e5s6a-ok\"}"}}]}}]}"#,
+    ]);
+    let turn2 = sse_body(&[r#"{"choices":[{"delta":{"role":"assistant","content":"done"}}]}"#]);
+    let (base, _server) = sse_mock(vec![turn1, turn2], FAMILY.len() * 2 + 2);
+
+    for (i, (p, model)) in FAMILY.into_iter().enumerate() {
+        let agent = tmp.join(p);
+        std::fs::create_dir_all(&agent).unwrap();
+        // Stored api_key credential (the WP-303 path the family uses).
+        std::fs::write(
+            agent.join("auth.json"),
+            serde_json::json!({p: {"type": "api_key", "key": format!("key-{p}")}}).to_string(),
+        )
+        .unwrap();
+        let env_name = format!("{p}_BASE_URL").to_uppercase();
+        let mut child = spawn_rpc(
+            &tmp,
+            &[
+                "--provider",
+                p,
+                "--model",
+                model,
+                "--agent-dir",
+                &agent.to_string_lossy(),
+                "--session-file",
+                &tmp.join(format!("s-{i}.jsonl")).to_string_lossy(),
+            ],
+            &[(env_name.as_str(), &base)],
+        );
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let _pump = pump(&mut child, sink.clone());
+        let err_sink = Arc::new(Mutex::new(Vec::new()));
+        let err_pump = {
+            let mut se = child.stderr.take().unwrap();
+            let es = err_sink.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match se.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => es.lock().unwrap().extend_from_slice(&buf[..n]),
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":"req_1","type":"prompt","message":"run it"}}"#
+        )
+        .unwrap();
+        wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+        drop(stdin);
+        let status = child.wait().expect("wait");
+        let err = String::from_utf8_lossy(&err_sink.lock().unwrap().clone()).to_string();
+        assert_eq!(status.code(), Some(0), "{p} exited non-zero:\n{err}");
+        let _ = err_pump.join();
+        assert_tool_call_transcript(&lines_json(&sink), p);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The E5S6 slice-a e2e assertions: a tool_call (bash) + its tool_result
+/// are in the transcript, correlated by toolCallId, ending in two turns
+/// with the mock's final text.
+fn assert_tool_call_transcript(lines: &[Value], what: &str) {
+    let start = lines
+        .iter()
+        .find(|v| v["type"] == "tool_execution_start")
+        .unwrap_or_else(|| panic!("{what}: no tool_execution_start\nlines: {lines:?}"));
+    assert_eq!(start["toolName"], "bash", "{what}: {start}");
+    let tool_call_id = start["toolCallId"].to_string();
+    assert!(
+        !tool_call_id.is_empty() && tool_call_id != "null",
+        "{what}: {start}"
+    );
+    let end = lines
+        .iter()
+        .find(|v| v["type"] == "tool_execution_end")
+        .unwrap_or_else(|| panic!("{what}: no tool_execution_end\nlines: {lines:?}"));
+    assert_eq!(
+        end["toolCallId"].to_string(),
+        tool_call_id,
+        "{what}: correlation {end} vs {start}"
+    );
+    assert_eq!(end["isError"], false, "{what}: {end}");
+    // The tool_result is in the transcript (both event ends carry the id).
+    for t in ["message_start", "message_end"] {
+        let tr = lines
+            .iter()
+            .find(|v| v["type"] == t && v["message"]["role"] == "toolResult")
+            .unwrap_or_else(|| panic!("{what}: no toolResult {t}\nlines: {lines:?}"));
+        assert_eq!(
+            tr["message"]["toolCallId"].to_string(),
+            tool_call_id,
+            "{what}: {tr}"
+        );
+    }
+    // Two turns ran (tool turn + final text turn) and the mock's text
+    // streamed into the transcript (the last assistant turn carries it).
+    assert_eq!(
+        lines.iter().filter(|v| v["type"] == "turn_end").count(),
+        2,
+        "{what}: {lines:?}"
+    );
+    let assistant = lines
+        .iter()
+        .rev()
+        .find(|v| v["type"] == "message_end" && v["message"]["role"] == "assistant")
+        .unwrap_or_else(|| panic!("{what}: no assistant message_end\nlines: {lines:?}"));
+    assert!(
+        assistant.to_string().contains("done"),
+        "{what}: {assistant}"
+    );
+}
+
 /// (3) The UPSTREAM RpcClient (pinned dist) drives pi-rust: promptAndWait
 /// returns the event stream (incl. agent_settled), stop() SIGTERMs -> 143.
 /// WP-1008: unix only — on windows the stop kill is a TerminateProcess
