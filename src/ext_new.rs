@@ -15,7 +15,10 @@
 //! The pi-ext dependency story (documented in `docs/ext-authoring.md`):
 //! `pi-ext` is pre-stable 0.x and **not published on crates.io**, so the
 //! scaffold writes a PATH dependency, resolved in this order:
-//! `--pi-ext <path>` (resolved against the cwd); the source tree the
+//! `--pi-ext <path>` (resolved against the cwd); the installed-release
+//! layout — the `pi-ext/` sources the release tarball ships next to the
+//! running binary (`<exe dir>/pi-ext`, E5S19: authoring works from an
+//! install, no checkout); the source tree the
 //! running binary was built from (`<root>/target/{debug,release}/pi-rust`
 //! → `<root>/pi-ext`); an enclosing pi-rust checkout found by walking up
 //! from the cwd. When the resolved pi-ext sits in a checkout that
@@ -37,9 +40,11 @@ const USAGE: &str = "usage: pi-rust ext new <name> [--dir <path>] [--pi-ext <pat
   <name>        the extension (and crate) name — a letter, then letters,
                 digits, '-' or '_' (a valid cargo package + binary name)
   --dir <path>  scaffold into <path>/<name> (default: the current directory)
-  --pi-ext <p>  the pi-ext crate to depend on (default: the pi-rust checkout
-                the binary was built from, or an enclosing checkout from the
-                cwd). pi-ext is not published on crates.io (pre-stable 0.x).
+  --pi-ext <p>  the pi-ext crate to depend on (default: the pi-ext/ sources
+                shipped next to the binary in an installed release, else the
+                pi-rust checkout the binary was built from, or an enclosing
+                checkout from the cwd). pi-ext is not published on crates.io
+                (pre-stable 0.x).
 ";
 
 /// A cargo package name: starts with a letter, then letters/digits/`-`/`_`.
@@ -75,7 +80,21 @@ fn find_pi_ext(explicit: Option<&str>) -> Result<(PathBuf, Option<PathBuf>)> {
         let root = abs.parent().map(Path::to_path_buf);
         return Ok((abs, root));
     }
-    // 1) The source tree the running binary was built from:
+    // 1) The installed-release layout (E5S19): the release tarball ships
+    //    the pi-ext/ crate SOURCES + the workspace Cargo.lock next to the
+    //    binary (.github/workflows/release.yml, Stage + package) — the
+    //    install prefix resolves without any checkout (the root below is
+    //    where the shipped lock comes from; the scaffold filters it as
+    //    usual). A dev-checkout binary lives in target/{debug,release}/,
+    //    which carries no pi-ext/ — the two layouts cannot collide.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("pi-ext").join("Cargo.toml").is_file() {
+                return Ok((dir.join("pi-ext"), Some(dir.to_path_buf())));
+            }
+        }
+    }
+    // 2) The source tree the running binary was built from:
     //    <root>/target/{debug,release}/pi-rust → <root>/pi-ext.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(root) = exe
@@ -89,7 +108,7 @@ fn find_pi_ext(explicit: Option<&str>) -> Result<(PathBuf, Option<PathBuf>)> {
             }
         }
     }
-    // 2) Walk up from the cwd (the user is inside a pi-rust checkout).
+    // 3) Walk up from the cwd (the user is inside a pi-rust checkout).
     let mut dir = std::env::current_dir().context("cwd")?;
     for _ in 0..12 {
         if dir.join("pi-ext").join("Cargo.toml").is_file() {
