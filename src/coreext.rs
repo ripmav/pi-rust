@@ -471,27 +471,65 @@ impl CoreHost for CoreExtHost {
                 crate::agent::jemit(&self.ctx, json!({"type":"message_end","message":wire}));
             }
             if msg.get("triggerTurn") == Some(&json!(true)) {
-                let _ = self.ctx.msg_tx.send(Item::User(crate::agent::QueuedUser {
-                    text: text.to_string(),
-                    source: "extension",
-                    steps: vec![],
-                    images: vec![],
-                    compact_summary: DEFAULT_COMPACT_SUMMARY.to_string(),
-                    custom_trigger: Some(json!({"role":"custom","customType":custom_type,
-                        "content":[{"type":"text","text":text}],"display":true})),
-                }));
+                // E5S5 bug round 2: mark the run active at acceptance (the
+                // extension was told the message was sent) — the
+                // session-swap guard sees it before the run starts.
+                self.ctx
+                    .run_active
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if self
+                    .ctx
+                    .msg_tx
+                    .send(Item::User(crate::agent::QueuedUser {
+                        text: text.to_string(),
+                        source: "extension",
+                        steps: vec![],
+                        images: vec![],
+                        compact_summary: DEFAULT_COMPACT_SUMMARY.to_string(),
+                        custom_trigger: Some(json!({"role":"custom","customType":custom_type,
+                            "content":[{"type":"text","text":text}],"display":true})),
+                    }))
+                    .is_err()
+                {
+                    // The agent loop is gone: the turn will never run —
+                    // don't leave the swap gate stuck.
+                    self.ctx
+                        .run_active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    crate::corelog::line(
+                        "[core] core-ext triggerTurn dropped — agent loop not running",
+                    );
+                }
             }
             return;
         }
         crate::corelog::line(&format!("[core] core-ext {ext} sent a user message"));
-        let _ = self.ctx.msg_tx.send(Item::User(crate::agent::QueuedUser {
-            text: text.to_string(),
-            source: "extension",
-            steps: vec![],
-            images: vec![],
-            compact_summary: DEFAULT_COMPACT_SUMMARY.to_string(),
-            custom_trigger: None,
-        }));
+        // E5S5 bug round 2: mark the run active at acceptance (the
+        // extension was told the message was sent) — the session-swap
+        // guard sees it before the run starts.
+        self.ctx
+            .run_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .ctx
+            .msg_tx
+            .send(Item::User(crate::agent::QueuedUser {
+                text: text.to_string(),
+                source: "extension",
+                steps: vec![],
+                images: vec![],
+                compact_summary: DEFAULT_COMPACT_SUMMARY.to_string(),
+                custom_trigger: None,
+            }))
+            .is_err()
+        {
+            // The agent loop is gone: the turn will never run — don't
+            // leave the swap gate stuck.
+            self.ctx
+                .run_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            crate::corelog::line("[core] core-ext sendMessage dropped — agent loop not running");
+        }
     }
 
     fn append_entry(&self, ext: &str, custom_type: &str, data: &Value) {

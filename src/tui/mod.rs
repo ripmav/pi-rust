@@ -31,6 +31,12 @@ pub enum PickerKind {
     Session,
     /// WP-1102: the `/trust` selector (upstream TrustSelectorComponent).
     Trust,
+    /// E5S5 slice 2: the `/fork` user-message selector (upstream
+    /// UserMessageSelectorComponent).
+    Fork,
+    /// E5S5 slice 2: the `/tree` / double-Esc tree view (upstream
+    /// TreeSelectorComponent; v0: selection navigates, no summarization).
+    Tree,
 }
 
 /// One transcript line. Roles: `user`, `assistant`, `tool`, `system`,
@@ -58,6 +64,13 @@ pub struct TuiApp {
     pub model: String,
     pub cwd: String,
     pub session: String,
+    /// E5S5 slice 2: the session display name (`/name`, the v3
+    /// `session_info` entry) — the status bar renders `cwd • name` when
+    /// set (upstream footer.ts).
+    pub session_name: Option<String>,
+    /// E5S5 slice 2: the last Esc timestamp (the upstream double-Esc
+    /// window; an empty-editor double-Esc opens the session tree).
+    pub last_escape: Option<std::time::Instant>,
     /// Window title set by an extension (`setTitle`); shown in the status bar.
     pub title: Option<String>,
     /// Extension statuses by key (`setStatus`, upstream keyed map); the
@@ -213,6 +226,24 @@ pub enum TuiAction {
     /// E5S5 slice 1: `/compact [instructions]` — the core runs the
     /// on-demand compaction and reports the outcome in the transcript.
     Compact(Option<String>),
+    /// E5S5 slice 2: `/new` — the terminal creates the sibling session
+    /// file (it owns the agent dir) and swaps the core session in place.
+    NewSession,
+    /// E5S5 slice 2: `/name [name]` — empty args show the current name
+    /// (upstream); non-empty persists it (the v3 `session_info` entry).
+    SetName(String),
+    /// E5S5 slice 2: `/fork` — the terminal opens the user-message
+    /// selector (upstream showUserMessageSelector); the selection forks.
+    ForkSession,
+    /// E5S5 slice 2: `/clone` — the terminal clones the session at the
+    /// current position and swaps the core session in place.
+    CloneSession,
+    /// E5S5 slice 2: `/tree` + the double-Esc binding — the terminal
+    /// opens the tree view; the selection navigates (branch_to).
+    OpenTree,
+    /// E5S5 slice 2: `/session` — the terminal renders the full session
+    /// info + stats (upstream handleSessionCommand) in the transcript.
+    SessionInfo,
     /// WP-609: `/resume` — the terminal loads the session list and opens
     /// the picker (it owns the agent dir).
     OpenSessionsPicker,
@@ -222,6 +253,40 @@ pub enum TuiAction {
     /// WP-705: a registered extension shortcut (ready.shortcuts); the key
     /// string as registered (the terminal sends it back over the bridge).
     BridgeShortcut { key: String },
+}
+
+/// E5S5 slice 2: the session-lifecycle operations (the upstream
+/// runtime-host calls) the terminal performs on the core's session handle.
+/// The TUI actions (`NewSession`, `SetName`, `ForkSession`, `CloneSession`,
+/// `OpenTree`, `SessionInfo`) route here; each closure does the core work
+/// and returns the display state (the terminal re-renders the transcript
+/// and the identity segments).
+#[allow(clippy::type_complexity)]
+pub struct SessionCmds {
+    /// `/new` → the new session id.
+    pub new: Box<dyn FnMut() -> Result<String, String> + Send>,
+    /// `/name [args]` (empty args: show the current name, upstream) →
+    /// (transcript line, the stored name for the status bar).
+    pub name: Box<dyn FnMut(&str) -> (String, Option<String>) + Send>,
+    /// `/clone` → (new session id, display messages) — the clone keeps the
+    /// whole transcript, so the re-render reuses it.
+    pub clone: Box<dyn FnMut() -> Result<(String, Vec<Value>), String> + Send>,
+    /// `/fork` selector: the user messages as (entryId, row text); empty
+    /// vector → nothing to fork (the terminal reports it).
+    pub fork_messages: Box<dyn FnMut() -> Vec<(String, String)> + Send>,
+    /// `/fork` selection: entryId → (new session id, the forked message's
+    /// text — upstream pre-fills the editor with it — and the display
+    /// messages of the forked path for the re-render).
+    pub fork: Box<dyn FnMut(String) -> Result<(String, String, Vec<Value>), String> + Send>,
+    /// `/tree` view rows as (entryId, row text) — the current leaf's row
+    /// carries the `●` marker (the terminal treats it as a no-op
+    /// navigation, upstream "Already at this point"); empty vector →
+    /// "No entries in session".
+    pub tree: Box<dyn FnMut() -> Vec<(String, String)> + Send>,
+    /// tree selection: entryId → (new session id, display messages).
+    pub navigate: Box<dyn FnMut(String) -> Result<(String, Vec<Value>), String> + Send>,
+    /// `/session`: the info + stats block (upstream handleSessionCommand).
+    pub session_info: Box<dyn FnMut() -> String + Send>,
 }
 
 impl TuiApp {
@@ -418,14 +483,6 @@ impl TuiApp {
                 self.scroll = 0;
                 return Some(TuiAction::Trust);
             }
-            "session" => {
-                self.push_command_output(format!(
-                    "session: {} | model: {} | cwd: {}",
-                    self.session, self.model, self.cwd
-                ));
-                clear(self);
-                return None;
-            }
             "hotkeys" => {
                 self.push_command_output(self.hotkeys_text());
                 clear(self);
@@ -547,6 +604,57 @@ impl TuiApp {
             self.scroll = 0;
             return Some(TuiAction::Compact(instr));
         }
+        // E5S5 slice 2: the in-session lifecycle commands (upstream
+        // interactive-mode handlers). The terminal owns the session file
+        // and the core handle; each action below is its TUI half.
+        if name == "new" {
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::NewSession);
+        }
+        if name == "name" {
+            // Upstream: bare /name shows the current name (or usage);
+            // the terminal owns the session and answers accordingly.
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::SetName(args.to_string()));
+        }
+        if name == "fork" {
+            // Upstream /fork opens the user-message selector.
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::ForkSession);
+        }
+        if name == "clone" {
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::CloneSession);
+        }
+        if name == "tree" {
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::OpenTree);
+        }
+        if name == "session" {
+            // E5S5 slice 2: the full info + stats block (upstream
+            // handleSessionCommand) needs the session entries — the
+            // terminal renders it.
+            self.input.clear();
+            self.cursor = (0, 0);
+            self.leave_history();
+            self.scroll = 0;
+            return Some(TuiAction::SessionInfo);
+        }
         // Known built-in, not wired in v0 (upstream has a full
         // implementation; v0 says so explicitly).
         if commands::BUILTIN_SLASH_COMMANDS
@@ -584,6 +692,8 @@ impl TuiApp {
             model: model.into(),
             cwd: cwd.into(),
             session: session.into(),
+            session_name: None,
+            last_escape: None,
             title: None,
             statuses: BTreeMap::new(),
             dialog: None,
@@ -1284,6 +1394,21 @@ impl TuiApp {
                         return Some(self.close_editor_session(Self::cancel_response(&id)));
                     }
                 }
+                // E5S5 slice 2: the upstream double-Esc (empty editor,
+                // 500 ms window) — the `doubleEscapeAction` setting
+                // defaults to "tree"; v0 has no settings surface for the
+                // "fork"/"none" options (E5S10 territory), so it is
+                // always the tree.
+                if self.input.trim().is_empty() && !self.pending {
+                    let now = std::time::Instant::now();
+                    if self.last_escape.is_some_and(|t| {
+                        now.duration_since(t) < std::time::Duration::from_millis(500)
+                    }) {
+                        self.last_escape = None;
+                        return Some(TuiAction::OpenTree);
+                    }
+                    self.last_escape = Some(now);
+                }
                 return None;
             }
             if kb.matches(&k, "tui.editor.deleteCharBackward") {
@@ -1678,8 +1803,13 @@ impl TuiApp {
         // Status bar: model · cwd · session (+ pending + last error), `…`
         // truncated, one row.
         if status_h > 0 {
-            let mut segs: Vec<String> =
-                vec![self.model.clone(), self.cwd.clone(), self.session.clone()];
+            // E5S5 slice 2: the session display name joins the cwd segment
+            // (upstream footer: `pwd • name`).
+            let cwd_seg = match &self.session_name {
+                Some(n) if !n.is_empty() => format!("{} • {n}", self.cwd),
+                _ => self.cwd.clone(),
+            };
+            let mut segs: Vec<String> = vec![self.model.clone(), cwd_seg, self.session.clone()];
             if let Some(t) = &self.title {
                 segs.push(t.clone());
             }
@@ -2236,12 +2366,11 @@ mod tests {
             submit_cmd(&mut app, "/fix the bug"),
             Some(TuiAction::Submit("fix: the bug".into()))
         );
-        // Local builtins.
-        assert_eq!(submit_cmd(&mut app, "/session"), None);
-        assert!(
-            app.transcript.last().unwrap().text.contains("session: s"),
-            "{:?}",
-            app.transcript.last()
+        // Local builtins. E5S5 slice 2: /session is the stats block — the
+        // terminal renders it (SessionInfo action), not a local one-liner.
+        assert_eq!(
+            submit_cmd(&mut app, "/session"),
+            Some(TuiAction::SessionInfo)
         );
         assert_eq!(submit_cmd(&mut app, "/hotkeys"), None);
         assert!(app
@@ -3105,5 +3234,57 @@ mod tests {
             Some(TuiAction::Submit("/skill:nope x".into()))
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+    // WP4a (E5S5 slice 2): the in-session lifecycle commands dispatch to
+    // their TuiActions (the terminal performs the core work), and the
+    // upstream double-Esc opens the tree.
+    #[test]
+    fn wp4a_session_command_dispatch() {
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/new"),
+            Some(TuiAction::NewSession)
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/name"),
+            Some(TuiAction::SetName(String::new()))
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/name my session"),
+            Some(TuiAction::SetName("my session".into()))
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/fork"),
+            Some(TuiAction::ForkSession)
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/clone"),
+            Some(TuiAction::CloneSession)
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/tree"),
+            Some(TuiAction::OpenTree)
+        );
+        assert_eq!(
+            submit_cmd(&mut TuiApp::new("m", "cwd", "s"), "/session"),
+            Some(TuiAction::SessionInfo)
+        );
+    }
+
+    /// The upstream double-Esc (empty editor, <500 ms): first Esc arms it,
+    /// the second opens the tree. A non-empty editor never arms it.
+    #[test]
+    fn wp4a_double_escape_opens_tree() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        let esc = || key_code(KeyCode::Esc, KeyModifiers::NONE);
+        // First Esc: armed, nothing happens.
+        assert_eq!(app.handle_key(esc()), None);
+        // Second Esc (well within 500 ms): the tree opens.
+        assert_eq!(app.handle_key(esc()), Some(TuiAction::OpenTree));
+        // A non-empty editor: single Esc does nothing, no arming.
+        let mut app = TuiApp::new("m", "cwd", "s");
+        type_str(&mut app, "hi");
+        assert_eq!(app.handle_key(esc()), None);
+        assert_eq!(app.handle_key(esc()), None);
+        assert!(app.last_escape.is_none(), "armed only on an empty editor");
     }
 }

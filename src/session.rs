@@ -115,13 +115,36 @@ impl Inner {
     }
 
     fn set_name(&mut self, name: Option<String>) {
-        if name.as_deref() == self.name.as_deref() {
+        // Upstream appendSessionInfo sanitization: newline runs collapse
+        // to a single space, then trim (an empty result clears the title —
+        // upstream getSessionName treats `""` as unset). The entry always
+        // carries the sanitized string ("" when clearing), matching the
+        // upstream file shape.
+        let sanitized = name
+            .map(|n| {
+                let mut out = String::new();
+                let mut pending = false;
+                for c in n.chars() {
+                    if c == '\r' || c == '\n' {
+                        pending = true;
+                    } else {
+                        if pending {
+                            out.push(' ');
+                        }
+                        out.push(c);
+                        pending = false;
+                    }
+                }
+                out.trim().to_string()
+            })
+            .filter(|n| !n.is_empty());
+        if sanitized.as_deref() == self.name.as_deref() {
             return;
         }
-        self.name = name.clone();
+        self.name = sanitized;
         self.push(
             json!({"type":"session_info","id":new_entry_id(),"parentId":self.leaf_id,
-            "timestamp":now_iso(),"name":name}),
+            "timestamp":now_iso(),"name":self.name.clone().unwrap_or_default()}),
         );
     }
 
@@ -927,7 +950,13 @@ impl Session {
         let mut name: Option<String> = None;
         for e in &chain {
             if e.get("type").and_then(Value::as_str) == Some("session_info") {
-                name = e.get("name").and_then(Value::as_str).map(str::to_string);
+                // An empty name explicitly clears the title (upstream
+                // getSessionName: `name?.trim() || undefined`).
+                name = e
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|n| !n.is_empty());
             }
         }
         // WP-704: the transcript is the compaction-aware projection (a pi
@@ -1144,6 +1173,371 @@ impl Session {
     pub fn path(&self) -> std::path::PathBuf {
         self.path.lock().unwrap().clone()
     }
+
+    /// The current session display name (the latest `session_info` entry
+    /// on the loaded chain; None when unset or cleared).
+    pub fn name(&self) -> Option<String> {
+        self.inner.lock().unwrap().name.clone()
+    }
+
+    /// The current leaf entry id (the tip of the active branch; None for an
+    /// empty session).
+    pub fn leaf_id(&self) -> Option<String> {
+        self.inner.lock().unwrap().leaf_id.clone()
+    }
+
+    /// The active branch: the entry path root → current leaf (append
+    /// order). Empty for an empty session. Test-facing API (the TUI
+    /// renders `tree_rows_marked` instead).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn chain(&self) -> Vec<Value> {
+        let inner = self.inner.lock().unwrap();
+        chain_from_leaf(&inner.entries, &inner.leaf_id).unwrap_or_default()
+    }
+
+    /// Upstream `SessionManager.branch()`: move the leaf pointer to an
+    /// existing entry (the next append becomes its child — a new branch;
+    /// existing entries are untouched). The in-memory transcript re-
+    /// projects to the root → leaf path.
+    pub fn branch_to(&self, entry_id: &str) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner
+            .entries
+            .iter()
+            .any(|e| e.get("id").and_then(Value::as_str) == Some(entry_id))
+        {
+            bail!("Entry {entry_id} not found");
+        }
+        inner.leaf_id = Some(entry_id.to_string());
+        inner.messages = project_messages(&chain_from_leaf(&inner.entries, &inner.leaf_id)?);
+        Ok(())
+    }
+
+    /// Upstream `SessionManager.getTree()`: the entry tree as an array of
+    /// root nodes, each `{entry, children}` (children recursive). Roots
+    /// are entries with a null/empty/self parent plus orphans (broken
+    /// parent chain — upstream treats them as roots). Children are sorted
+    /// by timestamp (oldest first, upstream order).
+    pub fn tree(&self) -> Vec<Value> {
+        let entries = self.inner.lock().unwrap().entries.clone();
+        let n = entries.len();
+        let idx: std::collections::HashMap<String, usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                e.get("id")
+                    .and_then(Value::as_str)
+                    .map(|s| (s.to_string(), i))
+            })
+            .collect();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut roots: Vec<usize> = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            let parent = e
+                .get("parentId")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty());
+            match parent.and_then(|p| idx.get(p).copied()) {
+                None => roots.push(i),
+                Some(p) if p == i => roots.push(i),
+                Some(p) => children[p].push(i),
+            }
+        }
+        // Sort children by timestamp (upstream: iterative, oldest first).
+        let ts = |i: usize| {
+            entries[i]
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
+        let mut stack = roots.clone();
+        while let Some(i) = stack.pop() {
+            let mut ch = std::mem::take(&mut children[i]);
+            ch.sort_by_key(|j| ts(*j));
+            stack.extend(ch.iter().copied());
+            children[i] = ch;
+        }
+        tree_nodes(&roots, &entries, &children)
+    }
+
+    /// Upstream `createBranchedSession` (the `/fork` file half): a NEW
+    /// session file in the current file's directory — new id, header
+    /// `parentSession` = this session's id (the pi-rust fork convention,
+    /// WP-305) — with the entries being the active path root → `at` (entry
+    /// ids kept; `None` = no entries, a fresh session under the parent —
+    /// upstream's fork-from-first-message case). The original file is not
+    /// touched. The caller takes over with `resume_from`.
+    pub fn branched_session(&self, at: Option<&str>) -> Result<PathBuf> {
+        let entries = self.inner.lock().unwrap().entries.clone();
+        let chain = match at {
+            Some(target) => chain_from_leaf(&entries, &Some(target.to_string()))?,
+            None => Vec::new(),
+        };
+        self.write_sibling_session(&chain)
+    }
+
+    /// The `/clone` file half: a whole-copy sibling session — same header
+    /// convention as `branched_session`, ALL entries (entry ids kept). v0
+    /// divergence: upstream's clone copies only the active path; pi-rust
+    /// copies the whole tree (abandoned branches travel with it — the leaf
+    /// and the active path are identical).
+    pub fn cloned_session(&self) -> Result<PathBuf> {
+        let entries = self.inner.lock().unwrap().entries.clone();
+        self.write_sibling_session(&entries)
+    }
+
+    /// Shared writer for branched/cloned siblings: a new
+    /// `<ts>_<new-id>.jsonl` in the current file's directory.
+    fn write_sibling_session(&self, chain: &[Value]) -> Result<PathBuf> {
+        let (old_path, old_id, cwd) = (
+            self.path.lock().unwrap().clone(),
+            self.id.lock().unwrap().clone(),
+            self.cwd.lock().unwrap().clone(),
+        );
+        let dir = old_path
+            .parent()
+            .context("session file has no parent dir")?;
+        std::fs::create_dir_all(dir).ok();
+        let ts = now_iso().replace(':', "-");
+        let new_path = dir.join(format!("{ts}_{}.jsonl", uuid::Uuid::new_v4()));
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let header = json!({"type":"session","version":3,"id":new_id,"timestamp":now_iso(),"cwd":cwd,"parentSession":old_id});
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&new_path)
+            .with_context(|| format!("opening branched session {}", new_path.display()))?;
+        writeln!(file, "{}", header).context("writing branched session header")?;
+        for e in chain {
+            writeln!(file, "{}", e).context("writing branched session entries")?;
+        }
+        file.flush().ok();
+        Ok(new_path)
+    }
+}
+
+/// Recursive node build for `Session::tree` (a free fn — closures cannot
+/// be recursive).
+fn tree_node(i: usize, entries: &[Value], children: &[Vec<usize>]) -> Value {
+    json!({"entry": entries[i].clone(),
+        "children": children[i].iter().map(|j| tree_node(*j, entries, children)).collect::<Vec<_>>()})
+}
+
+fn tree_nodes(roots: &[usize], entries: &[Value], children: &[Vec<usize>]) -> Vec<Value> {
+    roots
+        .iter()
+        .map(|i| tree_node(*i, entries, children))
+        .collect()
+}
+
+/// Upstream `SessionManager.getBranch`: follow the leaf chain back to the
+/// root over append-ordered `entries`. Error on a broken chain (an entry
+/// referencing an unknown parent — `load` rejects such files).
+fn chain_from_leaf(entries: &[Value], leaf: &Option<String>) -> Result<Vec<Value>> {
+    let by_id: std::collections::HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.get("id").and_then(Value::as_str).map(|s| (s, i)))
+        .collect();
+    let mut cur = leaf.clone();
+    let mut chain: Vec<Value> = Vec::new();
+    while let Some(cid) = cur {
+        let i = by_id
+            .get(cid.as_str())
+            .copied()
+            .with_context(|| format!("session entry references unknown parent: {cid}"))?;
+        let next = entries[i]
+            .get("parentId")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        chain.push(entries[i].clone());
+        cur = next;
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+/// One transcript/tree line for a session entry (upstream TreeSelector row:
+/// role + first text line, metadata entries get a short label).
+pub fn entry_label(e: &Value) -> String {
+    let label = match e.get("type").and_then(Value::as_str) {
+        Some("message") => {
+            let m = e.get("message").unwrap_or(&Value::Null);
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("?");
+            let full = extract_text(m);
+            let text = full.lines().next().unwrap_or("");
+            let mut short: String = text.chars().take(60).collect();
+            if text.chars().count() > 60 {
+                short.push('…');
+            }
+            if short.is_empty() {
+                role.to_string()
+            } else {
+                format!("{role}: {short}")
+            }
+        }
+        Some("custom_message") => {
+            format!(
+                "custom: {}",
+                e.get("customType").and_then(Value::as_str).unwrap_or("?")
+            )
+        }
+        Some("compaction") => format!(
+            "compaction: {}",
+            e.get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("threshold")
+        ),
+        Some("branch_summary") => "branch summary".into(),
+        Some("session_info") => e
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("name: {n}"))
+            .unwrap_or_else(|| "name: (cleared)".into()),
+        Some("model_change") => format!(
+            "model: {}/{}",
+            e.get("provider").and_then(Value::as_str).unwrap_or("?"),
+            e.get("modelId").and_then(Value::as_str).unwrap_or("?")
+        ),
+        Some("thinking_level_change") => {
+            format!(
+                "thinking: {}",
+                e.get("thinkingLevel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            )
+        }
+        Some("usage") => "usage".into(),
+        Some("custom") => {
+            format!(
+                "custom: {}",
+                e.get("customType").and_then(Value::as_str).unwrap_or("?")
+            )
+        }
+        _ => "entry".into(),
+    };
+    label
+}
+
+/// Flat tree rows for the `/tree` transcript print and the TUI tree
+/// picker: (entry id, depth, label), parents before children in
+/// timestamp order (the `tree()` order).
+pub fn tree_rows(tree: &[Value]) -> Vec<(String, usize, String)> {
+    fn walk(node: &Value, depth: usize, out: &mut Vec<(String, usize, String)>) {
+        let id = node["entry"]["id"].as_str().unwrap_or_default().to_string();
+        out.push((id, depth, entry_label(&node["entry"])));
+        if let Some(children) = node["children"].as_array() {
+            for c in children {
+                walk(c, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for root in tree {
+        walk(root, 0, &mut out);
+    }
+    out
+}
+
+/// Tree rows with the current-leaf marker (upstream TreeSelector's `●`
+/// current-branch mark): (entry id, row text) — the `/tree` TUI picker
+/// rows and the transcript print both render them.
+pub fn tree_rows_marked(tree: &[Value], leaf_id: Option<&str>) -> Vec<(String, String)> {
+    tree_rows(tree)
+        .into_iter()
+        .map(|(id, depth, label)| {
+            let marker = if Some(id.as_str()) == leaf_id {
+                "● "
+            } else {
+                "   "
+            };
+            (
+                id,
+                format!("{:width$}{marker}{label}", "", width = depth * 2),
+            )
+        })
+        .collect()
+}
+
+/// Upstream `getSessionStats` aggregates: counted over ALL session entries
+/// (append order, every branch — upstream `getEntries()`), so totals
+/// reflect what the file records.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EntryStats {
+    pub user_messages: u64,
+    pub assistant_messages: u64,
+    pub tool_results: u64,
+    pub total_messages: u64,
+    pub tool_calls: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost: f64,
+}
+
+fn add_usage_to(s: &mut EntryStats, u: Option<&Value>) {
+    let Some(u) = u else { return };
+    s.input += u.get("input").and_then(Value::as_u64).unwrap_or(0);
+    s.output += u.get("output").and_then(Value::as_u64).unwrap_or(0);
+    s.cache_read += u.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+    s.cache_write += u.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+}
+
+/// The upstream `getSessionStats` message/token/cost scan over the raw
+/// entry list (agent.rs adds the session identity + contextUsage).
+///
+/// Tokens: message usage (assistant, toolResult) + compaction/
+/// branch-summary usage — the upstream sources. pi-rust ALSO writes a
+/// per-turn `usage` entry holding the same tokens (its cost ledger), so
+/// counting those too would double-count; upstream's `usage` entries come
+/// from the cache warmer, which pi-rust does not have.
+/// Cost: the per-turn `usage` entries' `costUsd` — the only place pi-rust
+/// stores a cost (assistant message usage carries no cost field).
+pub fn entry_stats(entries: &[Value]) -> EntryStats {
+    let mut s = EntryStats::default();
+    for e in entries {
+        match e.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                s.total_messages += 1;
+                let m = e.get("message").unwrap_or(&Value::Null);
+                match m.get("role").and_then(Value::as_str) {
+                    Some("user") => s.user_messages += 1,
+                    Some("toolResult") => {
+                        s.tool_results += 1;
+                        add_usage_to(&mut s, m.get("usage"));
+                    }
+                    Some("assistant") => {
+                        s.assistant_messages += 1;
+                        if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                            s.tool_calls += blocks
+                                .iter()
+                                .filter(|c| {
+                                    c.get("type").and_then(Value::as_str) == Some("toolCall")
+                                })
+                                .count() as u64;
+                        }
+                        add_usage_to(&mut s, m.get("usage"));
+                    }
+                    _ => {}
+                }
+            }
+            Some("compaction") | Some("branch_summary") => {
+                add_usage_to(&mut s, e.get("usage"));
+            }
+            _ => {}
+        }
+    }
+    for e in entries
+        .iter()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("usage"))
+    {
+        s.cost += e.get("costUsd").and_then(Value::as_f64).unwrap_or(0.0);
+    }
+    s
 }
 
 /// Extracts the text of a user message (string or text-block content).
@@ -1944,5 +2338,290 @@ mod wp1216_tests {
         assert_eq!(projected[1]["customType"], "x");
         assert_eq!(projected[1]["display"], true);
         assert_eq!(projected[1]["content"], json!([{"type":"text","text":"c"}]));
+    }
+}
+
+// WP4a (E5S5 slice 2): the session navigation + stats primitives.
+#[cfg(test)]
+mod wp4a_tests {
+    use super::*;
+
+    fn tmpdir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-wp4a-sess-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"role":"user","content":text,"timestamp":"t"})
+    }
+    fn assistant(text: &str) -> Value {
+        json!({"role":"assistant","content":[{"type":"text","text":text}],"timestamp":"t"})
+    }
+
+    /// `set_name`: upstream `appendSessionInfo` sanitization (newline runs
+    /// → single space, trim), persistence as a `session_info` entry, the
+    /// `name()` accessor, and reload survival. An empty (whitespace-only)
+    /// name clears the title.
+    #[test]
+    fn set_name_sanitizes_persists_and_reloads() {
+        let d = tmpdir();
+        let path = d.join("s.jsonl");
+        let s = Session::create(path.clone(), "/w").unwrap();
+        assert_eq!(s.name(), None);
+
+        s.append_message(&user("hi"));
+        // Upstream regex `/[\r\n]+/g → " ": newline runs become ONE space,
+        // but surrounding spaces survive — "my" + " " + "  session" keeps
+        // its inner gap. Trim removes the ends only.
+        s.set_name(Some("  my\n\n  session\r\nname ".to_string()));
+        assert_eq!(s.name().as_deref(), Some("my   session name"));
+
+        // The sanitized form is what lands in the file (upstream
+        // appendSessionInfo) — reload keeps it.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"name\":\"my   session name\""), "{raw:?}");
+        let r = Session::load(&path).unwrap();
+        assert_eq!(r.name().as_deref(), Some("my   session name"));
+
+        // Whitespace-only clears the title (the stored name trims empty).
+        s.set_name(Some("   ".to_string()));
+        assert_eq!(s.name(), None);
+        let r2 = Session::load(&path).unwrap();
+        assert_eq!(r2.name(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `branch_to`: the leaf moves to the entry (upstream
+    /// `SessionManager.branch()`), the transcript re-projects to the
+    /// root → entry path, and the NEXT APPEND becomes the entry's child —
+    /// a new branch, the old entries untouched (the v3 tree stays whole).
+    #[test]
+    fn branch_to_moves_leaf_and_next_append_branches() {
+        let d = tmpdir();
+        let path = d.join("s.jsonl");
+        let s = Session::create(path.clone(), "/w").unwrap();
+        let _u1 = s.append_message(&user("one"));
+        let a1 = s.append_message(&assistant("A1"));
+        let u2 = s.append_message(&user("two"));
+        let a2 = s.append_message(&assistant("A2"));
+        assert_eq!(s.leaf_id().as_deref(), Some(a2.as_str()));
+
+        s.branch_to(&a1).unwrap();
+        assert_eq!(s.leaf_id().as_deref(), Some(a1.as_str()));
+        // Re-projection: the transcript is now root → a1 only.
+        let t = s.transcript();
+        assert_eq!(t.len(), 2, "{t:?}");
+        assert_eq!(t[1]["content"][0]["text"], "A1");
+
+        // The next append hangs off a1 — a sibling of the old u2.
+        let u3 = s.append_message(&user("three"));
+        let entries = s.entries();
+        let e3 = entries.iter().find(|e| e["id"] == u3).unwrap();
+        assert_eq!(e3["parentId"], a1);
+        let e2 = entries.iter().find(|e| e["id"] == u2).unwrap();
+        assert_eq!(e2["parentId"], a1, "the old branch is untouched");
+        // The chain root → new leaf skips the abandoned u2/a2.
+        let chain = s.chain();
+        let ids: Vec<&Value> = chain.iter().map(|e| &e["id"]).collect();
+        assert_eq!(ids.len(), 3, "{ids:?}");
+
+        // Reload: leaf follows the last-written chain (u3), the tree
+        // keeps both branches.
+        let r = Session::load(&path).unwrap();
+        assert_eq!(r.leaf_id().as_deref(), Some(u3.as_str()));
+        let tree = r.tree();
+        assert_eq!(tree.len(), 1, "one root: {tree:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `branched_session(at)` — the `/fork` file half (upstream
+    /// `createBranchedSession`): a NEW file in the same dir, header
+    /// `parentSession` = the old id, entries = the active path root → `at`
+    /// (inclusive). The original file is untouched.
+    #[test]
+    fn branched_session_forks_up_to_the_entry() {
+        let d = tmpdir();
+        let path = d.join("s.jsonl");
+        let s = Session::create(path.clone(), "/w").unwrap();
+        let u1 = s.append_message(&user("one"));
+        let _a1 = s.append_message(&assistant("A1"));
+        let _u2 = s.append_message(&user("two"));
+        let old_id = s.id();
+        let old_entries = s.entries().len();
+
+        let fork_path = s.branched_session(Some(&u1)).unwrap();
+        assert_ne!(fork_path, path);
+        assert!(fork_path.starts_with(&d));
+
+        let raw = std::fs::read_to_string(&fork_path).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // Header + exactly the root → u1 path (u1 inclusive).
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["type"], "session");
+        assert_eq!(lines[0]["parentSession"], old_id);
+        assert_eq!(lines[1]["id"], u1);
+
+        // Original file untouched.
+        assert_eq!(Session::load(&path).unwrap().entries().len(), old_entries);
+
+        // Loading the fork resumes at the fork point.
+        let f = Session::load(&fork_path).unwrap();
+        assert_eq!(f.leaf_id().as_deref(), Some(u1.as_str()));
+        assert_eq!(
+            f.parent_session.lock().unwrap().clone(),
+            Some(old_id.clone())
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `branched_session(None)` — the fork-from-first-message case
+    /// (upstream: a fresh session under the parent, no entries).
+    #[test]
+    fn branched_session_none_is_a_fresh_session_under_the_parent() {
+        let d = tmpdir();
+        let path = d.join("s.jsonl");
+        let s = Session::create(path.clone(), "/w").unwrap();
+        s.append_message(&user("one"));
+        let old_id = s.id();
+
+        let p = s.branched_session(None).unwrap();
+        let raw = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1, "header only: {raw:?}");
+        let header: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(header["parentSession"], old_id);
+
+        let f = Session::load(&p).unwrap();
+        assert_eq!(f.entries().len(), 0);
+        assert_eq!(f.leaf_id(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `cloned_session` — the `/clone` file half: a whole-copy sibling
+    /// (v0 divergence: the whole tree, not just the active path) with the
+    /// same header convention.
+    #[test]
+    fn cloned_session_copies_the_whole_tree() {
+        let d = tmpdir();
+        let path = d.join("s.jsonl");
+        let s = Session::create(path.clone(), "/w").unwrap();
+        let u1 = s.append_message(&user("one"));
+        s.append_message(&assistant("A1"));
+        // A side branch so the clone must carry the abandoned entries too.
+        s.append_message(&user("two"));
+        s.branch_to(&u1).unwrap();
+        s.append_message(&assistant("A1-alt"));
+        let total = s.entries().len();
+        let old_id = s.id();
+        let old_leaf = s.leaf_id().clone();
+
+        let clone_path = s.cloned_session().unwrap();
+        assert_ne!(clone_path, path);
+        let c = Session::load(&clone_path).unwrap();
+        assert_eq!(c.entries().len(), total, "whole tree copied");
+        assert_eq!(c.leaf_id(), old_leaf);
+        assert_eq!(
+            c.parent_session.lock().unwrap().clone(),
+            Some(old_id.clone())
+        );
+        // Original untouched.
+        assert_eq!(s.entries().len(), total);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `tree` + `tree_rows_marked` (upstream `getTree` + the TreeSelector
+    /// current-branch marker): `{entry, children}` nodes, roots first,
+    /// children timestamp-sorted, the leaf's row carries `●`.
+    #[test]
+    fn tree_shape_rows_and_leaf_marker() {
+        let d = tmpdir();
+        let path = d.join("s.jsonl");
+        let s = Session::create(path.clone(), "/w").unwrap();
+        let u1 = s.append_message(&user("one"));
+        let a1 = s.append_message(&assistant("A1"));
+        s.append_message(&user("two"));
+        s.branch_to(&u1).unwrap();
+        let b1 = s.append_message(&assistant("A1-alt"));
+
+        let tree = s.tree();
+        assert_eq!(tree.len(), 1, "one root: {tree:?}");
+        assert_eq!(tree[0]["entry"]["id"], u1);
+        let kids = tree[0]["children"].as_array().unwrap();
+        // a1 and b1 both hang off u1, timestamp-ordered (a1 first).
+        assert_eq!(kids.len(), 2, "{kids:?}");
+        assert_eq!(kids[0]["entry"]["id"], a1);
+        assert_eq!(kids[1]["entry"]["id"], b1);
+
+        let rows = tree_rows_marked(&tree, s.leaf_id().as_deref());
+        // Pre-order DFS: root first, then its children depth-first.
+        assert_eq!(rows[0].0, u1);
+        // The marker sits after the depth indent ("  ● …").
+        let leaf_row = rows.iter().find(|(id, _)| id == &b1).unwrap();
+        assert!(
+            leaf_row.1.trim_start().starts_with("●"),
+            "leaf marked: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .filter(|(id, _)| id != &b1)
+                .all(|(_, t)| !t.contains("●")),
+            "only the leaf is marked: {rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `entry_stats`: the upstream `getSessionStats` scan — message
+    /// counts, tool calls from assistant content, tokens from assistant /
+    /// toolResult / compaction / branch-summary usage, cost from the
+    /// per-turn `usage` entries.
+    #[test]
+    fn entry_stats_counts_match_upstream_semantics() {
+        let d = tmpdir();
+        let path = d.join("s.jsonl");
+        let s = Session::create(path.clone(), "/w").unwrap();
+        s.append_message(&user("q"));
+        s.append_message(&json!({"role":"assistant",
+            "content":[{"type":"toolCall","id":"t1","name":"bash","input":{}},
+                         {"type":"text","text":"ok"}],
+            "usage":{"input":10,"output":5,"cacheRead":1,"cacheWrite":2},
+            "timestamp":"t"}));
+        s.append_message(&json!({"role":"toolResult","toolCallId":"t1","content":"r",
+            "usage":{"input":3,"output":0,"cacheRead":0,"cacheWrite":0},"timestamp":"t"}));
+        s.append_message(&assistant("done"));
+        s.set_usage(
+            &crate::model::Usage {
+                input: 20,
+                output: 7,
+                cache_read: 4,
+                cache_write: 1,
+            },
+            0.25,
+        );
+
+        let e = entry_stats(&s.entries());
+        assert_eq!(e.total_messages, 4);
+        assert_eq!(e.user_messages, 1);
+        assert_eq!(e.assistant_messages, 2);
+        assert_eq!(e.tool_results, 1);
+        assert_eq!(e.tool_calls, 1);
+        // Tokens come from message + compaction/branch-summary usage only:
+        // pi-rust's per-turn `usage` entry holds the SAME turn tokens
+        // (its cost ledger), so counting them would double-count. Cost
+        // comes from the usage entry's costUsd (the only cost store).
+        assert_eq!(e.input, 13);
+        assert_eq!(e.output, 5);
+        assert_eq!(e.cache_read, 1);
+        assert_eq!(e.cache_write, 2);
+        assert!((e.cost - 0.25).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
