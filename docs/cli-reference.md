@@ -210,6 +210,18 @@ Conflicts are typed errors: `--session-id` with `--resume`/`--session`/
   table (provider, model, context, max-out, thinking, images), sorted
   by provider then id, with an optional fuzzy (subsequence) search over
   `provider id`; then exit 0.
+- `--provider llama`: the core-native llama.cpp provider (E5S16 —
+  ADR 0007/D22; the sidecar's built-in llama hosting is removed).
+  `--model` is a llama.cpp router catalog model id, or a Hugging Face
+  GGUF repo (`org/repo[:QUANT]`) that the router downloads (a progress
+  status line reports it). The server URL is `LLAMA_BASE_URL` (default
+  `http://127.0.0.1:9931`); the optional bearer is `LLAMA_API_KEY`
+  (default `local`). The wire is OpenAI chat/completions at
+  `{server}/v1`. The catalog resolves at driver build — llama models are
+  NOT in the frozen `--list-models` snapshot (D14). The `/llama`
+  TUI manager is scoped out (the download/load progress status line
+  stands in); there is no server spawn (the llama.cpp server is
+  user-provided/already-running — the upstream contract).
 
 ## Resource flags
 
@@ -235,10 +247,10 @@ Conflicts are typed errors: `--session-id` with `--resume`/`--session`/
 - `-ne, --no-extensions`: skips the project (`.pi/extensions`) and
   agent-dir (`<agentDir>/extensions`) discovery; the explicit CLI paths
   (`--extension-dir`, `-e`) still load (upstream: "Explicit -e paths
-  still load"). v0 divergence: the sidecar's js/ts built-ins
-  (llama/codemode) are not separately switchable yet (tool_search is
+  still load"). v0 divergence: the sidecar's js/ts built-in
+  (codemode) is not separately switchable yet (tool_search is
   core-native since E5S15 — it follows the MCP tool set, not the
-  sidecar).
+  sidecar; llama is core-native since E5S16 — `--provider llama`).
 - `--no-mcp`: disables the built-in MCP support for the run — the
   mcp.json config is not loaded at all: no servers connect, no MCP
   tools, no `/mcp` (the core hosts every MCP server itself since

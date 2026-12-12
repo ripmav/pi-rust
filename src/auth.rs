@@ -33,6 +33,10 @@ pub fn env_var_for(provider: &str) -> Option<&'static str> {
         "xai" => "XAI_API_KEY",
         // E3S4: upstream kimiCodingProvider envApiKeyAuth(["KIMI_API_KEY"]).
         "kimi-coding" => "KIMI_API_KEY",
+        // E5S16: the llama.cpp server key is optional — the core falls back
+        // to "local" when nothing is stored (upstream provider.ts resolve);
+        // this seam only feeds the stored/env half.
+        "llama" => "LLAMA_API_KEY",
         "openrouter" => "OPENROUTER_API_KEY",
         "huggingface" => "HF_TOKEN",
         "cerebras" => "CEREBRAS_API_KEY",

@@ -21,8 +21,6 @@ const ca = await import(mod(DIST));
 // The prompt builder is not re-exported by dist/index.js; import the built
 // module directly (source of truth: src/core/system-prompt.ts).
 const { buildSystemPrompt, normalizeBuildSystemPromptOptions } = await import(mod(path.join(path.dirname(DIST), "core", "system-prompt.js")));
-// WP-1005: the llama extension factory is not re-exported by dist/index.js.
-const { default: llamaExtensionFactory } = await import(mod(path.join(path.dirname(DIST), "extensions", "llama", "index.js")));
 // WP-1208: the v7 explicit-list loader (core-owned discovery, ADR 0004) —
 // not re-exported by dist/index.js; import the built module directly.
 const { loadExtensions } = await import(mod(path.join(path.dirname(DIST), "core", "extensions", "index.js")));
@@ -194,10 +192,10 @@ export async function runBridge({ extensionDirs, agentDir }) {
 					...(m.name ? { name: m.name } : {}),
 				})),
 		}));
-		// WP-1005: native-form providers (the llama extension registers a
+		// WP-1005: native-form providers (a user extension registering a
 		// Provider object) appear in the same payload — models come from
-		// getModels() (populated by the sidecar-side refreshModels when a
-		// router is configured).
+		// getModels(). (E5S16: the built-in llama extension no longer runs
+		// here — the core hosts the llama provider natively, src/provider/llama.rs.)
 		const native = [...state.nativeProviders.values()].map((p) => ({
 			name: p.id,
 			models: (p.getModels?.() ?? [])
@@ -279,8 +277,8 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		if (!model?.provider || !model?.id) {
 			return output(response(id, "provider_stream", false, undefined, "provider_stream needs a model with provider and id"));
 		}
-		// WP-1005: native Provider object form (e.g. the unmodified llama
-		// extension). The object never crosses the wire — the full model is
+		// WP-1005: native Provider object form (e.g. a user extension
+		// registering one). The object never crosses the wire — the full model is
 		// re-fetched sidecar-side, env-based auth is resolved here (upstream
 		// AuthContext with process.env), and the provider's own stream runs.
 		const nativeProvider = state.nativeProviders.get(model.provider);
@@ -389,9 +387,10 @@ export async function runBridge({ extensionDirs, agentDir }) {
 	// ---- WP-702: the built-in extensions' shared `pi` surface (upstream
 	// extensions/mcp/index.ts uses exactly: on, registerTool, registerCommand,
 	// registerToolRenderer, getMcpServers, getAllTools, getActiveTools,
-	// setActiveTools). E3S5: the mcp extension is gone — llama/codemode
-	// still run on this surface (E5S15: tool-search is core-native — its
-	// hosting was removed). Writes go into an Extension-shaped object;
+	// setActiveTools). E3S5: the mcp extension is gone; E5S15: tool-search is
+	// core-native; E5S16: llama is core-native (src/provider/llama.rs) — the
+	// remaining built-in (codemode) runs on this surface. Writes go into an
+	// Extension-shaped object;
 	// actions delegate to the shared runtime (the same one user
 	// extensions use).
 	function createBuiltinMcpApi(extension, runtime) {
@@ -432,8 +431,8 @@ export async function runBridge({ extensionDirs, agentDir }) {
 			// bindCore (runner.ts:431/437) — it is loaded after bindCore.
 			appendEntry: (entry) => runtime.appendEntry(entry),
 			getSettings: () => runtime.getSettings(),
-			// WP-1005: the llama extension calls pi.registerProvider(providerObject) —
-			// same loader dispatch as user extensions (string = legacy config
+			// WP-1005: a user extension calling pi.registerProvider(providerObject)
+			// — same loader dispatch as user extensions (string = legacy config
 			// form, object = native form).
 			registerProvider: (name, config) => {
 				if (typeof name === "string" && config && typeof config === "object") {
@@ -453,9 +452,11 @@ export async function runBridge({ extensionDirs, agentDir }) {
 	// export loadExtensionFromFactory, so a factory runs against the minimal
 	// API above. The original loader stays untouched for user extensions.
 	// E3S5: the built-in MCP extension is REMOVED (the core is the single
-	// source of truth for MCP — D13) — the remaining builtins (llama,
-	// codemode) are js/ts and stay. E5S15: the built-in tool-search is
-	// REMOVED too (the core hosts it natively — src/tool_search.rs).
+	// source of truth for MCP — D13). E5S15: the built-in tool-search is
+	// REMOVED (the core hosts it natively — src/tool_search.rs). E5S16: the
+	// built-in llama is REMOVED too (the core hosts the llama provider
+	// natively — src/provider/llama.rs). The remaining built-in (codemode)
+	// is js/ts and stays until E5S17.
 	function createBuiltinExtension(name) {
 		return {
 			path: `builtin:${name}`,
@@ -492,16 +493,10 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		return extension;
 	}
 
-	// WP-1005: host the BUILT-IN llama extension UNMODIFIED (upstream main.ts
-	// auto-loads it; the dist factory is imported directly). Its
-	// pi.registerProvider(providerObject) lands in captureNativeProvider via
-	// the builtin factory API. The /llama TUI command registers but is
-	// out of scope (ui.custom, WP-1006).
-	async function loadBuiltinLlamaExtension(runtime) {
-		const extension = createBuiltinExtension("llama");
-		await llamaExtensionFactory(createBuiltinMcpApi(extension, runtime));
-		return extension;
-	}
+	// E5S16: the built-in llama extension is REMOVED (the core hosts the
+	// llama provider natively — src/provider/llama.rs, ADR 0007/D22); the
+	// /llama TUI command slice stays out of scope (the progress status line
+	// stands in — see the epics line).
 
 	// E4S2 (M15): the upstream ModelRuntime is GONE — the four remaining
 	// oauth builtins (radius, github-copilot, xai, meta) are core provider
@@ -565,8 +560,9 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		// E3S5: the built-in mcp extension is REMOVED — the sidecar hosts no
 		// MCP servers (the core is the single source of truth for MCP, D13).
 		// E5S15: the built-in tool-search is REMOVED too (core-native).
-		// The remaining built-in extensions are js/ts and stay.
-		extensions.push(await loadBuiltinLlamaExtension(loaded.runtime));
+		// E5S16: the built-in llama is REMOVED too (core-native provider —
+		// src/provider/llama.rs). The remaining built-in (codemode) is js/ts
+		// and stays until E5S17.
 
 		const contextActions = {
 			getModel: () => session.view.model,
@@ -603,7 +599,7 @@ export async function runBridge({ extensionDirs, agentDir }) {
 				}
 			},
 			// WP-1005: native Provider object form — captured sidecar-side
-			// (the llama extension registers it unmodified).
+			// (a user extension may register one).
 			registerNativeProvider: (provider) => captureNativeProvider(provider),
 			unregisterProvider: (name) => {
 				if (state.providers.delete(name)) emitProvidersChanged();
@@ -615,34 +611,10 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		runner.bindCommandContext();
 		// WP-1004: after bindCore (the factory needs runtime.appendEntry/getSettings).
 		extensions.push(await loadBuiltinCodemodeExtension(loaded.runtime));
-		// WP-1005: populate native-provider catalogs before `ready` — the llama
-		// extension's getModels() is empty until refreshModels asks the
-		// configured router (env-only auth: LLAMA_BASE_URL / LLAMA_API_KEY,
-		// upstream semantics). No URL → refreshModels returns early (no
-		// catalog, and stream() later fails with a typed not-configured error).
-		for (const provider of state.nativeProviders.values()) {
-			if (typeof provider.refreshModels !== "function") continue;
-			try {
-				await provider.refreshModels({
-					stored: { models: [] },
-					credential: {
-						type: "api_key",
-						key: process.env.LLAMA_API_KEY || undefined,
-						env: process.env.LLAMA_BASE_URL ? { LLAMA_BASE_URL: process.env.LLAMA_BASE_URL } : {},
-					},
-					allowNetwork: true,
-					signal: AbortSignal.timeout(5000),
-					// The publish gate: v0 has no model persistence, but the update
-					// callback is what mutates the provider's model list.
-					publish: async (args) => {
-						args?.update?.();
-						return true;
-					},
-				});
-			} catch (err) {
-				log(`native provider ${provider.id} refreshModels failed: ${message(err)}`);
-			}
-		}
+		// E5S16: the ready-time native-provider refreshModels loop is GONE —
+		// it populated the built-in llama extension's catalog (LLAMA_BASE_URL /
+		// LLAMA_API_KEY env-only auth); the core hosts the llama provider now
+		// (src/provider/llama.rs — the catalog resolves at driver build).
 
 		// ---- WP-702: dynamic extension tool set (bridge protocol v2) ----
 		// MCP tools register AFTER ready (on connection, lazy reconnect,

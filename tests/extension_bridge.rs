@@ -2357,9 +2357,10 @@ fn wp702_mcp_config_stdio_round_trip() {
 /// same path as configured servers. Pins (the pre-follow-up RED: the tool
 /// was neither declared nor callable, the server never spawned, and the
 /// change event carried no extension server):
-/// - ready carries 4 extensions (fixture + probe + the 2 builtins
-///   codemode/llama — NO `builtin:mcp`: the sidecar still hosts nothing,
-///   E3S5; NO `builtin:tool-search`: core-native since E5S15);
+/// - ready carries 3 extensions (fixture + probe + the 1 builtin codemode
+///   — NO `builtin:mcp`: the sidecar still hosts nothing, E3S5; NO
+///   `builtin:tool-search`: core-native since E5S15; NO `builtin:llama`:
+///   core-native since E5S16);
 /// - the registered server's tools ARE declared to the model (exposure
 ///   direct) and a call executes natively (the sidecar has no MCP host
 ///   code at all — pinned negative in sidecar/smoke.mjs (m) — so a bridge
@@ -2407,12 +2408,12 @@ fn wp1405_register_mcp_server_not_hosted_pin() {
         "pi-rust exited non-zero\n{stderr}"
     );
     // The extensions load (the API call is accepted by the unmodified
-    // runner): 4 = register fixture + mcp-tools-probe + the 2 builtins
-    // (codemode/llama — the built-in mcp extension is gone, E3S5; the
-    // built-in tool-search is core-native, E5S15; a re-added sidecar host
-    // would be a 5th).
+    // runner): 3 = register fixture + mcp-tools-probe + the 1 builtin
+    // (codemode — the built-in mcp extension is gone, E3S5; tool-search is
+    // core-native, E5S15; llama is core-native, E5S16; a re-added sidecar
+    // host would be a 4th).
     assert!(
-        stderr.contains("ready: 4 extensions"),
+        stderr.contains("ready: 3 extensions"),
         "the fixtures must load (positive control)\n{stderr}"
     );
 
@@ -3952,12 +3953,16 @@ fn wp1005_native_provider_unconfigured_is_typed_error() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// The UNMODIFIED built-in llama extension: with LLAMA_BASE_URL pointing at
-/// the mock router, refreshModels populates the catalog before `ready`, and
-/// a turn routed to the llama model streams from the router through the
-/// native provider object (env auth: key defaults to "local").
+/// E5S16 re-pin (ADR 0007/D22): the sidecar NO LONGER hosts the built-in
+/// llama extension — the core owns the llama provider natively
+/// (src/provider/llama.rs; the positive streaming path is
+/// tests/e5s16_llama.rs). The WP-1005 positive scenario (the switch to the
+/// sidecar-registered `llama.cpp` provider streaming from the mock router)
+/// is now a NEGATIVE: the switch is rejected (`switched:false`) and no
+/// model_change to `llama.cpp` is recorded. A re-added sidecar host would
+/// flip both back.
 #[test]
-fn wp1005_unmodified_llama_via_mock_router() {
+fn wp1005_sidecar_llama_builtin_removed_pin() {
     let mut child = Command::new("node")
         .arg(repo().join("tests/fixtures/llama-router-mock.mjs"))
         .arg("0")
@@ -4017,34 +4022,31 @@ fn wp1005_unmodified_llama_via_mock_router() {
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let lines = event_log(&stdout);
 
-    // The model switch to the router-discovered llama model was accepted.
+    // The switch to the old sidecar-registered provider is REJECTED: the
+    // fixture tool runs, pi.setModel reports false (the sidecar no longer
+    // registers `llama.cpp`).
     let exec = lines
         .iter()
         .find(|l| l["kind"] == "tool_execution" && l["name"] == "switch_to_llama")
         .expect("switch_to_llama tool_execution missing\n{stdout}");
     assert_eq!(
-        exec["result_summary"], "switched:true",
-        "catalog from the mock router must be registered before the switch"
+        exec["result_summary"], "switched:false",
+        "the sidecar must no longer register the llama.cpp provider\n{stdout}"
     );
 
-    // Turn 2 streamed from the mock router (the echo proves the transcript
-    // reached /v1/chat/completions).
-    let model_outputs: Vec<&Value> = lines
-        .iter()
-        .filter(|l| l["kind"] == "model_output")
-        .collect();
-    assert_eq!(model_outputs.len(), 2, "expected 2 model outputs\n{stdout}");
-    assert_eq!(model_outputs[1]["text"], "llama-mock: switch");
-
+    // No model_change to the old sidecar provider was recorded (the positive
+    // WP-1005 proof — one change to llama.cpp/gemma-mock — is gone).
     let file = std::fs::read_to_string(&session_file).unwrap();
     let changes: Vec<Value> = file
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|e| e.get("type").and_then(Value::as_str) == Some("model_change"))
+        .filter(|e| e["provider"].as_str() == Some("llama.cpp"))
         .collect();
-    assert_eq!(changes.len(), 1, "model_change entries: {file}");
-    assert_eq!(changes[0]["provider"], "llama.cpp");
-    assert_eq!(changes[0]["modelId"], "gemma-mock");
+    assert!(
+        changes.is_empty(),
+        "the sidecar must not route to llama.cpp anymore: {file}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
