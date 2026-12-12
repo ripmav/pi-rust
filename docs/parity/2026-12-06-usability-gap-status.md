@@ -1,0 +1,192 @@
+# Usability-gap-audit — Status 2026-12-06 (main @ `534c3ec`)
+
+> Vergleich der [Usability-Gap-Audit vom 2026-12-03](2026-12-03-usability-gap-audit.md)
+> (Abschnitt §2, 19 Lücken) gegen den aktuellen Stand von `main` (`534c3ec`,
+> 2026-12-06 — PR #214…#226 sind drin).
+> **Methode:** zwei read-only Vergleichs-Subagents (pi, qwen3.8-27b) haben die
+> Audit-Aussagen gegen `docs/epics.md` (Epic-E5-Tabelle) und den Quellcode
+> spot-checked (2–4 gezielte Checks pro Lücke, grep/read, kein Build/Test).
+> Dieses File hält **alles offen** fest: die eine partially abgearbeitete und die
+> zehn nicht angefangenen Lücken. Abarbeitete Lücken sind nur in der Übersicht
+> referenziert.
+
+## Übersicht — alle 19 Lücken der Audit
+
+| Gap | Story | Status auf `main` @ `534c3ec` | PR |
+|---|---|---|---|
+| P0-1 First-Run statt silent `fake` | E5S18 | ✅ done | #221 |
+| P0-2 System-Prompt + Kontext-Discovery | E5S1 | ✅ done (Audit-Zeile veraltet, s. Anhang) | #219 |
+| P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | ❌ nicht angefangen | — |
+| P1-1 Tools 4/8 + Tool-Selection | E5S4 | ✅ done | #220 |
+| P1-2 In-Session-Verwaltung + Output | E5S5 | 🟡 **partial** (nur `/compact`-Slice) | #226 |
+| P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
+| P1-4 CLI-Fläche dünn | E5S12 | ❌ nicht angefangen | — |
+| P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ❌ nicht angefangen | — |
+| P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | ❌ nicht angefangen | — |
+| P1-7 RPC 1/33, kein SDK | E5S3 + E5S14 | ❌ nicht angefangen | — |
+| P1-8 Paket-Management + Self-Update | E5S8 | ❌ nicht angefangen (D21-deferred) | — |
+| P2-1 TUI-Advanced-Terminal-Features | E5S10 | ❌ nicht angefangen | — |
+| P2-2 `ext new` braucht Checkout | E5S19 | ❌ nicht angefangen | — |
+| P2-3 Status-Bar: Token/Context | E5S20 | ✅ done | #224 |
+| P2-4 Settings-Surface | E5S21 (Slice) | ✅ done (Slice, Rest by design offen) | #225 |
+| P2-5 Provider wire fidelity | E5S13 | ❌ nicht angefangen | — |
+| P2-6 Classifier + Image-Modelle | E5S11 | ❌ nicht angefangen | — |
+| P2-7 Env-Var-Parität | E5S21 (Slice) | ✅ done (Slice, Rest → E5S12) | #225 |
+| P2-8 `[pi-ext]`-Zeilen vor Alt-Screen | (kein Story) | ✅ done | #217 |
+
+**Zusammen: 8 von 19 Lücken abgearbeitet, 1 partially, 10 nicht angefangen.**
+Alle "done"-Markierungen sind im Code gegen-checked (Evidenz in der
+Audit-Datei/`epics.md`); alle "backlog"-Lücken sind im Code bestätigt nicht
+angebrochen.
+
+---
+
+## Nicht fertig (1)
+
+### P1-2 — In-Session-Session-Management + Session-Output (E5S5) — **partial**
+
+**Fertig (Slice, PR #226):** `/compact [instructions]` im TUI führt die
+bestehende Compaction-Pfad on-demand aus (`compact_on_demand`,
+`src/agent.rs:2071`; `reason`-Feld auf dem `CompactionEntry`; Outcome im
+Transcript inkl. Fehlerbericht `compact: failed — {reason}`); im `/`-Menü wired
+(`src/tui/commands.rs:107`, Dispatch `src/tui/mod.rs:538-549`).
+
+**Offen — die restlichen E5S5-Acceptance-Commands antworten noch
+"not supported in v0"** (Fall-through `src/tui/mod.rs:556`):
+
+| Offener Teil | Status |
+|---|---|
+| `/new` (frische Session im TUI) | nicht angefangen |
+| `/tree` (+ double-Esc, Branch-Navigation) | nicht angefangen |
+| `/fork` / `/clone` (in-session) | nicht angefangen |
+| `/name` (Session umbenennen) | nicht angefangen |
+| `/import` / `/export` (HTML/JSONL) | nicht angefangen |
+| `/share` / `/bug` | nicht angefangen |
+| Session-Stats (`/session` zeigt nur id/model/cwd — keine Token-/Eintrag-Stats) | nicht angefangen |
+| RPC-`compact`-Command (landet mit E5S3) | nicht angefangen |
+| headless `--compact` | nicht angefangen |
+
+(Von den 16 unverbundene Menü-Einträgen — `new, tree, fork, clone, name,
+import, export, share, bug, settings, scoped-models, copy, changelog, login,
+logout, reload` — stehen 9 in der P1-2-Acceptance; die übrigen 7
+(`settings, scoped-models, copy, changelog, login, logout, reload`) sind
+Upstream-Parity ohne eigene Audit-Lücke.)
+
+---
+
+## Nicht angefangen (10) — Code-geprüft
+
+### P0-3 — 24 von 43 Catalog-Provider unerreichbar (E5S6, backlog)
+
+- 19/43 erreichbar (15 Core-Drivers + 4 Provider-Plugins); die anderen 24
+  (`mistral`, `zai`, `xiaomi`, `openai-codex`, `nvidia`, `fireworks`,
+  `opencode`, `qwen-token-plan*` …) → typisierter
+  `not_supported_v0`/unknown-provider-Fehler (`src/provider/mod.rs:525-528`,
+  `1087-1097`).
+- D19 (2026-11-28, Option 1): **alle 43** werden erreichbar (Core-Drivers oder
+  Provider-Plugin-ABI, E4S1).
+- **P0** — harter Blocker für deren Daily-Provider; der einzige offene P0.
+
+### P1-4 — Model/Provider-CLI-Fläche dünn (E5S12, backlog)
+
+Fehlt komplett (verifiziert: `docs/cli-reference.md`, `src/cli.rs`):
+positional prompt / `@file` / piped stdin; `-c/--continue`, `--session`,
+`--session-id`, `--session-dir`, `--no-session`, `-n/--name`; `--api-key`,
+`--models`/`--list-models`, `--thinking`, `--export`;
+`--system-prompt`/`--append-system-prompt`, `-e/-ne`, `--no-mcp`, `--skill`,
+Theme-Flags, `--verbose`, `--offline`; Mode-Auto-Selektion (non-TTY ⇒ print);
+`auth logout/check/print-api-key/print-bearer-token`. Subcommands: nur
+`auth login` + `ext new`.
+
+### P1-5 — MCP-Rest: Management, OAuth, Resources (E5S9, backlog)
+
+Kein `pi mcp` CLI, kein `/mcp` TUI-Manager, keine Resource-Tools
+(`list_mcp_resources`/…), keine OAuth-Server (typed skip), kein `mcp.log`.
+(Der Core-MCP-Client selbst — stdio, Tool-Declaration/Calls — funktioniert;
+Audit §1.1.)
+
+### P1-6 — js/ts-Builtins (codemode/llama/tool-search) fehlen im Release-Default (E5S15–E5S17, backlog)
+
+- Die Rust-only-Sidecar-skip-Regel ist intakt (`src/cli.rs:874-889`):
+  Release-User ohne TS-Extension läuft Node-free **und** ohne
+  codemode/llama/tool-search (Upstream liefert sie immer).
+- D22 (2026-12-03, [ADR 0007](../adr/0007-core-native-builtins.md)): Regel
+  bleibt, die drei Builtins werden core-native portiert —
+  **E5S15** tool-search (Bm25-Ranker), **E5S16** llama-Provider (GGUF +
+  HuggingFace), **E5S17** codemode (eingebettetes QuickJS via `rquickjs`).
+- Kein Port angebrochen (kein `rquickjs`, keine Core-Tool-Implementationen).
+
+### P1-7 — RPC 1/33 Commands, kein Embedding-SDK (E5S3 + E5S14, backlog)
+
+`--mode rpc` akzeptiert nur `prompt`; die anderen 32 Upstream-Commands →
+`Unknown command` (RPC-Loop in `src/cli.rs`). Kein in-process-Rust-SDK
+(`pi-rust` ist bin-only, kein `[lib]`-Target). D20: volle Parity ist
+Produktziel.
+
+### P1-8 — Kein Paket-Management, kein Self-Update (E5S8, backlog — **deferred per D21**)
+
+Keine `pi install/remove/uninstall/list/update/config`-Subcommands. Explizit
+zurückgestellt (D21, 2026-11-28, Option 3) bis Usage-Patterns klar sind —
+bewusst offen, nicht vergessen.
+
+### P2-1 — TUI-Advanced-Terminal-Features (E5S10, backlog)
+
+Kein Mouse (Selection/Scrollrad), kein OSC 52-Clipboard/`/copy`, keine
+Inline-Bilder (kitty/iterm2), keine OSC 8-Hyperlinks, kein External-Editor
+(`$VISUAL`/`$EDITOR`), kein File-Autocomplete, kein `/settings`/`/reload`;
+Scrollback = Up/Down line-by-line (`src/tui/mod.rs:1299-1312`).
+
+### P2-2 — `ext new` (Rust-Extension-Authoring) braucht Source-Checkout (E5S19, backlog)
+
+Path-Dependency auf `pi-ext` + `bail!` intakt (`src/ext_new.rs:54-103`); der
+Release-Tarball liefert keine `pi-ext/`-Quellen (`.github/workflows/release.yml`).
+Installierte Release-Binaries können keine Rust-Extension ohne Clone scaffolden.
+
+### P2-5 — Provider-Wire-Fidelity: compat/retry/cache (E5S13, backlog)
+
+Keine `compat`-Flag-Maschinerie (nur Base-URL-Familie, `src/provider/mod.rs:349`),
+exakt ein automatischer Retry (`mod.rs:553-582`), kein Prompt-Caching/
+`cacheWarming`/Cache-Stats.
+
+### P2-6 — Classifier + Image-Modelle unerreichbar (E5S11, backlog)
+
+Codemode wird mit `models: false` gehostet (`sidecar/bridge.mjs:495`);
+`models.classify()`/`models.generateImages()`/`ctx.modelRegistry` existieren
+nicht (`sidecar/api.mjs:12-26`). (Voraussetzung: P1-6, da codemode auf dem
+Release-Default gar nicht läuft.)
+
+---
+
+## Anhang
+
+### Veraltete Markierungen in der Audit-Datei (2026-12-03-File)
+
+1. **P0-2-Zeile** sagt noch `tracked — E5S1`; `epics.md` + Code (PR #219,
+   `src/prompt.rs`: Preamble, `<tools>`/`<rules>`, `AGENTS.md`/`CLAUDE.md`-Walk,
+   `SYSTEM.md`/`APPEND_SYSTEM.md`, PoC-Placeholder weg) zeigen **done** →
+   Markierung fehlt in der Audit-Datei.
+2. **Zeilenverweise** durch PR #219–#226 verschoben (Aussagen selbst korrekt),
+   z. B.: P1-6 `src/cli.rs:807-821` → `874-889`; P1-7 `src/cli.rs:1833-1874` →
+   ~`1968-2010`; P1-2 Fall-through `src/tui/mod.rs:450` → `556`.
+
+### Bewusst partiell (Slice-Markierungen korrekt, Rest ist Scope anderer Stories)
+
+- **P2-4 (E5S21-Slice):** `sessionDir`/`compaction`/`shellPath`/`hideThinkingBlock`
+  + Unknown-Key-Diagnostic sind da; die ~35 restlichen Upstream-Settings-Fields
+  bleiben by design aus; `retry.*` → E5S13, `--session-dir` (CLI) → E5S12.
+- **P2-7 (E5S21-Slice):** `PI_CODING_AGENT`/`AI_AGENT` + Bash-Tool-
+  `PI_SESSION_*`/`PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL`-Injection
+  (Parent-Strip) sind da; `PI_OFFLINE`/`PI_PACKAGE_DIR`/Telemetry/Terminal-
+  Overrides → E5S12.
+
+### Verwandt, aber nicht in der Audit nummeriert
+
+- **E5S7** (`models.json`-Full-Field-Parity + Wire-APIs jenseits
+  `openai-completions`): ebenfalls noch **backlog** (`epics.md`).
+
+### Methodik-Einschränkungen
+
+- Nur statische Checks (grep/read) auf einem sauberen `main`-Worktree;
+  **kein** Build/Test/Laufzeit-Run (read-only-Vorgabe an die Subagents).
+  PTY/TUI-Verhalten, e2e-Tests und Live-Provider wurden nicht re-verifiziert.
+- Zeilennummern-Stand: `main` @ `534c3ec`.
