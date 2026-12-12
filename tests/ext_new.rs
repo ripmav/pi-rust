@@ -342,11 +342,14 @@ fn scaffold_builds_and_harness_green() {
     );
 }
 
-/// E5S19: the staged INSTALL layout — the binary + the `pi-ext/` sources
-/// + `Cargo.lock` next to it (what the release tarball packs, see
+/// E5S19: the staged INSTALL layout — the binary, the `pi-ext/` sources
+/// and `Cargo.lock` next to it (what the release tarball packs, see
 /// `.github/workflows/release.yml`), and NO checkout inside the layout.
-/// `ext new` run from the staged binary (no `--pi-ext`) resolves pi-ext
-/// from the installed layout (`src/ext_new.rs`), and the scaffolded
+/// `ext new` run from the staged binary (no `--pi-ext`) with cwd OUTSIDE
+/// the prefix — a decoy `pi-ext/` sits in the cwd — must resolve pi-ext
+/// from the installed layout (`src/ext_new.rs`, the current_exe branch):
+/// only that branch can reach the prefix, so a regression there reddens
+/// the path-dep assertion (the decoy wins the cwd walk). The scaffolded
 /// `cargo test` harness passes — Rust extension authoring without cloning
 /// the repo.
 #[test]
@@ -371,15 +374,24 @@ fn scaffold_from_installed_layout_e2e() {
     copy_dir(&pi_ext_path(), &prefix.join("pi-ext"));
     fs::copy(repo_root().join("Cargo.lock"), prefix.join("Cargo.lock")).unwrap();
 
-    // `ext new` from the staged binary, cwd inside the prefix, no
-    // `--pi-ext`: the installed layout must win; the scaffold lands
-    // outside the prefix (a user scaffolds wherever they are).
     let out_dir = d.path().join("out");
     fs::create_dir_all(&out_dir).unwrap();
+    // Decoy in the cwd: a `pi-ext/` right where `ext new` runs. If the
+    // installed-layout branch (current_exe) ever regresses, the cwd-walk
+    // fallback finds THIS instead and the path-dep assertion below goes
+    // red — the installed layout must win over the cwd walk.
+    let decoy = out_dir.join("pi-ext");
+    fs::create_dir_all(&decoy).unwrap();
+    fs::write(decoy.join("Cargo.toml"), "# decoy — must NOT win\n").unwrap();
+
+    // `ext new` from the staged binary, cwd OUTSIDE the prefix, no
+    // `--pi-ext`: only the installed-layout branch can resolve; the
+    // scaffold lands outside the prefix (a user scaffolds wherever they
+    // are).
     let out = Command::new(&staged_bin)
         .args(["ext", "new", "installed-ext", "--dir"])
         .arg(&out_dir)
-        .current_dir(&prefix)
+        .current_dir(&out_dir)
         .output()
         .expect("spawning the staged pi-rust");
     assert!(
@@ -390,8 +402,8 @@ fn scaffold_from_installed_layout_e2e() {
 
     let e = out_dir.join("installed-ext");
     // The path dependency points at the SHIPPED pi-ext sources — not the
-    // checkout (none is in the layout; the cwd walk must not find one
-    // either — the temp dir encloses no checkout).
+    // decoy in the cwd (the installed layout outranks the cwd walk) and
+    // not the checkout (none is in the layout).
     let cargo = fs::read_to_string(e.join("Cargo.toml")).unwrap();
     let dep = cargo
         .lines()
