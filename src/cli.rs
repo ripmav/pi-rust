@@ -1787,6 +1787,9 @@ pub async fn run() -> Result<i32> {
             Some(false)
         ))),
         is_compacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        // WP11/E5S14: the CLI/TUI/RPC surfaces never register in-process
+        // tools — the embedding SDK (src/sdk.rs) is the only population.
+        custom_tools: std::sync::Mutex::new(Vec::new()),
         text_final: Arc::default(),
         json_tx: {
             if matches!(

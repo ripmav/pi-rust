@@ -620,6 +620,20 @@ messages (wire shapes with epoch-ms timestamps, usage/cost,
 instead of mid-turn steering, `images` accepted but unmapped, remaining
 commands pending).
 
+### In-process embedding SDK (E5S14)
+
+Programs embed an agent session **in-process** — no spawned process, no
+RPC: `pi_rust::sdk` (the lib target of the `pi-rust` crate) mirrors the
+upstream `createAgentSession` surface in Rust terms: session create/resume,
+prompt/steer/abort, model + thinking-level selection, in-process tool
+registration (upstream `customTools`), a typed event stream mirroring the
+RPC wire shapes, and session export. The SDK is a thin layer over the same
+core the CLI drives (the RPC transport is unchanged — the SDK is its
+in-process counterpart). Documented in [`docs/sdk.md`](docs/sdk.md) with a
+runnable example that is a real test: `sdk-e2e/tests/sdk_e2e.rs` — an
+external crate driving full sessions in-process without spawning the
+binary (matrix: [`docs/tests/sdk_e2e.md`](docs/tests/sdk_e2e.md)).
+
 ### Scenario format
 
 ```json
@@ -733,7 +747,7 @@ pi-ext/         public Rust extension framework crate (M12, ADR 0003)
 sidecar/        Node sidecar (protocol server, API shim, dialogs, session view, smoke)
 tests/          e2e integration tests (spawn core + sidecar + unmodified extensions)
 tests/fixtures/ test-only fixture extensions (clearly marked; not upstream code)
-docs/           bridge-protocol.md (protocol contract), cli-reference.md (diff-tested CLI reference), rpc.md (the full `--mode rpc` command surface), parity/ (upstream parity audits)
+docs/           bridge-protocol.md (protocol contract), cli-reference.md (diff-tested CLI reference), rpc.md (the full `--mode rpc` command surface), sdk.md (the in-process embedding SDK surface), parity/ (upstream parity audits)
 benches/        baseline.json — perf baseline for the CI bench job (WP-905; the Rust-peer `rust_peer_bridge_events_per_sec` metric is WP-1211)
 odd/tasks/      feature spec + task log per milestone (S#/L# entries)
 upstream/       earendil-works/pi @ 64a15f4 (gitignored reference clone)
