@@ -195,7 +195,7 @@ pub const USAGE: &str = "usage: pi-rust [options] [--] [@files...] [messages...]
   --list-sessions           print the session listing as NDJSON, then exit
   --print-usage             emit a cumulative usage event before the transcript
   -p, --print               print mode: stdout = final assistant text only (same as --mode text)
-  --mode <m>                text|json|rpc — text = --print; json = upstream-shaped event stream; rpc = the upstream NDJSON command protocol on stdin/stdout (no --prompt/--scenario)
+  --mode <m>                text|json|rpc — text = --print; json = upstream-shaped event stream; rpc = the upstream NDJSON command protocol on stdin/stdout, the full 33-command surface (no --prompt/--scenario) — see docs/rpc.md
   --bench                   measure the perf baseline (cold start, idle RSS, bridge throughput), then exit
   --approve, -a             Trust project-local files for this run
   --no-approve, -na         Ignore project-local files for this run
@@ -1776,6 +1776,17 @@ pub async fn run() -> Result<i32> {
         no_context_files,
         tool_selection,
         out_mode: out_mode.unwrap_or(crate::agent::OutputMode::Ndjson),
+        // WP10/E5S3: the runtime queue-mode store + the auto-compaction
+        // switch (seeded from the settings `compaction.enabled`).
+        queue_modes: Arc::new(Mutex::new((
+            "one-at-a-time".to_string(),
+            "one-at-a-time".to_string(),
+        ))),
+        auto_compaction: Arc::new(std::sync::atomic::AtomicBool::new(!matches!(
+            agent_config.compaction.as_ref().and_then(|s| s.enabled),
+            Some(false)
+        ))),
+        is_compacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         text_final: Arc::default(),
         json_tx: {
             if matches!(
@@ -2396,7 +2407,7 @@ pub async fn run() -> Result<i32> {
                 }
             },
             move |instructions: Option<String>| {
-                let _ = compact_tx.send(crate::agent::Item::Compact(instructions));
+                let _ = compact_tx.send(crate::agent::Item::Compact(instructions, None));
             },
             {
                 // E5S5 slice 2: the session lifecycle bundle (upstream
@@ -2633,8 +2644,9 @@ pub async fn run() -> Result<i32> {
 }
 
 /// WP-802: the `--mode rpc` stdin command loop (upstream rpc-mode.ts
-/// surface). `prompt` is the v0 command; responses and session events
-/// share stdout (events through the json writer, responses here).
+/// surface). WP10/E5S3: the FULL upstream command surface (the 33 commands
+/// of rpc-commands.md v1.6.0 — see [`RPC_COMMANDS`]); responses and session
+/// events share stdout (events through the json writer, responses here).
 /// stdin EOF -> 0, SIGTERM (unix) / ctrl+c (windows) -> 143.
 async fn rpc_command_loop(ctx: Arc<crate::agent::Core>) -> i32 {
     use std::sync::atomic::Ordering;
@@ -2643,22 +2655,41 @@ async fn rpc_command_loop(ctx: Arc<crate::agent::Core>) -> i32 {
     let mut lines = BufReader::new(stdin).lines();
     // WP-1008: tokio::signal::unix is not available on windows — the
     // console ctrl+c is the platform equivalent of the SIGTERM kill.
+    // E5S3 bug round: the termination future is created ONCE and pinned
+    // across the whole loop — while an async handler is pending (bash runs
+    // inline with no timeout; compact/clear_queue await the agent loop),
+    // term_fut must stay polled. Otherwise tokio captures the signal and
+    // the process is unkillable (clients must SIGKILL) until the handler
+    // resolves.
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("SIGTERM handler");
+    #[cfg(unix)]
+    let term_fut = sigterm.recv();
+    #[cfg(not(unix))]
+    let term_fut = tokio::signal::ctrl_c();
+    tokio::pin!(term_fut);
     let mut exit_code = 0i32;
     loop {
-        #[cfg(unix)]
-        let term_fut = sigterm.recv();
-        #[cfg(not(unix))]
-        let term_fut = tokio::signal::ctrl_c();
         tokio::select! {
-            _ = term_fut => {
+            _ = &mut term_fut => {
                 exit_code = 143;
                 break;
             }
             line = lines.next_line() => match line {
-                Ok(Some(l)) => handle_rpc_line(&ctx, &l),
+                Ok(Some(l)) => {
+                    // The handler runs with term_fut still live: a hanging
+                    // command must not pin the process against SIGTERM /
+                    // ctrl+c. The termination wins and the pending handler
+                    // is abandoned (no response for it is sent).
+                    tokio::select! {
+                        _ = &mut term_fut => {
+                            exit_code = 143;
+                            break;
+                        }
+                        _ = handle_rpc_line(&ctx, &l) => {}
+                    }
+                }
                 Ok(None) => break, // EOF: the client closed stdin
                 Err(_) => break,
             },
@@ -2682,7 +2713,167 @@ fn bench_rss_mb() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
+/// WP10/E5S3: the binding command list — every command documented in the
+/// pinned `upstream/packages/coding-agent/docs/rpc-commands.md` (v1.6.0),
+/// in doc order. The e2e drives this full list; no entry may answer
+/// `Unknown command`. (The pi-rust-only additions — `export_jsonl`,
+/// `import_session`, `share_session`, `bug_report` — are handled below but
+/// are not upstream commands.) Test fixture: the wire-level guarantee (no
+/// `Unknown command` for any entry) is the e2e in tests/rpc.rs, which
+/// carries its own copy of the list.
+#[cfg(test)]
+const RPC_COMMANDS: [&str; 33] = [
+    "prompt",
+    "steer",
+    "follow_up",
+    "abort",
+    "clear_queue",
+    "new_session",
+    "get_state",
+    "get_messages",
+    "set_model",
+    "cycle_model",
+    "get_available_models",
+    "set_thinking_level",
+    "cycle_thinking_level",
+    "get_available_thinking_levels",
+    "set_steering_mode",
+    "set_follow_up_mode",
+    "compact",
+    "set_auto_compaction",
+    "set_auto_retry",
+    "abort_retry",
+    "bash",
+    "abort_bash",
+    "get_session_stats",
+    "export_html",
+    "switch_session",
+    "fork",
+    "clone",
+    "get_fork_messages",
+    "get_entries",
+    "get_tree",
+    "get_last_assistant_text",
+    "set_session_name",
+    "get_commands",
+];
+
+/// WP10/E5S3: the upstream `EXTENDED_THINKING_LEVELS` order (pi-ai
+/// models.ts) — the clamp/cycle base.
+const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The active model as (provider, id) — both None only before a model is
+/// selected (v0 always starts with one).
+fn rpc_active_model(ctx: &crate::agent::Core) -> (Option<String>, Option<String>) {
+    let m = ctx.model.lock().unwrap().0.clone();
+    (
+        m.get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        m.get("id").and_then(Value::as_str).map(str::to_string),
+    )
+}
+
+/// The active thinking level as displayed (`off` when never set — the
+/// driver sends nothing at None, so "off" is the effective level).
+fn rpc_active_thinking_level(ctx: &crate::agent::Core) -> String {
+    ctx.model
+        .lock()
+        .unwrap()
+        .1
+        .clone()
+        .unwrap_or_else(|| "off".to_string())
+}
+
+/// WP10/E5S3: the full Model object for a provider/id — the registry
+/// definition (camelCase serde, the upstream Model object shape) when the
+/// model is catalogued; else the minimal `{id, provider}` (extension-
+/// registered models have no catalog entry — documented v0 limit).
+fn rpc_model_json(ctx: &crate::agent::Core, provider: &str, model_id: &str) -> Value {
+    match ctx.registry().resolve(provider, model_id) {
+        Some(m) => serde_json::to_value(m).unwrap_or(Value::Null),
+        None => json!({"id": model_id, "provider": provider}),
+    }
+}
+
+/// WP10/E5S3: the active model's thinking levels — the port of upstream
+/// `getSupportedThinkingLevels` (pi-ai models.ts): no resolvable model →
+/// the full option list; `!reasoning` → `["off"]`; a reasoning model
+/// exposes the five base levels, plus `xhigh`/`max` only when
+/// `thinkingLevelMap` maps them (an explicit `null` excludes any level).
+fn rpc_thinking_levels(ctx: &crate::agent::Core) -> Vec<String> {
+    let full = || {
+        THINKING_LEVELS
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+    };
+    let (p, id) = rpc_active_model(ctx);
+    let Some(m) = p.zip(id).and_then(|(p, i)| ctx.registry().resolve(&p, &i)) else {
+        return full();
+    };
+    if !m.reasoning {
+        return vec!["off".to_string()];
+    }
+    let map = m.thinking_level_map.as_ref();
+    THINKING_LEVELS
+        .iter()
+        .copied()
+        .filter(|l| match map.and_then(|map| map.get(*l)) {
+            Some(v) if v.is_null() => false,
+            None => !matches!(*l, "xhigh" | "max"),
+            Some(_) => true,
+        })
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// WP10/E5S3: the port of upstream `clampThinkingLevel` (pi-ai models.ts)
+/// — `setThinkingLevel` clamps to the model's levels instead of failing:
+/// the first available level at/above the request, else at/below, else the
+/// first available.
+fn rpc_clamp_thinking_level(level: &str, available: &[String]) -> String {
+    let first = || {
+        available
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "off".to_string())
+    };
+    if let Some(i) = available.iter().position(|l| l == level) {
+        return available[i].clone();
+    }
+    let Some(req) = THINKING_LEVELS.iter().copied().position(|l| l == level) else {
+        return first();
+    };
+    for cand in THINKING_LEVELS[req..].iter().copied() {
+        if let Some(i) = available.iter().position(|l| *l == cand) {
+            return available[i].clone();
+        }
+    }
+    for cand in THINKING_LEVELS[..req].iter().copied().rev() {
+        if let Some(i) = available.iter().position(|l| *l == cand) {
+            return available[i].clone();
+        }
+    }
+    first()
+}
+
+/// WP10/E5S3: the `get_commands` sourceInfo scope — a resource under the
+/// cwd is project-scoped, else user-scoped (best-effort: the bridge
+/// command registry carries no path/scope — upstream `SourceInfo` fields
+/// the v0 discovery does not track).
+fn rpc_source_scope(path: &std::path::Path, cwd: &std::path::Path) -> &'static str {
+    if path.starts_with(cwd) {
+        "project"
+    } else {
+        "user"
+    }
+}
+
+/// WP10/E5S3: async — `compact` and `clear_queue` queue their work through
+/// the agent loop and await the outcome (the loop is the single command
+/// processor; the run itself proceeds on the agent task).
+async fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
     use std::sync::atomic::Ordering;
     let v: Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
@@ -2928,6 +3119,465 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                 }
                 Err(e) => respond(false, None, Some(e)),
             }
+        }
+        // WP10/E5S3: the extension-UI response line — upstream consumes it
+        // silently (it resolves a pending extension_ui_request). pi-rust RPC
+        // never emits those requests (core-ext dialogs are answered with the
+        // upstream defaults in-process), so there is nothing to resolve —
+        // accept-and-ignore keeps a client's stray responses from erroring.
+        "extension_ui_response" => {}
+        // WP10/E5S3: steering/queue commands. v0 deviation (documented): no
+        // mid-turn steering — the message queues as the NEXT sequential run
+        // (the same queue `prompt` uses while busy); the disposition is
+        // always "queued" (no input handler consumes it in v0).
+        "steer" | "follow_up" => {
+            let message = v
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if v.get("images").is_some() {
+                crate::corelog::line("[core] rpc: `images` is accepted but unmapped in v0");
+            }
+            // E5S3 bug round (never a silent success): the agent loop
+            // `take()`s its ctx.done oneshot exactly once, on exit — None
+            // means the loop is dead (a prior run failed), and a "queued"
+            // answer would drop the message. Same liveness gate as
+            // clear_queue/compact; the loop dying between the check and the
+            // send answers as the honest tail (as for `prompt`).
+            if ctx.done.lock().unwrap().is_none() {
+                respond(false, None, Some("Agent is not running".to_string()));
+            } else {
+                // Upstream order (as for `prompt`): the response lands
+                // before the queue send.
+                respond(true, Some(json!({"disposition":"queued"})), None);
+                if ctx.msg_tx.send(crate::agent::Item::User(crate::agent::QueuedUser {
+                    text: message,
+                    source: "rpc",
+                    steps: Vec::new(),
+                    images: Vec::new(),
+                    compact_summary: crate::model::DEFAULT_COMPACT_SUMMARY.to_string(),
+                    custom_trigger: None,
+                }))
+                .is_err()
+                {
+                    respond(false, None, Some("Agent is not running".to_string()));
+                }
+            }
+        }
+        // v0 has no abort primitive (the run loop is not cancellable):
+        // aborting an IDLE session is the upstream no-op; aborting a running
+        // one is the honest typed error, never a silent "started aborting".
+        "abort" => {
+            use std::sync::atomic::Ordering;
+            if ctx.run_active.load(Ordering::SeqCst) {
+                respond(
+                    false,
+                    None,
+                    Some("abort is not supported while a turn is in progress (v0: no abort primitive)".to_string()),
+                );
+            } else {
+                respond(true, None, None)
+            }
+        }
+        // The agent loop owns the queue (single consumer): the ClearQueue
+        // item travels the same channel, so everything queued BEFORE it is
+        // drained and its texts returned; everything queued after survives.
+        // v0 deviation (documented): no steering/follow-up distinction —
+        // every queued message answers under `followUp` — and while a run
+        // is in flight the response waits for the run to settle (that is
+        // when the queue is actually cleared).
+        "clear_queue" => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if ctx.done.lock().unwrap().is_none() || ctx.msg_tx.send(crate::agent::Item::ClearQueue(tx)).is_err() {
+                respond(false, None, Some("Agent is not running".to_string()));
+            } else {
+                match rx.await {
+                    Ok(texts) => respond(true, Some(json!({"steering": [], "followUp": texts})), None),
+                    Err(_) => respond(false, None, Some("Agent is not running".to_string())),
+                }
+            }
+        }
+        // WP10/E5S3: the RpcSessionState shape (rpc-types.ts). v0 field
+        // simplifications (documented): pendingMessageCount is always 0
+        // (the queue is not introspectable outside `clear_queue`);
+        // sessionFile is omitted for in-memory sessions; the model is the
+        // registry definition when catalogued, else {id, provider}.
+        "get_state" => {
+            use std::sync::atomic::Ordering;
+            let (steering_mode, follow_up_mode) = {
+                let m = ctx.queue_modes.lock().unwrap();
+                (m.0.clone(), m.1.clone())
+            };
+            let mut data = json!({
+                "thinkingLevel": rpc_active_thinking_level(ctx),
+                "isStreaming": ctx.run_active.load(Ordering::SeqCst),
+                "isCompacting": ctx.is_compacting.load(Ordering::SeqCst),
+                "steeringMode": steering_mode,
+                "followUpMode": follow_up_mode,
+                "sessionId": ctx.session.id(),
+                "autoCompactionEnabled": ctx.auto_compaction.load(Ordering::SeqCst),
+                "messageCount": ctx.session.transcript().len(),
+                "pendingMessageCount": 0,
+            });
+            if !ctx.session.is_in_memory() {
+                data["sessionFile"] = json!(ctx.session.path().to_string_lossy());
+            }
+            if let Some(name) = ctx.session.name() {
+                data["sessionName"] = json!(name);
+            }
+            let (p, id) = rpc_active_model(ctx);
+            if let (Some(p), Some(i)) = (p, id) {
+                data["model"] = rpc_model_json(ctx, &p, &i);
+            }
+            respond(true, Some(data), None)
+        }
+        "get_messages" => respond(true, Some(json!({"messages": ctx.session.transcript()})), None),
+        // The thin wrapper over set_model_apply (the same cascade the
+        // sidecar/core-ext paths run); the registry-miss error is rewritten
+        // to the upstream typed-error text.
+        "set_model" => {
+            let (provider, model_id) = match (
+                v.get("provider").and_then(Value::as_str),
+                v.get("modelId").and_then(Value::as_str),
+            ) {
+                (Some(p), Some(m)) => (p.to_string(), m.to_string()),
+                _ => {
+                    respond(false, None, Some("set_model requires provider and modelId".to_string()));
+                    return;
+                }
+            };
+            match crate::agent::set_model_apply(ctx, &provider, &model_id) {
+                Ok(()) => respond(true, Some(rpc_model_json(ctx, &provider, &model_id)), None),
+                Err(e) => {
+                    let e = if e.starts_with("unknown model") {
+                        format!("Model not found: {provider}/{model_id}")
+                    } else {
+                        e
+                    };
+                    respond(false, None, Some(e))
+                }
+            }
+        }
+        // Cycle the registry order (provider/id key order, as
+        // `get_available_models` lists it). v0 has no scoped models →
+        // isScoped is always false. A one-model registry answers `null`
+        // data, as upstream.
+        "cycle_model" => {
+            let models: Vec<(String, String)> = ctx
+                .registry()
+                .all_models()
+                .map(|m| (m.provider.clone(), m.id.clone()))
+                .collect();
+            if models.len() <= 1 {
+                respond(true, Some(Value::Null), None);
+                return;
+            }
+            let (cp, ci) = rpc_active_model(ctx);
+            let next_idx = match cp.zip(ci) {
+                Some((p, i)) => models
+                    .iter()
+                    .position(|(mp, mi)| *mp == p && *mi == i)
+                    // E5S3 bug round: an extension-registered model is not
+                    // in the registry — upstream's `getNextCycleIndex(-1,
+                    // len, "forward")` returns 0: cycle onto the first
+                    // (the old null answer contradicted upstream and this
+                    // comment).
+                    .map_or(0, |idx| (idx + 1) % models.len()),
+                None => 0,
+            };
+            let (np, ni) = &models[next_idx];
+            match crate::agent::set_model_apply(ctx, np, ni) {
+                Ok(()) => respond(
+                    true,
+                    Some(json!({
+                        "model": rpc_model_json(ctx, np, ni),
+                        "thinkingLevel": rpc_active_thinking_level(ctx),
+                        "isScoped": false,
+                    })),
+                    None,
+                ),
+                Err(e) => respond(false, None, Some(e)),
+            }
+        }
+        "get_available_models" => {
+            let models: Vec<Value> = ctx
+                .registry()
+                .all_models()
+                .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+                .collect();
+            respond(true, Some(json!({"models": models})), None)
+        }
+        // Upstream `setThinkingLevel` clamps to the model's levels instead
+        // of failing — the same clamp runs here (rpc_clamp_thinking_level),
+        // then the existing setter cascade (driver + session + fan-out).
+        "set_thinking_level" => match v.get("level").and_then(Value::as_str) {
+            Some(level) => {
+                let available = rpc_thinking_levels(ctx);
+                let effective = rpc_clamp_thinking_level(level, &available);
+                crate::agent::set_thinking_level_apply(ctx, Some(&effective));
+                respond(true, None, None)
+            }
+            None => respond(false, None, Some("set_thinking_level requires a level".to_string())),
+        },
+        // null data when the model does not support thinking (upstream:
+        // `cycleThinkingLevel()` returns undefined → `data: null`).
+        "cycle_thinking_level" => {
+            let (p, id) = rpc_active_model(ctx);
+            let reasoning = p
+                .zip(id)
+                .and_then(|(p, i)| ctx.registry().resolve(&p, &i))
+                .map(|m| m.reasoning)
+                .unwrap_or(true);
+            if !reasoning {
+                respond(true, Some(Value::Null), None);
+                return;
+            }
+            let available = rpc_thinking_levels(ctx);
+            let current = rpc_active_thinking_level(ctx);
+            let next_idx = available
+                .iter()
+                .position(|l| *l == current)
+                .map(|i| (i + 1) % available.len())
+                .unwrap_or(0);
+            let next = available[next_idx].clone();
+            crate::agent::set_thinking_level_apply(ctx, Some(&next));
+            respond(true, Some(json!({"level": next})), None)
+        }
+        "get_available_thinking_levels" => {
+            respond(true, Some(json!({"levels": rpc_thinking_levels(ctx)})), None)
+        }
+        // The modes are stored + reported by get_state; v0 delivers queued
+        // input sequentially (no mid-turn steering), so the modes do not
+        // change delivery yet (documented deviation).
+        "set_steering_mode" | "set_follow_up_mode" => {
+            let valid = ["all", "one-at-a-time"];
+            match v.get("mode").and_then(Value::as_str) {
+                Some(mode) if valid.contains(&mode) => {
+                    let mut m = ctx.queue_modes.lock().unwrap();
+                    if command == "set_steering_mode" {
+                        m.0 = mode.to_string();
+                    } else {
+                        m.1 = mode.to_string();
+                    }
+                    respond(true, None, None)
+                }
+                Some(other) => respond(
+                    false,
+                    None,
+                    Some(format!("Invalid mode: {other} (expected 'all' or 'one-at-a-time')")),
+                ),
+                None => respond(false, None, Some("mode is required".to_string())),
+            }
+        }
+        // The compact run queues through the agent loop (serialized with
+        // any in-flight run — the same channel the TUI /compact uses) and
+        // the reply carries the upstream CompactionResult (or the upstream
+        // typed error: "Nothing to compact (session too small)" /
+        // "Already compacted" / the run failure).
+        "compact" => {
+            let instructions = v
+                .get("customInstructions")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if ctx.done.lock().unwrap().is_none()
+                || ctx
+                    .msg_tx
+                    .send(crate::agent::Item::Compact(instructions, Some(tx)))
+                    .is_err()
+            {
+                respond(false, None, Some("Agent is not running".to_string()));
+            } else {
+                match rx.await {
+                    Ok(Ok(result)) => respond(true, Some(result), None),
+                    Ok(Err(e)) => respond(false, None, Some(e)),
+                    Err(_) => respond(false, None, Some("Agent is not running".to_string())),
+                }
+            }
+        }
+        // The runtime switch (Core.auto_compaction) — `compaction_settings`
+        // reads it, so the next run's auto-compaction trigger honors it;
+        // get_state reports it.
+        "set_auto_compaction" => match v.get("enabled").and_then(Value::as_bool) {
+            Some(enabled) => {
+                use std::sync::atomic::Ordering;
+                ctx.auto_compaction.store(enabled, Ordering::SeqCst);
+                respond(true, None, None)
+            }
+            None => respond(
+                false,
+                None,
+                Some("set_auto_compaction requires a boolean enabled".to_string()),
+            ),
+        },
+        // v0 has NO agent-level auto-retry (the provider HTTP layer has a
+        // fixed 2-attempt retry that is not toggleable or observable) — a
+        // stored flag would be a silent no-op, so these answer the typed
+        // error instead (documented in the PR body).
+        "set_auto_retry" => respond(
+            false,
+            None,
+            Some("set_auto_retry: auto-retry is not supported in v0 (no agent-level retry — provider HTTP retries are fixed)".to_string()),
+        ),
+        "abort_retry" => respond(
+            false,
+            None,
+            Some("abort_retry: no retry is in progress in v0 (no agent-level retry)".to_string()),
+        ),
+        // The bash tool run through the existing executor (session env
+        // included), mapped to the upstream BashResult shape. v0 gaps
+        // (documented): no BashExecutionMessage — the output is returned to
+        // the client but does NOT enter the next prompt's model context
+        // (`excludeFromContext` is accepted but moot), and the output is not
+        // streamed as bash_execution_update events (the response carries the
+        // final result).
+        "bash" => match v.get("command").and_then(Value::as_str) {
+            Some(cmd) => {
+                if v.get("excludeFromContext").is_some() {
+                    crate::corelog::line(
+                        "[core] rpc: `bash.excludeFromContext` is accepted but moot in v0 (no context injection)",
+                    );
+                }
+                let res =
+                    crate::tools::execute_env("bash", &json!({"command": cmd}), &crate::agent::bash_env(ctx))
+                        .await;
+                let details = &res.details;
+                match details.get("exit_code") {
+                    Some(code) if code.is_number() => {
+                        let text = details
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| {
+                                res.content.as_array().and_then(|a| a.first()).and_then(|b| {
+                                    b.get("text").and_then(Value::as_str).map(str::to_string)
+                                })
+                            })
+                            .unwrap_or_default();
+                        let mut data = json!({
+                            "output": text,
+                            "exitCode": code,
+                            "cancelled": false,
+                            "truncated": details.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+                        });
+                        if let Some(p) = details.get("fullOutputPath") {
+                            data["fullOutputPath"] = p.clone();
+                        }
+                        respond(true, Some(data), None)
+                    }
+                    _ => {
+                        // Spawn failure / timeout: the executor's error text
+                        // as the typed error (no exit code to report).
+                        let text = res
+                            .content
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|b| b.get("text").and_then(Value::as_str))
+                            .unwrap_or("bash failed")
+                            .to_string();
+                        respond(false, None, Some(text))
+                    }
+                }
+            }
+            None => respond(false, None, Some("bash requires a command".to_string())),
+        },
+        // v0 runs bash INLINE (the command loop is blocked while it runs),
+        // so an abort_bash line can only arrive when no bash is running —
+        // the upstream idle no-op (documented limitation: a long-running
+        // bash cannot be interrupted by a later command).
+        "abort_bash" => respond(true, None, None),
+        // Load a different session file and swap onto it (the WP-609
+        // resume seam; blocked while a run is in flight — v0 has no abort
+        // primitive). v0: the extension `session_before_switch` cancellation
+        // event is not wired — cancelled is always false (as for the other
+        // session commands).
+        "switch_session" => match v.get("sessionPath").and_then(Value::as_str) {
+            Some(p) => match crate::agent::session_switch_apply(ctx, p) {
+                Ok(id) => {
+                    crate::corelog::line(&format!("[core] rpc: switched to session {id}"));
+                    respond(true, Some(json!({"cancelled": false})), None)
+                }
+                Err(e) => respond(false, None, Some(e)),
+            },
+            None => respond(false, None, Some("switch_session requires a sessionPath".to_string())),
+        },
+        // The append-order entries (pre-compaction history + abandoned
+        // branches included) + the current leaf; the `since` cursor is the
+        // entry id — an unknown id is the upstream typed error.
+        "get_entries" => {
+            let mut entries = ctx.session.entries();
+            if let Some(since) = v.get("since").and_then(Value::as_str) {
+                match entries
+                    .iter()
+                    .position(|e| e.get("id").and_then(Value::as_str) == Some(since))
+                {
+                    Some(i) => entries = entries[i + 1..].to_vec(),
+                    None => {
+                        respond(false, None, Some(format!("Entry not found: {since}")));
+                        return;
+                    }
+                }
+            }
+            respond(
+                true,
+                Some(json!({"entries": entries, "leafId": ctx.session.leaf_id()})),
+                None,
+            )
+        }
+        // The last assistant message WITH text (an aborted/tool-only turn
+        // is skipped); null when none exists. v0 simplification
+        // (documented): a normally-ended empty-text assistant message is
+        // not kept as an empty "" reply (upstream's stopReason rule).
+        "get_last_assistant_text" => {
+            let text = ctx
+                .session
+                .transcript()
+                .iter()
+                .rev()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+                .find_map(|m| {
+                    let t = crate::session::extract_text(m);
+                    (!t.is_empty()).then_some(t)
+                });
+            respond(true, Some(json!({"text": text})), None)
+        }
+        // Extension commands (the bridge registry: core extensions first,
+        // then peers), prompt templates (discovered on demand — the
+        // --prompt-template/--no-prompt-templates CLI flags are not part of
+        // the RPC surface), and skills (`skill:` prefix). sourceInfo is
+        // best-effort: the bridge command registry carries no path/scope.
+        "get_commands" => {
+            let mut commands = Vec::new();
+            for (name, description) in ctx.rt.commands() {
+                commands.push(json!({
+                    "name": name,
+                    "description": description,
+                    "source": "extension",
+                    "sourceInfo": {"path": Value::Null, "source": "local", "scope": "user", "origin": "top-level"},
+                }));
+            }
+            let cwd = std::path::PathBuf::from(ctx.session.cwd.lock().unwrap().clone());
+            for t in crate::templates::discover_with(&ctx.agent_dir, &cwd, ctx.project_trusted, false, &[]) {
+                commands.push(json!({
+                    "name": t.name,
+                    "description": Value::Null,
+                    "source": "prompt",
+                    "sourceInfo": {"path": t.path.to_string_lossy(), "source": "local",
+                        "scope": rpc_source_scope(&t.path, &cwd), "origin": "top-level"},
+                }));
+            }
+            for s in ctx.skills.iter() {
+                commands.push(json!({
+                    "name": format!("skill:{}", s.name),
+                    "description": s.description,
+                    "source": "skill",
+                    "sourceInfo": {"path": s.file_path.to_string_lossy(), "source": "local",
+                        "scope": rpc_source_scope(&s.file_path, &cwd), "origin": "top-level",
+                        "baseDir": s.base_dir.to_string_lossy()},
+                }));
+            }
+            respond(true, Some(json!({"commands": commands})), None)
         }
         _ => respond(false, None, Some(format!("Unknown command: {command}"))),
     }
@@ -3725,5 +4375,78 @@ mod ext_flag_tests {
             err.contains("must be handled by the main parse loop"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod e5s3_rpc_surface_tests {
+    use super::*;
+
+    /// WP10/E5S3: the binding list — the 33 commands of the pinned
+    /// upstream rpc-commands.md (v1.6.0): count + uniqueness + the doc
+    /// order anchors. The wire-level guarantee (no `Unknown command` for
+    /// any of them) is the e2e in tests/rpc.rs.
+    #[test]
+    fn rpc_commands_is_the_full_upstream_list() {
+        assert_eq!(RPC_COMMANDS.len(), 33);
+        let mut seen: std::collections::HashSet<&str> = Default::default();
+        for c in RPC_COMMANDS {
+            assert!(seen.insert(c), "duplicate command {c}");
+        }
+        // Doc-order anchors (first of each upstream section).
+        assert_eq!(RPC_COMMANDS[0], "prompt");
+        assert_eq!(RPC_COMMANDS[6], "get_state");
+        assert_eq!(RPC_COMMANDS[8], "set_model");
+        assert_eq!(RPC_COMMANDS[11], "set_thinking_level");
+        assert_eq!(RPC_COMMANDS[14], "set_steering_mode");
+        assert_eq!(RPC_COMMANDS[16], "compact");
+        assert_eq!(RPC_COMMANDS[18], "set_auto_retry");
+        assert_eq!(RPC_COMMANDS[20], "bash");
+        assert_eq!(RPC_COMMANDS[22], "get_session_stats");
+        assert_eq!(RPC_COMMANDS[24], "switch_session");
+        assert_eq!(RPC_COMMANDS[28], "get_entries");
+        assert_eq!(RPC_COMMANDS[32], "get_commands");
+        for c in [
+            "steer",
+            "follow_up",
+            "abort",
+            "clear_queue",
+            "get_messages",
+            "cycle_model",
+            "get_available_models",
+            "cycle_thinking_level",
+            "get_available_thinking_levels",
+            "set_follow_up_mode",
+            "set_auto_compaction",
+            "abort_retry",
+            "abort_bash",
+            "export_html",
+            "fork",
+            "clone",
+            "get_fork_messages",
+            "get_tree",
+            "get_last_assistant_text",
+            "set_session_name",
+            "new_session",
+        ] {
+            assert!(RPC_COMMANDS.contains(&c), "missing {c}");
+        }
+    }
+
+    /// WP10/E5S3: the thinking-level port of upstream
+    /// `getSupportedThinkingLevels` + `clampThinkingLevel` (pi-ai
+    /// models.ts): !reasoning -> ["off"]; the base five for a reasoning
+    /// model; xhigh/max only via the map; an explicit null excludes;
+    /// clamping walks up, then down, then the first available.
+    #[test]
+    fn thinking_level_port_matches_upstream_rules() {
+        // Clamp: exact hit, walk-up, walk-down, unknown -> first.
+        let avail = vec!["off".to_string(), "low".to_string(), "high".to_string()];
+        assert_eq!(rpc_clamp_thinking_level("low", &avail), "low");
+        assert_eq!(rpc_clamp_thinking_level("medium", &avail), "high"); // up from medium
+        assert_eq!(rpc_clamp_thinking_level("minimal", &avail), "low"); // down from minimal
+        assert_eq!(rpc_clamp_thinking_level("max", &avail), "high"); // above all -> walk down
+        assert_eq!(rpc_clamp_thinking_level("nonsense", &avail), "off");
+        assert_eq!(rpc_clamp_thinking_level("high", &[]), "off");
     }
 }
