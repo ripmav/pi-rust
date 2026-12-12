@@ -1766,6 +1766,7 @@ pub async fn run() -> Result<i32> {
         // `~`-expanded) for the bash tool.
         compaction_settings: agent_config.compaction.clone(),
         shell_path: crate::config::expand_tilde(agent_config.shell_path.as_deref()),
+        codemode_settings: agent_config.codemode.clone(),
         active_tools: Mutex::new(None),
         // E5S12 slice B: the CLI prompt/context overrides (run_prompt_parts
         // resolves them per run — the same seam as the SYSTEM.md discovery
@@ -1808,7 +1809,11 @@ pub async fn run() -> Result<i32> {
                 None
             }
         },
+        self_weak: std::sync::OnceLock::new(),
     });
+    // E5S17 bug round 2: the codemode nested-call deadline race spawns its
+    // dispatch task — the task upgrades this self-reference (see Core::self_weak).
+    let _ = ctx.self_weak.set(Arc::downgrade(&ctx));
     // WP-610: the json stream opens with the session header (upstream parity).
     if ctx.out_mode == crate::agent::OutputMode::Json {
         if let Some(h) = session.header() {

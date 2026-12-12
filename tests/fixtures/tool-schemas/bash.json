@@ -16,5 +16,33 @@
         "description": "Timeout in seconds (optional, no default timeout)"
       }
     }
+  },
+  "outputSchema": {
+    "type": "object",
+    "required": [
+      "output",
+      "truncated",
+      "exit_code",
+      "wall_time_seconds"
+    ],
+    "properties": {
+      "output": {
+        "type": "string",
+        "description": "Combined stdout and stderr, possibly truncated"
+      },
+      "truncated": {
+        "type": "boolean"
+      },
+      "full_output_path": {
+        "type": "string",
+        "description": "Full output, when truncated"
+      },
+      "exit_code": {
+        "type": "number"
+      },
+      "wall_time_seconds": {
+        "type": "number"
+      }
+    }
   }
 }

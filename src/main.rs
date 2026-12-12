@@ -5,6 +5,7 @@ mod auth_login;
 mod bridge;
 mod cli;
 mod client;
+mod codemode;
 mod config;
 mod coreext;
 mod corelog;

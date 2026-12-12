@@ -45,6 +45,11 @@ pub struct Model {
     #[serde(default)]
     #[serde(rename = "thinkingLevelMap")]
     pub thinking_level_map: Option<serde_json::Value>,
+    /// Upstream `Model.type` ("chat"/"image"/"classifier") — E5S17: the
+    /// codemode `models.*` catalog access filters on it. Absent in older
+    /// catalogs and in models.json extras (default None).
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub model_type: Option<String>,
 }
 
 /// Resolution key: `provider/modelId`.

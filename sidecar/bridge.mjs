@@ -384,114 +384,11 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		}
 	}
 
-	// ---- WP-702: the built-in extensions' shared `pi` surface (upstream
-	// extensions/mcp/index.ts uses exactly: on, registerTool, registerCommand,
-	// registerToolRenderer, getMcpServers, getAllTools, getActiveTools,
-	// setActiveTools). E3S5: the mcp extension is gone; E5S15: tool-search is
-	// core-native; E5S16: llama is core-native (src/provider/llama.rs) — the
-	// remaining built-in (codemode) runs on this surface. Writes go into an
-	// Extension-shaped object;
-	// actions delegate to the shared runtime (the same one user
-	// extensions use).
-	function createBuiltinMcpApi(extension, runtime) {
-		return {
-			on: (event, handler) => {
-				const list = extension.handlers.get(event) ?? [];
-				const wrapped = (...args) => handler(...args);
-				list.push(wrapped);
-				extension.handlers.set(event, list);
-				return () => {
-					const handlers = extension.handlers.get(event);
-					if (!handlers) return;
-					const i = handlers.indexOf(wrapped);
-					if (i !== -1) handlers.splice(i, 1);
-					if (handlers.length === 0) extension.handlers.delete(event);
-				};
-			},
-			registerTool: (tool) => {
-				if (typeof tool.parameters !== "object" || tool.parameters === null || Array.isArray(tool.parameters)) {
-					throw new Error(`Tool "${tool.name}" registered by extension "${extension.path}" must define an object parameter schema.`);
-				}
-				extension.tools.set(tool.name, { definition: tool, sourceInfo: extension.sourceInfo });
-				runtime.refreshTools();
-			},
-			registerCommand: (name, options) => {
-				extension.commands.set(name, { name, sourceInfo: extension.sourceInfo, ...options });
-			},
-			// TUI-only: accepted, ignored (bridge precedent).
-			registerToolRenderer: (resolver) => {
-				extension.toolRenderers ??= [];
-				extension.toolRenderers.push(resolver);
-			},
-			getMcpServers: () => runtime.mcpServers.list(),
-			getAllTools: () => runtime.getAllTools(),
-			getActiveTools: () => runtime.getActiveTools(),
-			setActiveTools: (names) => runtime.setActiveTools(names),
-			// WP-1004: the codemode factory needs the pi surface bound by
-			// bindCore (runner.ts:431/437) — it is loaded after bindCore.
-			appendEntry: (entry) => runtime.appendEntry(entry),
-			getSettings: () => runtime.getSettings(),
-			// WP-1005: a user extension calling pi.registerProvider(providerObject)
-			// — same loader dispatch as user extensions (string = legacy config
-			// form, object = native form).
-			registerProvider: (name, config) => {
-				if (typeof name === "string" && config && typeof config === "object") {
-					state.providers.set(name, config);
-					emitProvidersChanged();
-				} else if (name && typeof name === "object") {
-					captureNativeProvider(name);
-				} else {
-					log(`registerProvider on ${extension.path}: unsupported form, ignored`);
-				}
-			},
-		};
-	}
-
-	// Host a BUILT-IN extension on the shared runtime. Upstream main.ts
-	// injects the factories via extensionFactories; the dist bundle does not
-	// export loadExtensionFromFactory, so a factory runs against the minimal
-	// API above. The original loader stays untouched for user extensions.
-	// E3S5: the built-in MCP extension is REMOVED (the core is the single
-	// source of truth for MCP — D13). E5S15: the built-in tool-search is
-	// REMOVED (the core hosts it natively — src/tool_search.rs). E5S16: the
-	// built-in llama is REMOVED too (the core hosts the llama provider
-	// natively — src/provider/llama.rs). The remaining built-in (codemode)
-	// is js/ts and stays until E5S17.
-	function createBuiltinExtension(name) {
-		return {
-			path: `builtin:${name}`,
-			resolvedPath: `builtin:${name}`,
-			// Upstream builtin:<name> path convention (core/source-info.ts).
-			sourceInfo: ca.createSyntheticSourceInfo(`builtin:${name}`, { source: "builtin" }),
-			handlers: new Map(),
-			tools: new Map(),
-			messageRenderers: new Map(),
-			entryRenderers: new Map(),
-			commands: new Map(),
-			flags: new Map(),
-			shortcuts: new Map(),
-		};
-	}
-
 	// WP-1003/E5S15: the built-in tool-search hosting is REMOVED — the core
 	// hosts `tool_search` natively (src/tool_search.rs: the BM25 ranker over
 	// the core's MCP tools, declared while searchable tools exist, the
 	// matches loaded through the host's loaded set). The sidecar no longer
 	// registers the tool (smoke pins the negative).
-
-	// WP-1004: host the BUILT-IN codemode extension (upstream main.ts auto-loads
-	// it with the models namespace). pi-rust hosts it with models: false —
-	// the models.* namespace needs model-API calls the v0 bridge cannot serve
-	// (a new wire event; follow-up). It registers INACTIVE (model-only,
-	// defaultActive false); activation goes through the
-	// v5 active-set path. The factory needs runtime.appendEntry/getSettings,
-	// which bindCore wires, so it loads AFTER bindCore.
-	async function loadBuiltinCodemodeExtension(runtime) {
-		const extension = createBuiltinExtension("codemode");
-		const factory = ca.createCodemodeExtension({ models: false });
-		await factory(createBuiltinMcpApi(extension, runtime));
-		return extension;
-	}
 
 	// E5S16: the built-in llama extension is REMOVED (the core hosts the
 	// llama provider natively — src/provider/llama.rs, ADR 0007/D22); the
@@ -561,8 +458,9 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		// MCP servers (the core is the single source of truth for MCP, D13).
 		// E5S15: the built-in tool-search is REMOVED too (core-native).
 		// E5S16: the built-in llama is REMOVED too (core-native provider —
-		// src/provider/llama.rs). The remaining built-in (codemode) is js/ts
-		// and stays until E5S17.
+		// src/provider/llama.rs). E5S17: the last built-in (codemode) is
+		// REMOVED too (core-native — src/codemode/); the sidecar hosts user
+		// js/ts extensions only (ADR 0007 / D22).
 
 		const contextActions = {
 			getModel: () => session.view.model,
@@ -609,8 +507,9 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		};
 		runner.bindCore(createBridgeActions({ output, sendRequest, session, state, onActiveToolsChanged: (names) => applyActiveTools(names) }), contextActions, providerActions);
 		runner.bindCommandContext();
-		// WP-1004: after bindCore (the factory needs runtime.appendEntry/getSettings).
-		extensions.push(await loadBuiltinCodemodeExtension(loaded.runtime));
+		// E5S17: the built-in codemode extension is REMOVED — the core hosts
+		// it natively (src/codemode/, ADR 0007/D22); the sidecar loads no
+		// built-ins at all now.
 		// E5S16: the ready-time native-provider refreshModels loop is GONE —
 		// it populated the built-in llama extension's catalog (LLAMA_BASE_URL /
 		// LLAMA_API_KEY env-only auth); the core hosts the llama provider now

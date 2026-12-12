@@ -1016,8 +1016,9 @@ fn e5s16_typed_errors() {
 
 /// Acceptance 3 (source level): the sidecar no longer registers the llama
 /// built-in — the factory import, the hosting function and its call are gone
-/// from bridge.mjs; the smoke pins the negative; codemode hosting stays
-/// (E5S17).
+/// from bridge.mjs; the smoke pins the negative; codemode hosting is gone too
+/// (E5S17 moved it into the core, src/codemode/ — pinned by
+/// tests/e5s17_codemode.rs).
 #[test]
 fn e5s16_sidecar_drops_llama_builtin() {
     let bridge = std::fs::read_to_string(repo().join("sidecar/bridge.mjs")).unwrap();
@@ -1033,8 +1034,9 @@ fn e5s16_sidecar_drops_llama_builtin() {
         !bridge.contains("createBuiltinExtension(\"llama\")"),
         "the sidecar still creates the llama built-in"
     );
-    // The codemode hosting stays (its own story — E5S17).
-    assert!(bridge.contains("loadBuiltinCodemodeExtension"));
+    // E5S17 removed the last built-in (codemode) hosting too — the core hosts
+    // it natively (src/codemode/); pinned by tests/e5s17_codemode.rs.
+    assert!(!bridge.contains("loadBuiltinCodemodeExtension"));
     let smoke = std::fs::read_to_string(repo().join("sidecar/smoke.mjs")).unwrap();
     assert!(
         smoke.contains("llama.cpp NOT advertised"),
