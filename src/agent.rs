@@ -238,6 +238,18 @@ pub struct Core {
     /// `None` = no override. Names the core doesn't know are dropped
     /// from the declarations (they simply match nothing).
     pub active_tools: Mutex<Option<Vec<String>>>,
+    /// E5S12 slice B (`--system-prompt`): the raw CLI value — an existing
+    /// file path resolves to its contents, else the literal text (upstream
+    /// `resolvePromptInput`). `Some` REPLACES the SYSTEM.md discovery.
+    pub system_prompt_override: Option<String>,
+    /// E5S12 slice B (`--append-system-prompt`, repeatable): the raw CLI
+    /// values — each resolved like [`Self::system_prompt_override`],
+    /// joined "\n\n" (upstream agent-session.ts). Non-empty REPLACES the
+    /// APPEND_SYSTEM.md discovery.
+    pub append_system_prompt: Vec<String>,
+    /// E5S12 slice B (`-nc/--no-context-files`): skip the AGENTS.md /
+    /// CLAUDE.md discovery (upstream `noContextFiles`).
+    pub no_context_files: bool,
     /// E5S4 part 2: the startup tool selection (`defaultTools` setting +
     /// `--tools`/`--exclude-tools`/`--no-tools`/`--no-builtin-tools`,
     /// upstream sdk.ts semantics) — the DEFAULT (no core-ext override)
@@ -1236,14 +1248,48 @@ fn run_prompt_parts(ctx: &Core) -> (String, Vec<(String, String)>) {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let cwd = std::path::Path::new(&cwd_str);
-    let system_md = crate::prompt::discover_system_prompt(cwd, &ctx.agent_dir, ctx.project_trusted);
-    let append_md =
-        crate::prompt::discover_append_system_prompt(cwd, &ctx.agent_dir, ctx.project_trusted);
-    let context_files = crate::prompt::discover_context_files(cwd, &ctx.agent_dir);
+    // E5S12 slice B: the CLI prompt flags override the SYSTEM.md /
+    // APPEND_SYSTEM.md discovery (upstream resource-loader.ts: the CLI
+    // source wins over the discovered file; an empty value is absent).
+    let cli_preamble = ctx
+        .system_prompt_override
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(crate::prompt::resolve_prompt_input);
+    let system_md = if cli_preamble.is_some() {
+        None
+    } else {
+        crate::prompt::discover_system_prompt(cwd, &ctx.agent_dir, ctx.project_trusted)
+    };
+    let custom_preamble: Option<String> = cli_preamble.or_else(|| system_md.map(|(_, c)| c));
+    let cli_append = if ctx.append_system_prompt.is_empty() {
+        None
+    } else {
+        Some(
+            ctx.append_system_prompt
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| crate::prompt::resolve_prompt_input(s))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        )
+    };
+    let append_md = if cli_append.is_some() {
+        None
+    } else {
+        crate::prompt::discover_append_system_prompt(cwd, &ctx.agent_dir, ctx.project_trusted)
+    };
+    let append: Option<String> = cli_append.or(append_md);
+    // E5S12 slice B (`-nc`): no context-file discovery at all.
+    let context_files = if ctx.no_context_files {
+        Vec::new()
+    } else {
+        crate::prompt::discover_context_files(cwd, &ctx.agent_dir)
+    };
     let skills_block = crate::skills::format_for_prompt(&ctx.skills);
     let input = crate::prompt::PromptInput {
-        custom_preamble: system_md.as_ref().map(|(_, c)| c.as_str()),
-        append: append_md.as_deref(),
+        custom_preamble: custom_preamble.as_deref(),
+        append: append.as_deref(),
         selected_tools: merged_tool_names(ctx),
         skills: skills_block,
         context_files,
@@ -4433,6 +4479,9 @@ mod wp1216_session_reset_tests {
             compaction_settings: None,
             shell_path: None,
             active_tools: Mutex::new(None),
+            system_prompt_override: None,
+            append_system_prompt: Vec::new(),
+            no_context_files: false,
             // The default startup selection (no settings/flags): the
             // upstream four built-ins, MCP + extension tools allowed.
             tool_selection: Arc::new(tools::compute_tool_selection(

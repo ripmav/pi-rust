@@ -178,6 +178,27 @@ pub fn discover_append_system_prompt(
     None
 }
 
+/// E5S12 slice B (upstream `resolvePromptInput`, resource-loader.ts): the
+/// CLI prompt value (`--system-prompt`/`--append-system-prompt`) is an
+/// existing file path -> its contents (BOM stripped; a read failure is a
+/// warning and the literal value is used), else the literal text. Relative
+/// paths resolve from the process cwd (upstream `existsSync(input)`).
+pub fn resolve_prompt_input(raw: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_file() {
+        match std::fs::read_to_string(p) {
+            Ok(s) => return s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s),
+            Err(e) => {
+                crate::corelog::line(&format!(
+                    "[core] Warning: Could not read system prompt file {raw}: {e}"
+                ));
+                return raw.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
 /// The `<rules>` section (upstream `buildRules`, verbatim logic).
 fn build_rules(selected_tools: &[String]) -> String {
     let mut rules: Vec<String> = Vec::new();
@@ -487,5 +508,27 @@ mod tests {
         assert!(!out.contains("<tools>"), "{out}");
         assert!(!out.contains("<rules>"), "{out}");
         assert!(out.contains("<addendum>\nextra line\n</addendum>"), "{out}");
+    }
+
+    #[test]
+    fn resolve_prompt_input_file_vs_literal() {
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-prompt-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        // An existing path resolves to its contents (BOM stripped).
+        let f = d.join("sp.txt");
+        std::fs::write(&f, "\u{feff}FILE BODY").unwrap();
+        assert_eq!(resolve_prompt_input(f.to_str().unwrap()), "FILE BODY");
+        // Anything else is the literal text.
+        assert_eq!(resolve_prompt_input("plain text"), "plain text");
+        // A path that does not exist is also the literal text.
+        assert_eq!(
+            resolve_prompt_input(d.join("missing.txt").to_str().unwrap()),
+            d.join("missing.txt").to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

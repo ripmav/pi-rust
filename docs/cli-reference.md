@@ -41,6 +41,23 @@ usage: pi-rust [options] [--] [@files...] [messages...]
   --exclude-tools, -xt <list>  remove tools by name or * pattern (applies to built-ins, MCP, extension tools)
   --no-builtin-tools, -nbt  start with all built-in tools disabled (MCP/extension tools kept)
   --no-tools, -nt           start with all tools disabled (built-ins, extension, MCP)
+  --system-prompt <text>    replace the system prompt (text or an existing file path)
+  --append-system-prompt <text>  append text or a file to the system prompt (repeatable)
+  -e, --extension <path>    load an extension file or directory (repeatable; joins --extension-dir)
+  -ne, --no-extensions      skip discovered/configured extensions (explicit -e paths still load)
+  --no-mcp                  disable built-in MCP support (no servers connect, no MCP tools)
+  --skill <path>            load a skill file or directory (repeatable)
+  -ns, --no-skills          skip discovered/configured skills (explicit --skill paths still load)
+  --prompt-template <path>  load a prompt template file or directory (repeatable)
+  -np, --no-prompt-templates  skip discovered/configured templates (explicit paths still load)
+  --theme <path>            load a theme file or directory (repeatable)
+  --use-theme <name[/name]> select the initial interactive theme for this run
+  --no-themes               skip discovered/configured themes (explicit --theme paths still load)
+  -nc, --no-context-files   skip AGENTS.md/CLAUDE.md discovery
+  --verbose                 verbose startup info on the core log
+  --offline                 no startup network activity (pi-rust is already network-free: the catalog is the bundled snapshot; sets PI_OFFLINE for children)
+  --tui-mode <mode>         regular|fullscreen (v0: fullscreen only — regular warns)
+  --export <input> [output] export a session file to HTML and exit (output = the first positional message or a derived name)
   --version                 print the version and exit
   -h, --help                show this help and exit
 
@@ -48,9 +65,16 @@ positional input: messages and @files (a message may follow -- so it can begin w
 
 subcommands:
   auth login <provider>     log in to a provider (account or --api-key); --no-browser prints URLs
+  auth logout <provider>    remove the stored credentials for a provider
+  auth check [--provider|--model] [--json] [--credentials] [--no-refresh]
+                            print ready/not_ready/invalid (exit 0/1/2)
+  auth print-api-key [--provider|--model]
+                            print the resolved API key
+  auth print-bearer-token [--provider|--model] [--min-expiry <duration>]
+                            print a resolved OAuth bearer token (v0: no refresh)
   ext new <name>            scaffold a new Rust extension into <name>/ (--dir, --pi-ext; see docs/ext-authoring.md)
 
-env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
+env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_OFFLINE (offline mode marker), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
 ```
 
@@ -179,6 +203,152 @@ Conflicts are typed errors: `--session-id` with `--resume`/`--session`/
   table (provider, model, context, max-out, thinking, images), sorted
   by provider then id, with an optional fuzzy (subsequence) search over
   `provider id`; then exit 0.
+
+## Resource flags
+
+- `--system-prompt <text|path>`: replaces the default system prompt —
+  an existing file path resolves to its contents (BOM stripped; a read
+  failure warns and the literal value is used), anything else is the
+  literal text. It REPLACES the `SYSTEM.md` discovery for the run
+  (upstream `resource-loader.ts`: the CLI source wins over the
+  discovered file). The `tools`/`rules` sections go with it (the custom
+  preamble replaces the block it heads, upstream `customPrompt`
+  semantics).
+- `--append-system-prompt <text|path>` (repeatable): appends to the
+  system prompt (`addendum` section) — each value resolves like
+  `--system-prompt` (file or text), multiple values join with a blank
+  line (upstream `agent-session.ts`). A value REPLACES the
+  `APPEND_SYSTEM.md` discovery (upstream: the CLI source wins).
+- `-e, --extension <path>` (repeatable): loads an extension file or
+  directory — the path joins the CLI extension scope (after the
+  `--extension-dir` values; the sidecar's explicit v7 list carries it).
+  v0 divergence: `builtin:<name>` is a typed error (pi-rust has no
+  `builtin:` loader — the built-ins load automatically; `--no-mcp` is
+  the built-in MCP switch).
+- `-ne, --no-extensions`: skips the project (`.pi/extensions`) and
+  agent-dir (`<agentDir>/extensions`) discovery; the explicit CLI paths
+  (`--extension-dir`, `-e`) still load (upstream: "Explicit -e paths
+  still load"). v0 divergence: the sidecar's js/ts built-ins
+  (tool_search/llama/codemode) are not separately switchable yet.
+- `--no-mcp`: disables the built-in MCP support for the run — the
+  mcp.json config is not loaded at all: no servers connect, no MCP
+  tools, no `/mcp` (the core hosts every MCP server itself since
+  E3S5/D13, so this is complete). One corelog line records the switch.
+- `--skill <path>` (repeatable): loads an explicit skill file or
+  directory (the `--skill` paths always load, even under `-ns`).
+- `-ns, --no-skills`: skips the skills discovery (`<agentDir>/skills`,
+  `.pi/skills`); explicit `--skill` paths still load.
+- `--prompt-template <path>` (repeatable): loads an explicit prompt
+  template file or directory (name = file stem; the explicit paths
+  always load and win name collisions, the CLI-over-discovery
+  precedence).
+- `-np, --no-prompt-templates`: skips the template discovery
+  (`<agentDir>/prompts`, `.pi/prompts`); explicit `--prompt-template`
+  paths still load (`--template <name>` resolves them).
+- `--theme <path>` (repeatable): loads a theme file (name = its stem)
+  or directory (its `*.json` files) for this run — the run-scoped
+  themes resolve ahead of the agent-dir ones for `--use-theme`/the
+  `theme` setting, and they still load under `--no-themes`. A missing
+  path is a corelog warning (the skills pattern).
+- `--use-theme <name[/name]>`: selects the initial interactive theme
+  for this run — it wins over the `theme` setting (upstream
+  `applyOverrides`); a `light/dark` pair takes its dark side (the
+  WP-607 resolution). Theme selection is interactive-only (upstream:
+  the override applies in interactive mode); headless runs accept and
+  ignore it.
+- `--no-themes`: skips the `theme` setting resolution (the built-in
+  dark theme stays); explicit `--theme` paths still load.
+- `-nc, --no-context-files`: skips the `AGENTS.md`/`CLAUDE.md`
+  discovery (the agent-dir global file AND the ancestor walk —
+  upstream `noContextFiles`: no `project_context` section).
+
+Resource paths apply only to the current process; relative paths
+resolve from the current working directory (upstream `resolveCliPaths`).
+
+## Output and verbosity
+
+- `--verbose`: the resolved startup configuration (agent dir, sidecar,
+  model, extension counts, mode, session file) goes to the core log.
+  pi-rust has no `quietStartup` setting to override — the headless
+  corelog is always on; this is the extra detail the flag asks for.
+- `--offline`: pi-rust startup is ALREADY network-free — the model
+  catalog is the bundled snapshot (D14; there is no catalog refresh to
+  disable), so `--list-models` lists the local snapshot either way.
+  The flag (or `PI_OFFLINE=1/true/yes`) sets the upstream env markers
+  (`PI_OFFLINE=1`, `PI_SKIP_VERSION_CHECK=1`) for child processes and
+  is accepted for parity (upstream cli.md: "Equivalent to PI_OFFLINE=1").
+- `--tui-mode <mode>`: `regular|fullscreen` (upstream defines it as a
+  CLI flag). v0 divergence: the pi-rust TUI is fullscreen-only —
+  `regular` is a warning ("using fullscreen"), an invalid value is a
+  typed error.
+
+## Export
+
+- `--export <input> [output]`: a PRE-run metadata command (upstream
+  `main.ts`: it runs right after the version check, before the mode
+  resolution, the session manager and the stdin read) — exports an
+  existing session file to HTML and exits. `output` is the first
+  positional message (upstream `messages[0]`); omitted → the derived
+  default name (`pi-rust-session-<input basename>.html` in the cwd).
+  HTML-only, like upstream `exportFromFile` (the export carries no
+  system prompt/tools). Prints `Exported to: <path>`; exit 0, a
+  missing/invalid input file is a typed error (exit 1). Reuses the
+  E5S5 export code (`src/session_io.rs`); the session loads through
+  the validating `Session::load` (v1/v2 migrate).
+
+## Auth subcommands
+
+`pi-rust auth <command>` (upstream invocation form — the subcommand
+before any option; `--offline` is accepted and filtered):
+
+- `auth login <provider> [--api-key] [--no-browser]` (WP-1007).
+- `auth logout <provider>`: removes the stored credential from
+  `auth.json` (the other providers' entries are preserved; environment
+  variables and `models.json` config stay). Exit 0 when nothing is
+  stored (safe to repeat); exit 1 for a usage error or an unknown
+  provider (the error lists the stored ids). v0 divergence: provider
+  matching is exact (upstream fuzzy-matches ids/names).
+- `auth check [--provider <p> | --model <m>] [--json] [--credentials]
+  [--no-refresh]`: prints `ready`, `not_ready` or `invalid`; exit 0, 1
+  or 2. Ready = a stored `auth.json` credential (api_key or oauth) or
+  the ambient env var for the provider. `--json` writes the structured
+  result (`{status, provider, reason?, authType?, credentials?}`);
+  `--credentials` emits the resolved credential when ready (a failed
+  resolution degrades to `not_ready`/`credential_not_available`);
+  `--no-refresh` is accepted (v0: check never refreshes). A malformed
+  `auth.json` is `invalid` (exit 2); an unknown provider is
+  `not_ready`/`provider_not_found` (exit 1); an unresolvable `--model`
+  is `invalid` (exit 2 — upstream's inner-catch path; the `--json`
+  `provider` field carries the raw model string. A *usage* error exits
+  1 (`Error: <msg>` on stderr, nothing on stdout), never `invalid`:
+  a parse-phase failure (unknown option, wrong-kind or malformed
+  `--min-expiry`) and a `validateAuthCommandArgs` failure (missing
+  `--provider`/`--model`, positional junk) exit 1 and 2 respectively
+  (upstream `main.ts`). A single-dash unknown option (`-z`) is an
+  upstream parseArgs diagnostic rather than an unknown flag, so it
+  exits 2 for check (1 for print); `--` is end-of-options — the
+  remaining args are positional junk (exit 2 for check).
+- `auth print-api-key [--provider <p> | --model <m>]`: prints the
+  resolved API key + newline on stdout (stored credential owns the
+  provider, then the env var — the `auth.rs` resolution order). An
+  OAuth-configured provider is a typed error. Exit 0; errors go to
+  stderr as `Error: <msg>` (exit 1).
+- `auth print-bearer-token [--provider <p> | --model <m>]
+  [--min-expiry <duration>]`: prints a resolved OAuth bearer token +
+  newline (`--min-expiry`: `ms|s|m|h`, case-insensitive, e.g. `30m`,
+  default 30m). The lifetime check is overflow-free: a `--min-expiry`
+  larger than any token's life (even one whose millisecond product
+  exceeds `i64::MAX`, e.g. `3000000000000h`) is a typed error, never a
+  printed token.
+  v0 divergences: no refresh — an expired token (or one below the
+  requested minimum lifetime) is a typed error naming `auth login`;
+  the core refreshes OAuth only in its kimi-coding driver build.
+- `pi-rust auth` / `auth help` / `--help`: the auth help block
+  (upstream `printAuthCommandHelp`), exit 0; an unknown auth command
+  is `Error: Unknown auth command "<x>". ...`, exit 1.
+
+`--model` resolves through the bundled catalog (`provider/id` or a bare
+id); v0: no models.json/plugin models in the auth resolution.
 
 ## Precedence
 

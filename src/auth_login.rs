@@ -17,6 +17,40 @@ use std::sync::mpsc;
 
 const AUTH_USAGE: &str = "usage: pi-rust auth login <provider> [--api-key] [--no-browser]\n\n  --api-key        log in with an API key instead of an account\n  --no-browser     print sign-in URLs instead of opening a browser\n";
 
+/// The `pi-rust auth` help block (upstream `printAuthCommandHelp`,
+/// pi-rust names): `pi auth` / `pi auth help` / `--help` print it, exit 0.
+pub const AUTH_HELP: &str = "Usage:
+  pi-rust auth login <provider> [--api-key] [--no-browser]
+  pi-rust auth logout <provider>
+  pi-rust auth print-api-key [--provider <provider>] [--model <model>]
+  pi-rust auth print-bearer-token [--provider <provider>] [--model <model>] [--min-expiry <duration>]
+  pi-rust auth check [--provider <provider>] [--model <model>] [--json] [--credentials] [--no-refresh]
+
+Log in to and out of model providers, print their credentials for external clients, or check that they are ready.
+Credentials are stored in ~/.pi/agent/auth.json.
+
+Commands:
+  login <provider>        Sign in with an account in the browser, or save an API key, then exit
+  logout <provider>       Remove the stored credentials; environment variables and models.json stay
+  print-api-key           Print the resolved API key
+  print-bearer-token      Print a resolved OAuth bearer token (v0: no refresh — re-login when expired)
+  check                   Print ready, not_ready, or invalid; exit with 0, 1, or 2
+
+Options for print-api-key, print-bearer-token, and check (at least one is required):
+  --provider <provider>   Resolve credentials for a provider
+  --model <model>         Resolve credentials from a model
+
+Options for login:
+  --api-key               Save an API key instead of signing in with an account
+  --no-browser            Do not open a browser; use another sign-in method, e.g. device code
+
+Other options:
+  --min-expiry <duration> Minimum remaining token lifetime for print-bearer-token, e.g. 30m or 1h
+  --json                  Print the check result as JSON
+  --credentials           Emit the credential from check, or include it in JSON output
+  --no-refresh            Do not refresh expired OAuth credentials during check (v0: check never refreshes)
+";
+
 #[derive(Debug)]
 enum AuthEvent {
     Write(String),
@@ -36,14 +70,43 @@ pub async fn run(
     cwd: &Path,
     find_sidecar: &dyn Fn(&Path) -> Result<PathBuf, String>,
 ) -> i32 {
-    let rest = match args.first().map(String::as_str) {
-        Some("login") => &args[1..],
-        _ => {
-            eprint!("{AUTH_USAGE}");
-            return 1;
+    // Upstream runAuthCommand order: the help check first (`pi auth`,
+    // `pi auth help`, `--help`/`-h` anywhere), then login/logout (the
+    // positional-provider commands; `--offline` is filtered before the
+    // dispatch), then the check/print subcommands via parseAuthCommand.
+    let help =
+        args.is_empty() || args[0] == "help" || args.iter().any(|a| a == "--help" || a == "-h");
+    if help {
+        print!("{AUTH_HELP}");
+        return 0;
+    }
+    let rest: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--offline")
+        .cloned()
+        .collect();
+    let kind = rest.first().map(String::as_str).unwrap_or_default();
+    match kind {
+        "login" => run_login(&rest[1..], cwd, find_sidecar).await,
+        "logout" => crate::auth_cli::logout(&rest[1..]),
+        "check" => crate::auth_cli::check(&rest[1..]),
+        "print-api-key" => crate::auth_cli::print_api_key(&rest[1..]),
+        "print-bearer-token" => crate::auth_cli::print_bearer_token(&rest[1..]),
+        other => {
+            eprintln!(
+                "Error: Unknown auth command \"{other}\". Use \"pi-rust auth login\", \"pi-rust auth logout\", \"pi-rust auth print-api-key\", \"pi-rust auth print-bearer-token\", or \"pi-rust auth check\"."
+            );
+            1
         }
-    };
+    }
+}
 
+/// The `auth login` flow (WP-1007; args after the `login` word).
+async fn run_login(
+    rest: &[String],
+    cwd: &Path,
+    find_sidecar: &dyn Fn(&Path) -> Result<PathBuf, String>,
+) -> i32 {
     // Mirror upstream parseLoginRequest: one provider, then flags.
     let mut provider = String::new();
     let mut api_key = false;
@@ -469,12 +532,28 @@ mod tests {
 
     #[tokio::test]
     async fn login_arg_parsing_rejects_bad_shapes() {
-        // No provider -> usage, exit 1 (checked through run() only for the
-        // arg-parse layer: it exits before any TTY/spawn work).
+        // E5S12 slice B: bare `pi auth` / `auth help` is the help block
+        // (upstream isAuthCommandHelp, exit 0); the login arg-parse layer
+        // still exits before any TTY/spawn work.
         assert_eq!(
             run(&[], Path::new("/tmp"), &|_| Err("no sidecar".into())).await,
+            0
+        );
+        assert_eq!(
+            run(&["help".into()], Path::new("/tmp"), &|_| Err(
+                "no sidecar".into()
+            ))
+            .await,
+            0
+        );
+        assert_eq!(
+            run(&["bogus".into()], Path::new("/tmp"), &|_| Err(
+                "no sidecar".into()
+            ))
+            .await,
             1
         );
+        // No provider -> usage, exit 1.
         assert_eq!(
             run(&["login".into()], Path::new("/tmp"), &|_| Err(
                 "no sidecar".into()

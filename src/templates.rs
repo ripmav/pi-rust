@@ -19,24 +19,52 @@ pub struct Template {
 
 /// Discovers prompt templates; project-dir templates shadow agent-dir ones.
 /// The project dir is only scanned when `project_trusted` (WP-1102 D2).
+/// (Test-only since E5S12 slice B — the CLI uses [`discover_with`].)
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn discover(agent_dir: &Path, cwd: &Path, project_trusted: bool) -> Vec<Template> {
+    discover_with(agent_dir, cwd, project_trusted, false, &[])
+}
+
+/// E5S12 slice B: the effective template list — the discovery (skipped
+/// when `no_discovery`, the `-np/--no-prompt-templates` flag) plus the
+/// explicit `--prompt-template` paths (a file → the stem is the name; a
+/// directory → its `*.md` files; explicit paths always load, upstream).
+/// Later entries shadow earlier ones by name (the explicit paths win,
+/// matching the upstream CLI-over-discovery precedence).
+pub fn discover_with(
+    agent_dir: &Path,
+    cwd: &Path,
+    project_trusted: bool,
+    no_discovery: bool,
+    explicit: &[std::path::PathBuf],
+) -> Vec<Template> {
     let mut map: std::collections::BTreeMap<String, Template> = std::collections::BTreeMap::new();
-    for dir in [agent_dir.join("prompts"), cwd.join(".pi").join("prompts")] {
-        if dir == cwd.join(".pi").join("prompts") && !project_trusted {
-            continue;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_file() || p.extension().is_some_and(|x| x != "md") {
+    if !no_discovery {
+        for dir in [agent_dir.join("prompts"), cwd.join(".pi").join("prompts")] {
+            if dir == cwd.join(".pi").join("prompts") && !project_trusted {
                 continue;
             }
-            let Ok(content) = std::fs::read_to_string(&p) else {
+            for t in scan_dir(&dir) {
+                map.insert(t.name.clone(), t);
+            }
+        }
+    }
+    for p in explicit {
+        let entries: Vec<std::path::PathBuf> = if p.is_dir() {
+            scan_dir(p).into_iter().map(|t| t.path).collect()
+        } else if p.is_file() {
+            vec![p.clone()]
+        } else {
+            continue;
+        };
+        for e in entries {
+            if e.extension().is_some_and(|x| x != "md") {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&e) else {
                 continue;
             };
-            let name = p
+            let name = e
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
@@ -48,12 +76,42 @@ pub fn discover(agent_dir: &Path, cwd: &Path, project_trusted: bool) -> Vec<Temp
                 Template {
                     name,
                     content,
-                    path: p,
+                    path: e,
                 },
             );
         }
     }
     map.into_values().collect()
+}
+
+/// The `*.md` templates of one directory (name = file stem).
+fn scan_dir(dir: &std::path::Path) -> Vec<Template> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() || p.extension().is_some_and(|x| x != "md") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let name = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        out.push(Template {
+            name,
+            content,
+            path: p,
+        });
+    }
+    out
 }
 
 /// Bash-style argument parse (upstream `parseCommandArgs` subset): quotes
@@ -167,6 +225,8 @@ pub fn expand(content: &str, args: &[String]) -> String {
 }
 
 /// Resolves a template by name and expands it with the given argument string.
+/// (Test-only since E5S12 slice B — the CLI uses [`apply_list`].)
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn apply(
     agent_dir: &Path,
     cwd: &Path,
@@ -174,12 +234,18 @@ pub fn apply(
     name: &str,
     arg_string: &str,
 ) -> Result<String> {
-    let t = discover(agent_dir, cwd, project_trusted)
-        .into_iter()
+    apply_list(&discover(agent_dir, cwd, project_trusted), name, arg_string)
+}
+
+/// E5S12 slice B: [`apply`] over an already-resolved template list (the
+/// discovery + explicit `--prompt-template` paths).
+pub fn apply_list(templates: &[Template], name: &str, arg_string: &str) -> Result<String> {
+    let t = templates
+        .iter()
         .find(|t| t.name == name)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "unknown prompt template {name} (looked in <agentDir>/prompts and .pi/prompts)"
+                "unknown prompt template {name} (looked in <agentDir>/prompts, .pi/prompts and the --prompt-template paths)"
             )
         })?;
     Ok(expand(&t.content, &parse_args(arg_string)))
@@ -280,5 +346,53 @@ mod tests {
         let d = dir();
         let err = apply(&d, &d, true, "nope", "").unwrap_err().to_string();
         assert!(err.contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn discover_with_no_discovery_and_explicit_paths() {
+        let d = dir();
+        let agent = d.join("agent");
+        std::fs::create_dir_all(agent.join("prompts")).unwrap();
+        std::fs::write(agent.join("prompts").join("disc.md"), "D").unwrap();
+        // The discovery runs by default...
+        let all = discover_with(&agent, &d, true, false, &[]);
+        assert_eq!(
+            all.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["disc"]
+        );
+        // ...is skipped under -np...
+        let none = discover_with(&agent, &d, true, true, &[]);
+        assert!(none.is_empty(), "expected no templates under -np");
+        // ...and the explicit paths add (a file by its stem, a directory
+        // by its *.md files; the explicit entries win name collisions).
+        let extra_file = d.join("extra.md");
+        std::fs::write(&extra_file, "EX").unwrap();
+        let extra_dir = d.join("extra-dir");
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::write(extra_dir.join("dirTpl.md"), "DIR").unwrap();
+        std::fs::write(extra_dir.join("skip.txt"), "no").unwrap();
+        std::fs::write(agent.join("prompts").join("disc.md"), "D2").unwrap();
+        let both = discover_with(
+            &agent,
+            &d,
+            true,
+            true,
+            &[extra_file.clone(), extra_dir.clone()],
+        );
+        let names: Vec<&str> = both.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["dirTpl", "extra"], "{names:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn apply_list_expands_the_resolved_entry() {
+        let d = dir();
+        let f = d.join("greet.md");
+        std::fs::write(&f, "hi $1").unwrap();
+        let t = discover_with(&d, &d, true, true, &[f]);
+        assert_eq!(apply_list(&t, "greet", "bob").unwrap(), "hi bob");
+        let err = apply_list(&t, "nope", "").unwrap_err().to_string();
+        assert!(err.contains("--prompt-template"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

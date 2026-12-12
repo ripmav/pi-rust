@@ -366,12 +366,29 @@ struct Seen {
 ///
 /// `cwd` = the project directory, `agent_dir` = the agent directory
 /// (absolute or cwd-relative), `ext_dirs` = the `--extension-dir` values in
-/// order, `project_trusted` = the WP-1102 resolution.
+/// order, `project_trusted` = the WP-1102 resolution. E5S12 slice B:
+/// [`discover_scoped`] adds `no_discovery` (the `-ne/--no-extensions` skip
+/// of the project + agent scopes); this wrapper keeps the 4-arg form
+/// (test-only since the CLI moved to `discover_scoped`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn discover(
     cwd: &Path,
     agent_dir: &Path,
     ext_dirs: &[String],
     project_trusted: bool,
+) -> Discovery {
+    discover_scoped(cwd, agent_dir, ext_dirs, project_trusted, false)
+}
+
+/// Like [`discover`], with the E5S12 slice B `no_discovery` skip
+/// (`-ne/--no-extensions`: the project + agent scopes are not scanned;
+/// the explicit CLI scope in `ext_dirs` still loads).
+pub fn discover_scoped(
+    cwd: &Path,
+    agent_dir: &Path,
+    ext_dirs: &[String],
+    project_trusted: bool,
+    no_discovery: bool,
 ) -> Discovery {
     let cwd = normalize_lexical(cwd);
     let agent_dir = absolutize(&cwd, agent_dir);
@@ -384,20 +401,26 @@ pub fn discover(
     // the sidecar's `projectTrusted` gate excludes them (unchanged).
     let gate_project = !project_trusted;
 
-    // 1. Project scope.
-    let proj_ext = cwd.join(".pi").join("extensions");
-    discover_in_dir(
-        &proj_ext,
-        gate_project,
-        &mut ts,
-        &mut rust,
-        &mut diags,
-        &mut seen,
-    );
+    // E5S12 slice B (`-ne/--no-extensions`, upstream noExtensions): the
+    // project + agent discovery is skipped entirely; the explicit CLI
+    // scope (`--extension-dir` + `-e` paths, step 3) still loads
+    // (upstream: "Explicit -e paths still load").
+    if !no_discovery {
+        // 1. Project scope.
+        let proj_ext = cwd.join(".pi").join("extensions");
+        discover_in_dir(
+            &proj_ext,
+            gate_project,
+            &mut ts,
+            &mut rust,
+            &mut diags,
+            &mut seen,
+        );
 
-    // 2. Agent scope.
-    let agent_ext = agent_dir.join("extensions");
-    discover_in_dir(&agent_ext, false, &mut ts, &mut rust, &mut diags, &mut seen);
+        // 2. Agent scope.
+        let agent_ext = agent_dir.join("extensions");
+        discover_in_dir(&agent_ext, false, &mut ts, &mut rust, &mut diags, &mut seen);
+    }
 
     // 3. CLI scope, in the given order.
     for d in ext_dirs {
