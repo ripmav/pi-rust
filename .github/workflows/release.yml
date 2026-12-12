@@ -40,6 +40,16 @@
 #                          src/coreext.rs) — ABSENT on the
 #                          aarch64-unknown-linux-musl target (same D18
 #                          constraint as providers/)
+#     pi-ext/          (the pi-ext crate SOURCES — not a built artifact —
+#                          packed for `pi-rust ext new` (E5S19): the
+#                          scaffold's pi-ext path dependency resolves from
+#                          the install prefix, no checkout needed
+#                          (src/ext_new.rs). Ships on EVERY target —
+#                          sources, not cdylibs, no musl constraint)
+#     Cargo.lock       (the workspace lock, next to the binary — `ext new`
+#                          copies it into the scaffold, filtered to the
+#                          scaffold's dependency closure (src/ext_new.rs,
+#                          filtered_lock); every target)
 #
 # WHY workflow_dispatch exists (v1.2.0 incident, 2026-11-25): release-please
 # used to create its tags via the GitHub API (git.createRef), and GitHub
@@ -293,9 +303,26 @@ jobs:
               printf '{"extensions": [%s]}\n' "$entries" > "dist/${name}/core-ext/manifest.json"
             fi
             cp -r sidecar "dist/${name}/sidecar"
+            # E5S19: the pi-ext crate SOURCES + the workspace lock, next to
+            # the binary — `pi-rust ext new` from the install resolves the
+            # scaffold's pi-ext path dependency without a checkout
+            # (src/ext_new.rs, installed-layout resolution; the scaffold
+            # filters this lock into its own Cargo.lock — the existing
+            # filtered_lock logic). Sources, not cdylibs: EVERY target
+            # (musl included) ships them.
+            cp -r pi-ext "dist/${name}/pi-ext"
+            install -m 0644 Cargo.lock "dist/${name}/Cargo.lock"
             mkdir -p "dist/${name}/upstream"
             cp -r upstream/packages upstream/node_modules upstream/package.json "dist/${name}/upstream/"
             tar -czf "dist/${name}.tar.gz" -C dist "$name"
+            # E5S19 acceptance: the TARBALL carries the pi-ext sources +
+            # lock (not just the staging dir) — the `ext new` install-layout
+            # resolution (src/ext_new.rs) needs them; without a checkout
+            # this is the only pi-ext a user has.
+            tar -tzf "dist/${name}.tar.gz" | grep -q "^${name}/pi-ext/Cargo.toml$" \
+              || { echo "FATAL: tarball missing pi-ext/ sources"; exit 1; }
+            tar -tzf "dist/${name}.tar.gz" | grep -q "^${name}/Cargo.lock$" \
+              || { echo "FATAL: tarball missing Cargo.lock"; exit 1; }
             echo "${name}.tar.gz: $(du -h "dist/${name}.tar.gz" | cut -f1)"
           done
 

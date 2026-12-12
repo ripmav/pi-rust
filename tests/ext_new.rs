@@ -18,6 +18,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Recursively copy a directory tree (the staged pi-ext sources — small,
+/// but the copy must not follow into anything the checkout carries).
+fn copy_dir(src: &Path, dst: &Path) {
+    if src.is_dir() {
+        fs::create_dir_all(dst).expect("creating dir");
+        for e in fs::read_dir(src).expect("reading dir") {
+            let e = e.expect("dir entry");
+            copy_dir(&e.path(), &dst.join(e.file_name()));
+        }
+    } else {
+        fs::copy(src, dst).expect("copying file");
+    }
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -320,6 +334,99 @@ fn scaffold_builds_and_harness_green() {
     assert!(
         test.status.success(),
         "scaffold harness failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&test.stderr)
+    );
+    assert!(
+        stdout.contains("test result: ok. 5 passed"),
+        "expected 5 harness tests, got:\n{stdout}"
+    );
+}
+
+/// E5S19: the staged INSTALL layout — the binary + the `pi-ext/` sources
+/// + `Cargo.lock` next to it (what the release tarball packs, see
+/// `.github/workflows/release.yml`), and NO checkout inside the layout.
+/// `ext new` run from the staged binary (no `--pi-ext`) resolves pi-ext
+/// from the installed layout (`src/ext_new.rs`), and the scaffolded
+/// `cargo test` harness passes — Rust extension authoring without cloning
+/// the repo.
+#[test]
+fn scaffold_from_installed_layout_e2e() {
+    let d = TempDir::new("install");
+    let prefix = d.path().join("pi-rust-9.9.9-x86_64-unknown-linux-gnu");
+    fs::create_dir_all(&prefix).unwrap();
+
+    // Stage the binary INSIDE the prefix — the installed-layout resolution
+    // keys off the running binary's own directory (current_exe), so the
+    // test binary (which lives in the checkout's target/) would resolve
+    // the checkout instead. Hardlink when possible (the debug binary is
+    // ~140 MB), copy otherwise (cross-device).
+    let staged_bin = prefix.join("pi-rust");
+    let real_bin = Path::new(env!("CARGO_BIN_EXE_pi-rust"));
+    if fs::hard_link(real_bin, &staged_bin).is_err() {
+        fs::copy(real_bin, &staged_bin).unwrap();
+    }
+
+    // Stage the pi-ext sources + the workspace lock — exactly what the
+    // release pipeline packs next to the binary.
+    copy_dir(&pi_ext_path(), &prefix.join("pi-ext"));
+    fs::copy(repo_root().join("Cargo.lock"), prefix.join("Cargo.lock")).unwrap();
+
+    // `ext new` from the staged binary, cwd inside the prefix, no
+    // `--pi-ext`: the installed layout must win; the scaffold lands
+    // outside the prefix (a user scaffolds wherever they are).
+    let out_dir = d.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out = Command::new(&staged_bin)
+        .args(["ext", "new", "installed-ext", "--dir"])
+        .arg(&out_dir)
+        .current_dir(&prefix)
+        .output()
+        .expect("spawning the staged pi-rust");
+    assert!(
+        out.status.success(),
+        "scaffold from the install layout failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let e = out_dir.join("installed-ext");
+    // The path dependency points at the SHIPPED pi-ext sources — not the
+    // checkout (none is in the layout; the cwd walk must not find one
+    // either — the temp dir encloses no checkout).
+    let cargo = fs::read_to_string(e.join("Cargo.toml")).unwrap();
+    let dep = cargo
+        .lines()
+        .find(|l| l.starts_with("pi-ext = { path = "))
+        .expect("pi-ext path dep");
+    let path = dep
+        .split('"')
+        .nth(1)
+        .expect("path value")
+        .replace('/', std::path::MAIN_SEPARATOR_STR);
+    assert_eq!(
+        Path::new(&path),
+        prefix.join("pi-ext"),
+        "pi-ext resolves to the shipped sources: {dep}"
+    );
+    // The shipped lock was copied into the scaffold and filtered (the
+    // existing ext_new filtering: v3, dependency closure, no workspace
+    // members).
+    let lock = fs::read_to_string(e.join("Cargo.lock")).unwrap();
+    assert!(lock.contains("version = 3"), "lock re-emitted at v3");
+    assert!(lock.contains("name = \"pi-ext\""), "lock keeps pi-ext");
+    assert!(
+        !lock.contains("name = \"pi-rust\""),
+        "no workspace members: {lock}"
+    );
+
+    // The acceptance: the scaffolded `cargo test` harness passes from the
+    // install prefix — the only pi-ext in play is the staged copy. Shared
+    // target dir: the registry deps reuse the workspace build; the path
+    // dep differs from the checkout's, so pi-ext itself recompiles.
+    let test = cargo_in(&e, &["test"]);
+    let stdout = String::from_utf8_lossy(&test.stdout).into_owned();
+    assert!(
+        test.status.success(),
+        "scaffold harness failed from the install layout:\n{stdout}\n{}",
         String::from_utf8_lossy(&test.stderr)
     );
     assert!(
