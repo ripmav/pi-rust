@@ -105,6 +105,12 @@ impl ModelRegistry {
             .collect()
     }
 
+    /// Every model in the catalog (E5S12: `--list-models` / `--models`
+    /// scope resolution), in `provider/id` key order.
+    pub fn all_models(&self) -> impl Iterator<Item = &Model> + '_ {
+        self.by_key.values()
+    }
+
     /// The catalog with extra models merged in (WP-1401/E3S1: models.json
     /// core-native models). An extra never replaces a bundled entry — the
     /// bundled catalog wins per model id (documented v0 limit, E2S1).

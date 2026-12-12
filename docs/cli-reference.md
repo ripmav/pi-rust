@@ -5,7 +5,7 @@ fails if the two ever drift (WP-907 acceptance: CLI reference matches the
 actual flags, diff-tested).
 
 ```
-usage: pi-rust [options]
+usage: pi-rust [options] [--] [@files...] [messages...]
 
   --extension-dir <path>    extension directory (repeatable; after the project .pi/extensions and the agent dir)
   --agent-dir <path>        agent directory (default: $PI_CODING_AGENT_DIR or ~/.pi/agent)
@@ -13,11 +13,21 @@ usage: pi-rust [options]
   --scenario <path>         scenario JSON (one of --scenario/--prompt/--template)
   --prompt <text>           one prompt (one of --scenario/--prompt/--template)
   --template <name> [args]  expand a prompt template into the prompt (one of the three; args map to $1..$9)
-  --image <path>            attach an image to the prompt (repeatable; png/jpeg/gif/webp; needs --prompt/--template)
+  --image <path>            attach an image to the prompt (repeatable; png/jpeg/gif/webp; needs --prompt/--template/a message)
   --provider <id>           model provider (default: settings or fake)
   --model <id>              model id (default: settings defaultModel)
+  --api-key <key>           API key for this run only (never written to auth.json; needs a model)
+  --thinking <level>        thinking level: off, minimal, low, medium, high, xhigh, max
+  --models <patterns>       comma-separated startup model scope (exact ids, case-insensitive * globs, optional :<thinking>)
+  --list-models [search]    list available models (optional fuzzy search), then exit
   --command <name> [args]   run an extension command after ready (repeatable)
   --session-file <path>     explicit session file location
+  -c, --continue            continue the most recent session for the cwd
+  --session <path|id>       open a session by file path or full/partial id
+  --session-id <id>         use the session with this id for the cwd, creating it otherwise
+  --session-dir <dir>       session storage/lookup dir (beats the sessionDir setting)
+  --no-session              run without writing a session file
+  -n, --name <name>         set the session name at start
   --resume <file|id>        resume an existing session
   --fork <file|id>          fork a new session from an existing one
   --list-sessions           print the session listing as NDJSON, then exit
@@ -34,10 +44,168 @@ usage: pi-rust [options]
   --version                 print the version and exit
   -h, --help                show this help and exit
 
+positional input: messages and @files (a message may follow -- so it can begin with -); non-TTY stdin is prepended. With a non-TTY stdin or stdout and no explicit mode, print mode is selected (upstream cli-integration.md).
+
 subcommands:
   auth login <provider>     log in to a provider (account or --api-key); --no-browser prints URLs
   ext new <name>            scaffold a new Rust extension into <name>/ (--dir, --pi-ext; see docs/ext-authoring.md)
 
-env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
+env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
 ```
+
+## One-shot input
+
+A run without `--scenario`/`--prompt`/`--template` takes its input from the
+positional args (upstream cli.md `pi [@files...] [messages...]`):
+
+- **positional messages** — `pi-rust "hello"`; extra messages run in
+  order after the first completes (upstream `runPrintMode`).
+- **`@file`** — inlined into the first prompt as a
+  `<file name="...">...</file>` block (text files; BOM stripped, empty
+  files skipped, a missing file is a typed error); `@file` images
+  (png/jpeg/gif/webp) become image attachments, and every `@file`
+  contributes its `<file name="...">` marker to the prompt (upstream
+  `processFileArguments`/`buildInitialMessage`). Two pi-rust caps
+  diverge from upstream (which has neither): every `@file` read is
+  capped at **1 MiB** (`MAX_INLINE_FILE_BYTES`, text and images alike)
+  — a larger file is a typed error, not a full buffer into the prompt,
+  the session file and the sidecar (a multi-GB file OOMs the process);
+  and a **binary** file (a NUL byte in the first 8 KiB, the git
+  heuristic; images are checked first, so they are unaffected) is a
+  typed error instead of lossy replacement-char garbage.
+- **piped stdin** — a non-TTY stdin with no positional message (or
+  alongside `@file`s) is read whole and prepended to the first prompt
+  (upstream `readPipedStdin`).
+
+Order within the first prompt: piped stdin, then `@file` text, then the
+first positional message — joined with no separator (upstream
+`[stdin, fileText, message].filter(Boolean).join("")`). The same logical
+input via any of the three forms produces the same transcript
+(e2e: `tests/e5s12_cli.rs::e5s12_one_shot_matrix_same_transcript`).
+
+`--` ends the flag scan, so a message may begin with `-`.
+
+**Mode auto-selection** (upstream cli-integration.md): with a non-TTY
+stdin **or** stdout and no explicit `-p`/`--mode`, print mode is
+selected — `pi-rust "hello"` piped out prints the final assistant text
+only; a run with no input at all also lands in print mode, failing with
+its typed error (upstream `resolveAppMode` has no input condition).
+A TTY stays in the TUI, and an explicit `-p`/`--mode` always wins.
+Exempt: pi-rust's own headless inputs (`--prompt`, `--scenario`,
+`--template` — they keep the headless NDJSON contract: event stream,
+`--print-usage`, exit codes 2/3) and the metadata commands
+(`--list-models`, `--list-sessions`, `--bench` — they list/measure and
+exit; upstream `isPlainRuntimeMetadataCommand`).
+
+## Session flags
+
+- `-c, --continue`: resume the most recently modified session whose
+  header `cwd` matches the current directory (upstream
+  `SessionManager.continueRecent`); with none, a new session is created
+  (not an error).
+- `--session <path|id>`: open a session by an existing file path or by
+  session id — full id, or a partial (prefix) id (upstream
+  `resolveSessionPath`). v0: no cross-cwd fork offer; `--fork` names the
+  explicit form.
+- `--session-id <id>`: use the session with this id for the cwd —
+  found → continue it; not found → create a new session carrying the id
+  (a stderr warning names the case). Ids accept letters, numbers, `.`,
+  `_`, `-` and must start and end with a letter or number (upstream
+  `assertValidSessionId`); anything else is a typed error.
+- `--session-dir <dir>`: store and look up sessions under `dir` instead
+  of the default layout (flat `<timestamp>_<id>.jsonl` files, upstream
+  `resolveSessionDir` behavior). Precedence: **`--session-dir` flag >
+  `PI_CODING_AGENT_SESSION_DIR` env > `sessionDir` setting** (CLI > env
+  > settings, the config precedence contract). `--list-sessions` and
+  `-c` honor the same effective dir.
+- `--no-session`: run without writing a session file (upstream:
+  no session persistence at all — no file is created or resumed).
+  Runtime session swaps (`/new`, `/fork`, `/clone`, RPC `new_session`,
+  …) under `--no-session` are refused with a typed error: they write a
+  new session file, which the contract forbids (upstream keeps
+  in-memory sessions file-less across swaps too; pi-rust's swap paths
+  are file-based, so they refuse instead of deriving the new file's dir
+  from the `:memory:` sentinel — whose parent is the process CWD).
+- `-n, --name <name>`: set the session name at start (a
+  `session_info` entry; the TUI title bar and the session listing show
+  it). An empty/whitespace name is a typed error raised BEFORE the
+  session block — a failed run never leaves a session file behind (it
+  would hijack the next `-c`, which picks the most recent by mtime).
+- `--session-file <path>`: explicit session file location (WP-1001) —
+  wins over everything above (it IS the file).
+- `--resume <file|id>`: resume an existing session (a file path, or a
+  session id — full or unique prefix). The session file is reopened in
+  place: history is restored and the conversation continues.
+- `--fork <file|id>`: fork a new session from an existing one: a new
+  session file (new id, or the `--session-id` one when combined) with
+  all entries of the source copied in, and `parentSession` = the
+  original id. The original is not touched.
+- `--list-sessions`: print the session listing (one JSON line per
+  session) for the effective session dirs, then exit 0.
+
+Conflicts are typed errors: `--session-id` with `--resume`/`--session`/
+`--session-file`; `--no-session` with any of them; `--session-id` with
+`--fork` is allowed and picks the fork's id (upstream).
+
+## Model/provider flags
+
+- `--api-key <key>`: the API key for THIS run only (upstream
+  `setRuntimeApiKey`): it overrides the `auth.json`/env key at driver
+  build and is never written anywhere. Needs a model (the fake driver
+  has no key); with provider plugins it is not applied (they own their
+  credentials — a note is logged). An empty/whitespace key is a typed
+  parse error (it would otherwise reach the provider and fail with a
+  401 at runtime); with the `fake` provider the key is ignored with a
+  logged warning (the fake driver has no key seam).
+- `--thinking <level>`: `off|minimal|low|medium|high|xhigh|max`. Wins
+  over a `--models` pattern's `:<level>` and the settings
+  `defaultThinkingLevel`; the level is pushed to the provider driver
+  (wire values per the bundled catalog's `thinkingLevelMap` — e.g.
+  `reasoning_effort` on the openai wire). An invalid level is a warning
+  (upstream args.ts), not an error.
+- `--models <patterns>`: a comma-separated startup model scope
+  (upstream: "a comma-separated scope for startup and cycling"). Each
+  pattern is `provider/modelId` or a bare `modelId` (matched across
+  providers), with optional `*` globs (case-insensitive) and an
+  optional `:<thinking-level>` suffix. Without `--model`, the settings
+  default model wins only when it is in scope — otherwise the first
+  scoped model is the startup model (and its level the startup level).
+  v0: the scope picks the startup model only — mid-run cycling
+  (`/model` over the scope) comes with the model-cycling work. A
+  pattern matching no model is a typed error.
+- `--list-models [search]`: print the available models (bundled catalog
+  + agent-dir `models.json` + provider plugins) as the upstream column
+  table (provider, model, context, max-out, thinking, images), sorted
+  by provider then id, with an optional fuzzy (subsequence) search over
+  `provider id`; then exit 0.
+
+## Precedence
+
+Precedence for the config fields this CLI touches is **CLI flag > env
+var > settings.json** —
+
+- `model`: `--model` (or the `--models` startup scope) >
+  `PI_RUST_MODEL` > `defaultModel` (settings.json)
+- `provider`: `--provider` > `PI_RUST_PROVIDER` > `defaultProvider`
+  (settings.json)
+- `sessionDir`: `--session-dir` (CLI) > `PI_CODING_AGENT_SESSION_DIR`
+  (env, the upstream name) > `sessionDir` (settings.json)
+- `thinking`: `--thinking` (CLI) > `--models` pattern `:<level>` >
+  `defaultThinkingLevel` (settings.json)
+- `api key`: `--api-key` (CLI, run-only) > env > `auth.json` (see
+  `auth login`)
+- `tools`: `--tools`/`-t` (CLI) > `tools` (settings.json) > defaults
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | clean exit (incl. `--list-sessions`, `--list-models`, `--bench`, `--version`) |
+| 1 | fatal (startup / config / trust / session) |
+| 2 | model-script or shutdown failure |
+| 3 | degraded (sidecar crashed mid-run; built-ins kept working) |
+
+The fence above is the source of truth for the exact flag list and
+descriptions — `tests/cli_help.rs` compares it byte-for-byte against
+the `pi-rust --help` output.

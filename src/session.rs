@@ -23,6 +23,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// E5S12 (`--no-session`): the sentinel path of an in-memory session —
+/// no file backs it. The session-swap paths must never derive a new
+/// file's dir from it: `Path::new(":memory:").parent()` is `""` (the
+/// process CWD), which would write `<ts>_<uuid>.jsonl` into the user's
+/// current directory. `Session::is_in_memory` checks it.
+pub const MEMORY_SENTINEL: &str = ":memory:";
+
 pub struct Session {
     /// WP-609: identity fields are lock-protected — the TUI's runtime
     /// resume (`resume_from`) swaps them in place.
@@ -44,7 +51,9 @@ struct Inner {
     entries: Vec<Value>,
     messages: Vec<Value>, // AgentMessage transcript (root→leaf order)
     leaf_id: Option<String>,
-    file: File,
+    /// `None` for the in-memory session (`--no-session`, upstream
+    /// `SessionManager.inMemory`): entries live only in `entries`/`messages`.
+    file: Option<File>,
 }
 
 impl Inner {
@@ -56,7 +65,9 @@ impl Inner {
     fn push(&mut self, entry: Value) {
         self.entries.push(entry.clone());
         self.leaf_id = entry.get("id").and_then(Value::as_str).map(str::to_string);
-        Self::write_line(&mut self.file, &entry);
+        if let Some(f) = self.file.as_mut() {
+            Self::write_line(f, &entry);
+        }
     }
 
     /// Appends an AgentMessage as a `message` entry (or `custom_message`
@@ -928,11 +939,17 @@ impl Session {
     /// Creates a NEW session file (writes the v3 header). Parent dirs are
     /// created.
     pub fn create(path: PathBuf, cwd: &str) -> Result<Self> {
+        Self::create_id(path, cwd, &uuid::Uuid::new_v4().to_string())
+    }
+
+    /// `create` with an explicit session id (E5S12: `--session-id`,
+    /// upstream `SessionManager.create(cwd, sessionDir, { id })` — the id
+    /// also lands in the file name, `${timestamp}_${id}.jsonl`).
+    pub fn create_id(path: PathBuf, cwd: &str, id: &str) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let id = uuid::Uuid::new_v4().to_string();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -944,20 +961,48 @@ impl Session {
             entries: Vec::new(),
             messages: Vec::new(),
             leaf_id: None,
-            file,
+            file: Some(file),
         };
         let s = Self {
             path: Mutex::new(path),
-            id: Mutex::new(id.clone()),
+            id: Mutex::new(id.to_string()),
             cwd: Mutex::new(cwd.to_string()),
             parent_session: Mutex::new(None),
             inner: Mutex::new(inner),
         };
         {
             let mut inner = s.inner.lock().unwrap();
-            Inner::write_line(&mut inner.file, &header);
+            if let Some(f) = inner.file.as_mut() {
+                Inner::write_line(f, &header);
+            }
         }
         Ok(s)
+    }
+
+    /// E5S12 (`--no-session`): an in-memory session (upstream
+    /// `SessionManager.inMemory`) — no file is ever written; the header's
+    /// fields live only in memory (the path is the `:memory:` sentinel).
+    pub fn in_memory(cwd: &str, id: &str) -> Self {
+        let s = Self {
+            path: Mutex::new(PathBuf::from(MEMORY_SENTINEL)),
+            id: Mutex::new(id.to_string()),
+            cwd: Mutex::new(cwd.to_string()),
+            parent_session: Mutex::new(None),
+            inner: Mutex::new(Inner {
+                name: None,
+                entries: Vec::new(),
+                messages: Vec::new(),
+                leaf_id: None,
+                file: None,
+            }),
+        };
+        s
+    }
+
+    /// True when this session is the `--no-session` in-memory session
+    /// (the [`MEMORY_SENTINEL`] path — no file is ever written for it).
+    pub fn is_in_memory(&self) -> bool {
+        self.path.lock().unwrap().as_path() == Path::new(MEMORY_SENTINEL)
     }
 
     /// Loads an existing session file (v3 header + entries), resuming at the
@@ -1089,7 +1134,7 @@ impl Session {
             entries,
             messages,
             leaf_id,
-            file,
+            file: Some(file),
         };
         Ok(Self {
             path: Mutex::new(path.to_path_buf()),
@@ -1115,11 +1160,13 @@ impl Session {
         inner.entries = std::mem::take(&mut next_inner.entries);
         inner.messages = std::mem::take(&mut next_inner.messages);
         inner.leaf_id = next_inner.leaf_id.clone();
-        inner.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(next.path.lock().unwrap().clone())
-            .with_context(|| format!("opening session file {}", path.display()))?;
+        inner.file = Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(next.path.lock().unwrap().clone())
+                .with_context(|| format!("opening session file {}", path.display()))?,
+        );
         drop(inner);
         *self.path.lock().unwrap() = next.path.lock().unwrap().clone();
         *self.id.lock().unwrap() = next.id.lock().unwrap().clone();
@@ -1128,7 +1175,11 @@ impl Session {
         Ok(())
     }
 
-    pub fn fork(old_path: &Path, new_path: &Path) -> Result<Self> {
+    /// Creates a fork of an existing session: a NEW file (new id) whose
+    /// entries copy the source. `id` (E5S12: `--fork` + `--session-id`,
+    /// upstream cli.md: "Combine it with `--fork` to choose the new ID")
+    /// picks the fork's session id; `None` generates a uuid.
+    pub fn fork(old_path: &Path, new_path: &Path, id: Option<&str>) -> Result<Self> {
         let raw = std::fs::read_to_string(old_path)
             .with_context(|| format!("reading session file {}", old_path.display()))?;
         let mut lines = raw.lines();
@@ -1159,7 +1210,9 @@ impl Session {
             .truncate(true)
             .open(new_path)
             .with_context(|| format!("opening fork target {}", new_path.display()))?;
-        let new_id = uuid::Uuid::new_v4().to_string();
+        let new_id = id
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let h = json!({"type":"session","version":3,"id":new_id,"timestamp":now_iso(),
             "cwd":cwd,"parentSession":old_id});
         writeln!(file, "{}", h).context("writing fork header")?;

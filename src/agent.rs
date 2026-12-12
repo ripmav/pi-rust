@@ -627,7 +627,7 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
         }
     };
     if let Some(owner) = ctx.models_json.owner(provider, model_id) {
-        match crate::models_json::build_driver(owner, model_id, &ctx.agent_dir) {
+        match crate::models_json::build_driver(owner, model_id, &ctx.agent_dir, None) {
             Ok(drv) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
@@ -2255,6 +2255,25 @@ fn session_swap_blocked(ctx: &Core, action: &str) -> Result<(), String> {
     }
 }
 
+/// E5S12 bug round 1: the session-swap paths (new/fork/clone/import)
+/// derive the new file's dir from the CURRENT session's path parent. An
+/// in-memory (`--no-session`) session carries the `:memory:` sentinel,
+/// whose parent is `""` — the process CWD — so the swap would write
+/// `<ts>_<uuid>.jsonl` into the user's current directory, breaking the
+/// "no file is ever written" contract. Upstream keeps in-memory sessions
+/// file-less even across newSession (`persist=false`); pi-rust's swap
+/// paths are file-based, so refuse with a typed error instead
+/// (documented in docs/cli-reference.md).
+fn session_swap_needs_file(ctx: &Core, action: &str) -> Result<(), String> {
+    if ctx.session.is_in_memory() {
+        Err(format!(
+            "cannot {action}: the session is in-memory (--no-session) — a session swap writes a new session file"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Upstream `newSession` (the `/new` + RPC `new_session` half): a NEW
 /// session file next to the current one (same dir, same cwd — v0: the
 /// sessionDir IS the current file's directory; an explicit
@@ -2266,6 +2285,7 @@ fn session_swap_blocked(ctx: &Core, action: &str) -> Result<(), String> {
 /// ignored in v0). Returns the new session id.
 pub(crate) fn session_new_apply(ctx: &Core) -> Result<String, String> {
     session_swap_blocked(ctx, "start a new session")?;
+    session_swap_needs_file(ctx, "start a new session")?;
     let cwd = ctx.session.cwd.lock().unwrap().clone();
     let path = ctx.session.path();
     let dir = path
@@ -2292,6 +2312,7 @@ pub(crate) fn session_fork_apply(
     entry_id: &str,
 ) -> Result<(String, String, Vec<Value>), String> {
     session_swap_blocked(ctx, "fork")?;
+    session_swap_needs_file(ctx, "fork")?;
     let entries = ctx.session.entries();
     let entry = entries
         .iter()
@@ -2323,6 +2344,7 @@ pub(crate) fn session_fork_apply(
 /// position. Returns the new session id.
 pub(crate) fn session_clone_apply(ctx: &Core) -> Result<String, String> {
     session_swap_blocked(ctx, "clone")?;
+    session_swap_needs_file(ctx, "clone")?;
     // Upstream: no leaf yet → the typed error, not an empty clone.
     if ctx.session.leaf_id().is_none() {
         return Err("Cannot clone session: no current entry selected".into());
@@ -2509,6 +2531,7 @@ pub(crate) fn session_import_apply(
     input: &str,
 ) -> Result<(String, Option<String>, Vec<Value>), String> {
     session_swap_blocked(ctx, "import")?;
+    session_swap_needs_file(ctx, "import")?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let p = std::path::Path::new(input);
     let src = if p.is_absolute() {

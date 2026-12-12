@@ -335,10 +335,16 @@ impl ModelsJson {
 }
 
 /// Builds the core driver for a core-owned models.json model (E3S1): the
-/// built-in OpenAI driver on the provider's `baseUrl` + resolved `apiKey`.
+/// built-in OpenAI driver on the provider's `baseUrl` + resolved `apiKey`
+/// (the `--api-key` run override wins, E5S12).
 /// Typed errors (no crash): non-`openai-completions` api, missing `baseUrl`,
 /// `!command` keys, unresolvable `$ENV_VAR` references, no credential.
-pub fn build_driver(prov: &Provider, model_id: &str, agent_dir: &Path) -> Result<ProviderDriver> {
+pub fn build_driver(
+    prov: &Provider,
+    model_id: &str,
+    agent_dir: &Path,
+    api_key_override: Option<&str>,
+) -> Result<ProviderDriver> {
     if prov.api.as_deref() != Some("openai-completions") {
         bail!(
             "models.json provider `{}` uses api {:?}, which is not core-native yet (the core streams `openai-completions` only)",
@@ -351,7 +357,10 @@ pub fn build_driver(prov: &Provider, model_id: &str, agent_dir: &Path) -> Result
         .clone()
         .filter(|b| !b.trim().is_empty())
         .with_context(|| format!("models.json provider `{}`: `baseUrl` is required", prov.id))?;
-    let key = resolve_key(prov, agent_dir)?;
+    let key = match api_key_override {
+        Some(k) => k.to_string(),
+        None => resolve_key(prov, agent_dir)?,
+    };
     Ok(ProviderDriver::OpenAi(Arc::new(OpenAiDriver::new(
         base,
         key,
@@ -657,7 +666,7 @@ mod tests {
             api_key: Some("k".into()),
             models: vec![],
         };
-        let e = build_driver(&prov, "m", &d).unwrap_err().to_string();
+        let e = build_driver(&prov, "m", &d, None).unwrap_err().to_string();
         assert!(e.contains("baseUrl"), "{e}");
         let anthro = Provider {
             id: "p".into(),
@@ -666,14 +675,16 @@ mod tests {
             api_key: Some("k".into()),
             models: vec![],
         };
-        let e = build_driver(&anthro, "m", &d).unwrap_err().to_string();
+        let e = build_driver(&anthro, "m", &d, None)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("not core-native yet"), "{e}");
         let cmd = Provider {
             base_url: Some("http://x".into()),
             api_key: Some("!cmd-key".into()),
             ..prov.clone()
         };
-        let e = build_driver(&cmd, "m", &d).unwrap_err().to_string();
+        let e = build_driver(&cmd, "m", &d, None).unwrap_err().to_string();
         assert!(e.contains("not supported"), "{e}");
         // No apiKey → the core credential store (auth.json) applies.
         std::fs::write(
@@ -687,7 +698,7 @@ mod tests {
             ..prov.clone()
         };
         assert!(matches!(
-            build_driver(&stored, "m", &d),
+            build_driver(&stored, "m", &d, None),
             Ok(ProviderDriver::OpenAi(_))
         ));
     }
@@ -709,7 +720,7 @@ mod tests {
             models: vec![],
         };
         std::env::set_var("E3S1_MJ_KEY", "mj-env-key");
-        let drv = build_driver(&prov, "m1", &d).unwrap();
+        let drv = build_driver(&prov, "m1", &d, None).unwrap();
         let turn = drv
             .complete(
                 &[serde_json::json!({"role": "user", "content": "hi"})],
