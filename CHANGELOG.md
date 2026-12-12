@@ -5,6 +5,36 @@ since the first staging release is listed. Dates are tag dates.
 Entries from the first release-please release onward are generated from
 conventional commits (see `README.md` → Releases).
 
+## [1.5.0](https://github.com/ripmav/pi-rust/compare/v1.4.2...v1.5.0) (2026-12-12)
+
+
+### Features
+
+* **cli:** E5S12 slice A — one-shot input, session flags, model/provider flags, print auto-selection ([#237](https://github.com/ripmav/pi-rust/issues/237)) ([964bc43](https://github.com/ripmav/pi-rust/commit/964bc436cac1a3f84984bfc0faa759852c0340c7))
+* **cli:** E5S12 slice B — resource/tool flags, verbosity, --export, auth subcommands ([#239](https://github.com/ripmav/pi-rust/issues/239)) ([adb10e4](https://github.com/ripmav/pi-rust/commit/adb10e4735d8713b9de369bfd20f5dc891e476b0))
+* **codemode:** E5S17 — core-native codemode (embedded QuickJS via rquickjs; completes P1-6) ([#244](https://github.com/ripmav/pi-rust/issues/244)) ([c5d4e0d](https://github.com/ripmav/pi-rust/commit/c5d4e0de2d7a5099f95cdfad066d376382d97ccc))
+* **e5s3:** full RPC command surface (WP10 / E5S3) ([#248](https://github.com/ripmav/pi-rust/issues/248)) ([5103da6](https://github.com/ripmav/pi-rust/commit/5103da6e41d91fd87ce00958bbb4db2e503e5b82))
+* **e5s5:** manual /compact — on-demand compaction with transcript outcome (audit 2.B) ([#226](https://github.com/ripmav/pi-rust/issues/226)) ([534c3ec](https://github.com/ripmav/pi-rust/commit/534c3ec5d0a5a8e06efb72ec1e252cb9fc72d8b7))
+* **e5s5:** session I/O — /export (HTML+JSONL), /import, /share, /bug (completes E5S5) ([#235](https://github.com/ripmav/pi-rust/issues/235)) ([87e7c25](https://github.com/ripmav/pi-rust/commit/87e7c255a452f1badc13e18b1b1f7fe28714a407))
+* **e5s5:** session navigation — /new, /name, /fork, /clone, /tree (+double-Esc), session stats ([#234](https://github.com/ripmav/pi-rust/issues/234)) ([59fb0f1](https://github.com/ripmav/pi-rust/commit/59fb0f1247b78ac46b8a494f346a89f5a4649f14))
+* **e5s6:** slice a — the 15 openai-completions catalog providers as core drivers ([#229](https://github.com/ripmav/pi-rust/issues/229)) ([aa27603](https://github.com/ripmav/pi-rust/commit/aa2760396cc17e9e2c23047c1cf798d0078e917b))
+* **e5s6:** slice b — the anthropic-messages family + per-model API dispatch for the gateways ([#231](https://github.com/ripmav/pi-rust/issues/231)) ([4708600](https://github.com/ripmav/pi-rust/commit/4708600f207a9ac1a1dbf3f71e248a480ecd9fac))
+* **e5s6:** slice c — the special wires: mistral, typesafe, openai-responses, codex-backend ([#232](https://github.com/ripmav/pi-rust/issues/232)) ([92a3f72](https://github.com/ripmav/pi-rust/commit/92a3f72b7f444c0d28658e6d737c6ae3d70bd5fe))
+* first-run experience — no silent fake default (E5S18, audit P0-1) ([#221](https://github.com/ripmav/pi-rust/issues/221)) ([3876283](https://github.com/ripmav/pi-rust/commit/38762831c454eb7c19d3d175a530585ccc6e827d))
+* **mcp:** E5S9 v0 slice — resource tools, pi mcp CLI, /mcp status, mcp.log, mcp_servers section ([#240](https://github.com/ripmav/pi-rust/issues/240)) ([17b23f7](https://github.com/ripmav/pi-rust/commit/17b23f755a43432519a68e8b7cd270e4b1a51710))
+* **provider:** E5S16 — core-native llama provider (GGUF resolution + HF download + streaming) ([#242](https://github.com/ripmav/pi-rust/issues/242)) ([aa120af](https://github.com/ripmav/pi-rust/commit/aa120afa481ee3cc4f91cb4063a0804dc92221c5))
+* **sdk:** E5S14 — in-process embedding SDK (WP11) ([#250](https://github.com/ripmav/pi-rust/issues/250)) ([16676a5](https://github.com/ripmav/pi-rust/commit/16676a5f543ee4f96889bc3f3a081556c16220a5))
+* status bar shows per-turn usage + context usage (E5S20) ([#224](https://github.com/ripmav/pi-rust/issues/224)) ([d944717](https://github.com/ripmav/pi-rust/commit/d9447173ed7c1488ecbab0bfc0708d7c6700742f))
+* thinking content streams into the TUI as a collapsible block (E5S2, display side) ([#223](https://github.com/ripmav/pi-rust/issues/223)) ([6751555](https://github.com/ripmav/pi-rust/commit/675155594e2be5672c20b80f3675854cbbc85902))
+* thinking levels with provider-side effect (E5S2, wire side) ([#222](https://github.com/ripmav/pi-rust/issues/222)) ([559b697](https://github.com/ripmav/pi-rust/commit/559b6971408225bfbb4f0916f8aa85309722086b))
+* **tools:** E5S15 — core-native tool_search (BM25 ranker + MCP-host activation; sidecar hosting removed) ([#241](https://github.com/ripmav/pi-rust/issues/241)) ([6a5fa92](https://github.com/ripmav/pi-rust/commit/6a5fa9265ae0a42369fd07b2dcee03fb8d8e83c9))
+
+
+### Bug Fixes
+
+* **e5s5:** response-order regression — started response precedes run events ([#236](https://github.com/ripmav/pi-rust/issues/236)) ([8e184f9](https://github.com/ripmav/pi-rust/commit/8e184f9edd6eca52fd2fc8fee857fc08d90e1a8e))
+* route core-ext init lines to the TUI log file (audit P2-8) ([#217](https://github.com/ripmav/pi-rust/issues/217)) ([3e3b071](https://github.com/ripmav/pi-rust/commit/3e3b0715bda592f0491303c1293c62be06c8044a))
+
 ## [1.4.2](https://github.com/ripmav/pi-rust/compare/v1.4.1...v1.4.2) (2026-12-03)
 
 
