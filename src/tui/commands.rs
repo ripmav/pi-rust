@@ -179,6 +179,19 @@ pub fn parse_invocation(text: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// The first argument token (upstream `getPathCommandArgument`): the
+/// first whitespace-delimited token, or — for a quoted argument — the
+/// text up to the matching closing quote (so paths with spaces work);
+/// an unbalanced quote yields None (upstream: no path → default).
+pub fn first_arg(args: &str) -> Option<String> {
+    let s = args.trim_start();
+    match s.chars().next() {
+        Some(q @ ('"' | '\'')) => s[1..].find(q).map(|i| s[1..1 + i].to_string()),
+        Some(_) => s.split(char::is_whitespace).next().map(str::to_string),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

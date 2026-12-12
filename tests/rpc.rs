@@ -4,7 +4,7 @@
 //! start(), `prompt` = the command, tool-result = observed events
 //! (toolCallId correlation), quit = SIGTERM -> exit 143.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -1740,14 +1740,24 @@ fn e5s4_rpc_exclude_tools() {
 /// Send one RPC command and return its response (the upstream wire shape
 /// `{id, type: "response", command, success, data?/error?}`). `params` is
 /// the raw JSON tail after the command name (`","name":"x"` style).
+/// Sends one RPC command line. The params object is merged at the top
+/// level (the upstream wire shape — id + type + the command's fields) and
+/// serialized with serde_json, so no path is ever interpolated into a JSON
+/// string by hand (Windows backslashes would not survive that).
 fn rpc_cmd(
     stdin: &mut impl Write,
     sink: &Arc<Mutex<Vec<String>>>,
     id: &str,
     cmd: &str,
-    params: &str,
+    params: &Value,
 ) -> Value {
-    writeln!(stdin, r#"{{"id":"{id}","type":"{cmd}"{params}}}"#).expect("sending {id}");
+    let mut line = serde_json::json!({"id": id, "type": cmd});
+    if let Some(obj) = params.as_object() {
+        for (k, v) in obj {
+            line[k] = v.clone();
+        }
+    }
+    writeln!(stdin, "{line}").expect("sending {id}");
     wait_for(sink, "id", |v| {
         v.get("id").and_then(Value::as_str) == Some(id) && v["type"] == "response"
     })
@@ -1762,6 +1772,13 @@ fn header_of(path: &std::path::Path) -> Value {
             .unwrap(),
     )
     .unwrap()
+}
+
+/// Canonical form for path assertions — the product answers with
+/// canonical paths (via `current_dir()`), and on macOS the temp dir
+/// resolves `/var` → `/private/var`, so string comparison would break.
+fn canon(p: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|e| panic!("canonicalizing {p:?}: {e}"))
 }
 
 /// E5S5: the session lifecycle over the RPC surface — /name (the upstream
@@ -1806,7 +1823,7 @@ fn e5s5_rpc_session_lifecycle() {
         &sink,
         "n0",
         "set_session_name",
-        ", \"name\":\"   \"",
+        &json!({"name":"   "}),
     );
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(r["error"], "Session name cannot be empty", "{r}");
@@ -1816,7 +1833,7 @@ fn e5s5_rpc_session_lifecycle() {
         &sink,
         "n1",
         "set_session_name",
-        r#", "name":"My\n\n  Session""#,
+        &json!({"name":"My\n\n  Session"}),
     );
     assert_eq!(r["success"], true, "{r}");
     let file_raw = std::fs::read_to_string(&session_file).unwrap();
@@ -1828,7 +1845,7 @@ fn e5s5_rpc_session_lifecycle() {
     // ---- /session (stats): shape + the echo turn's counts. The fake
     // driver reports no usage, so tokens/cost are zero (the scan itself
     // is pinned in the session::wp4a_tests unit test).
-    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", "");
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", &json!({}));
     assert_eq!(r["success"], true, "{r}");
     let d = &r["data"];
     assert_eq!(d["sessionId"], orig_id, "{d}");
@@ -1857,7 +1874,7 @@ fn e5s5_rpc_session_lifecycle() {
         .filter_map(|e| e["id"].as_str().map(str::to_string))
         .collect();
     assert_eq!(entry_ids.len(), 3, "{file_raw}");
-    let r = rpc_cmd(&mut stdin, &sink, "t1", "get_tree", "");
+    let r = rpc_cmd(&mut stdin, &sink, "t1", "get_tree", &json!({}));
     assert_eq!(r["success"], true, "{r}");
     let leaf = r["data"]["leafId"].as_str().unwrap();
     assert_eq!(leaf, entry_ids[2].as_str(), "leaf is the last entry: {r}");
@@ -1880,7 +1897,7 @@ fn e5s5_rpc_session_lifecycle() {
     // ---- /fork (get_fork_messages + fork): before-message semantics,
     // the selected text comes back for the editor pre-fill.
     let orig_raw = std::fs::read_to_string(&session_file).unwrap();
-    let r = rpc_cmd(&mut stdin, &sink, "fm1", "get_fork_messages", "");
+    let r = rpc_cmd(&mut stdin, &sink, "fm1", "get_fork_messages", &json!({}));
     assert_eq!(r["success"], true, "{r}");
     let msgs = &r["data"]["messages"];
     assert_eq!(msgs.as_array().unwrap().len(), 1, "{msgs}");
@@ -1892,7 +1909,7 @@ fn e5s5_rpc_session_lifecycle() {
         &sink,
         "f1",
         "fork",
-        &format!(r#", "entryId":"{fork_at}""#),
+        &json!({"entryId": fork_at}),
     );
     assert_eq!(r["success"], true, "{r}");
     assert_eq!(r["data"]["text"], "hello", "selectedText: {r}");
@@ -1900,7 +1917,7 @@ fn e5s5_rpc_session_lifecycle() {
 
     // The fork landed in a NEW file (fork-before-first-message = a fresh
     // session under the parent); the original is untouched.
-    let r = rpc_cmd(&mut stdin, &sink, "st2", "get_session_stats", "");
+    let r = rpc_cmd(&mut stdin, &sink, "st2", "get_session_stats", &json!({}));
     let d = &r["data"];
     let fork_file = d["sessionFile"].as_str().unwrap().to_string();
     assert_ne!(fork_file, session_file.to_string_lossy(), "{d}");
@@ -1926,7 +1943,7 @@ fn e5s5_rpc_session_lifecycle() {
     );
 
     // ---- /clone on an empty session: the upstream typed error.
-    let r = rpc_cmd(&mut stdin, &sink, "c0", "clone", "");
+    let r = rpc_cmd(&mut stdin, &sink, "c0", "clone", &json!({}));
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(
         r["error"], "Cannot clone session: no current entry selected",
@@ -1939,10 +1956,10 @@ fn e5s5_rpc_session_lifecycle() {
     wait_for(&sink, "type", |v| {
         v["type"] == "message_end" && v.to_string().contains("echo: again")
     });
-    let r = rpc_cmd(&mut stdin, &sink, "c1", "clone", "");
+    let r = rpc_cmd(&mut stdin, &sink, "c1", "clone", &json!({}));
     assert_eq!(r["success"], true, "{r}");
     assert_eq!(r["data"]["cancelled"], false, "{r}");
-    let r = rpc_cmd(&mut stdin, &sink, "st3", "get_session_stats", "");
+    let r = rpc_cmd(&mut stdin, &sink, "st3", "get_session_stats", &json!({}));
     let d = &r["data"];
     let clone_file = d["sessionFile"].as_str().unwrap().to_string();
     assert_ne!(clone_file, fork_file, "{d}");
@@ -1950,10 +1967,10 @@ fn e5s5_rpc_session_lifecycle() {
     assert_eq!(d["assistantMessages"], 1, "{d}");
 
     // ---- new_session: a fresh sibling, identity reset, files intact.
-    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", "");
+    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", &json!({}));
     assert_eq!(r["success"], true, "{r}");
     assert_eq!(r["data"]["cancelled"], false, "{r}");
-    let r = rpc_cmd(&mut stdin, &sink, "st4", "get_session_stats", "");
+    let r = rpc_cmd(&mut stdin, &sink, "st4", "get_session_stats", &json!({}));
     let d = &r["data"];
     let new_file = d["sessionFile"].as_str().unwrap().to_string();
     assert_ne!(new_file, clone_file, "{d}");
@@ -2019,17 +2036,17 @@ fn e5s5_rpc_fork_rejects_non_user_entries() {
         &sink,
         "f1",
         "fork",
-        &format!(r#", "entryId":"{assistant_id}""#),
+        &json!({"entryId": assistant_id}),
     );
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(r["error"], "Invalid entry ID for forking", "{r}");
 
-    let r = rpc_cmd(&mut stdin, &sink, "f2", "fork", r#", "entryId":"nope""#);
+    let r = rpc_cmd(&mut stdin, &sink, "f2", "fork", &json!({"entryId":"nope"}));
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(r["error"], "Invalid entry ID for forking", "{r}");
 
     // The session is unchanged: still the original file with the turn.
-    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", "");
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", &json!({}));
     assert_eq!(
         r["data"]["sessionFile"],
         session_file.to_string_lossy().into_owned(),
@@ -2090,7 +2107,7 @@ fn e5s5_rpc_session_swap_rejected_while_turn_in_flight() {
 
     // ---- All three swaps: the typed rejection naming the blocked action
     // (the repo's RPC error object, not a panic and not a silent no-op).
-    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", "");
+    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", &json!({}));
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(
         r["error"], "cannot start a new session while a turn is in progress",
@@ -2115,12 +2132,12 @@ fn e5s5_rpc_session_swap_rejected_while_turn_in_flight() {
         &sink,
         "fk1",
         "fork",
-        &format!(r#", "entryId":"{user_id}""#),
+        &json!({"entryId": user_id}),
     );
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(r["error"], "cannot fork while a turn is in progress", "{r}");
 
-    let r = rpc_cmd(&mut stdin, &sink, "cl1", "clone", "");
+    let r = rpc_cmd(&mut stdin, &sink, "cl1", "clone", &json!({}));
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(
         r["error"], "cannot clone while a turn is in progress",
@@ -2160,7 +2177,7 @@ fn e5s5_rpc_session_swap_rejected_while_turn_in_flight() {
 
     // The session still points at the original file, and no sibling
     // session file was created by the rejected swaps.
-    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", "");
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", &json!({}));
     assert_eq!(
         r["data"]["sessionFile"],
         session_file.to_string_lossy().into_owned(),
@@ -2274,7 +2291,7 @@ fn e5s5_rpc_session_swap_rejected_at_acceptance() {
         "the mock's reply landed: {raw}"
     );
 
-    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", "");
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", &json!({}));
     assert_eq!(
         r["data"]["sessionFile"],
         session_file.to_string_lossy().into_owned(),
@@ -2344,18 +2361,18 @@ fn e5s5_rpc_new_session_works_after_errored_turn() {
         &sink,
         "p1",
         "prompt",
-        r#", "message":"boom please""#,
+        &json!({"message":"boom please"}),
     );
     assert_eq!(r["success"], true, "{r}");
     wait_for(&sink, "type", |v| v["type"] == "agent_settled");
 
     // (1) The error path cleared run_active: new_session works again.
-    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", "");
+    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", &json!({}));
     assert_eq!(
         r["success"], true,
         "new_session after the errored turn: {r}"
     );
-    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", "");
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", &json!({}));
     assert_ne!(
         r["data"]["sessionFile"],
         session_file.to_string_lossy().into_owned(),
@@ -2364,10 +2381,16 @@ fn e5s5_rpc_new_session_works_after_errored_turn() {
 
     // (2) The failed run exited the agent loop (channel dropped): a
     // prompt into the dead channel must not stick run_active.
-    let r = rpc_cmd(&mut stdin, &sink, "p2", "prompt", r#", "message":"late""#);
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "p2",
+        "prompt",
+        &json!({"message":"late"}),
+    );
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(r["error"], "Agent is not running", "{r}");
-    let r = rpc_cmd(&mut stdin, &sink, "ns2", "new_session", "");
+    let r = rpc_cmd(&mut stdin, &sink, "ns2", "new_session", &json!({}));
     assert_eq!(r["success"], true, "the swap gate is not stuck: {r}");
 
     drop(stdin);
@@ -2420,7 +2443,7 @@ fn e5s5_rpc_new_session_rejected_on_acceptance_race() {
         r#"{{"id":"p1","type":"prompt","message":"hello race"}}"#
     )
     .unwrap();
-    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", "");
+    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", &json!({}));
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(
         r["error"], "cannot start a new session while a turn is in progress",
@@ -2472,7 +2495,7 @@ fn e5s5_rpc_new_session_rejected_on_acceptance_race() {
 
     // No over-blocking: after the turn settles the flag is cleared and
     // new_session works again (a NEW session file is created).
-    let r = rpc_cmd(&mut stdin, &sink, "ns2", "new_session", "");
+    let r = rpc_cmd(&mut stdin, &sink, "ns2", "new_session", &json!({}));
     assert_eq!(
         r["success"], true,
         "after the turn settles the swap gate is open again: {r}"
@@ -2547,10 +2570,883 @@ fn e5s5_rpc_new_session_after_errored_turn() {
     // gate is OPEN again: the errored turn cleared the flag set at
     // acceptance. A stuck-true flag would reject with "while a turn is
     // in progress" forever.
-    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", "");
+    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", &json!({}));
     assert_eq!(
         r["success"], true,
         "the errored turn must not leave the session-swap gate stuck: {r}"
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// =====================================================================
+// E5S5 slice 3: session I/O — /export (JSONL + HTML), /import, /share,
+// /bug over the RPC surface (the TUI closures call the same core apply
+// functions).
+// =====================================================================
+
+/// E5S5: `export_jsonl` — the upstream `serializeSessionBranch` shape:
+/// the header (fresh timestamp, same id/cwd) + the active branch with the
+/// parentId links re-linearized (first null). The content is line-level
+/// identical to the session entries (ids kept, order kept).
+#[test]
+fn e5s5_rpc_export_jsonl() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-exp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    writeln!(
+        stdin,
+        r#"{{"id":"p1","type":"prompt","message":"hello export"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+
+    // The session entries (root→leaf) as written by the turn.
+    let session_raw = std::fs::read_to_string(&session_file).unwrap();
+    let session_lines: Vec<Value> = session_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let session_id = session_lines[0]["id"].as_str().unwrap().to_string();
+    let entries: Vec<Value> = session_lines[1..].to_vec();
+
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "e1",
+        "export_jsonl",
+        &json!({"outputPath":"out.jsonl"}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    let out_path = tmp.join("out.jsonl");
+    assert_eq!(
+        canon(std::path::Path::new(r["data"]["path"].as_str().unwrap())),
+        canon(&out_path),
+        "{r}"
+    );
+    let out_raw = std::fs::read_to_string(&out_path).unwrap();
+    let out_lines: Vec<Value> = out_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // Header: the session's own id/cwd, a FRESH timestamp.
+    assert_eq!(out_lines[0]["type"], "session");
+    assert_eq!(out_lines[0]["version"], 3);
+    assert_eq!(out_lines[0]["id"], session_id, "{r}");
+    // The header's cwd is the process cwd. Compare canonical forms of
+    // BOTH sides: on Windows the process cwd (from %TEMP%) is in 8.3
+    // short form (RUNNER~1) while canonicalize returns the long form.
+    assert_eq!(
+        canon(std::path::Path::new(out_lines[0]["cwd"].as_str().unwrap())),
+        canon(&tmp),
+        "{r}"
+    );
+    // Entries: the active branch, ids kept, parentId re-linearized.
+    let out_entries = &out_lines[1..];
+    assert_eq!(
+        out_entries.len(),
+        entries.len(),
+        "same entry count: {out_raw}"
+    );
+    assert!(out_entries[0]["parentId"].is_null(), "first entry is root");
+    for (i, (a, b)) in entries.iter().zip(out_entries.iter()).enumerate() {
+        assert_eq!(a["id"], b["id"], "entry {i} id kept: {out_raw}");
+        assert_eq!(a["type"], b["type"], "entry {i} type: {out_raw}");
+        if i > 0 {
+            assert_eq!(
+                b["parentId"],
+                out_entries[i - 1]["id"],
+                "entry {i} parented to its predecessor: {out_raw}"
+            );
+        }
+    }
+    // The user message text survived the export.
+    assert!(out_raw.contains("hello export"), "{out_raw}");
+
+    // The default name (no outputPath): `session-<ts>.jsonl` in the cwd.
+    let before: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let r = rpc_cmd(&mut stdin, &sink, "e2", "export_jsonl", &json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    let default_name = r["data"]["path"].as_str().unwrap().to_string();
+    let new: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !before.contains(n))
+        .collect();
+    assert_eq!(new.len(), 1, "exactly one new file: {new:?}");
+    assert!(
+        new[0].starts_with("session-") && new[0].ends_with(".jsonl"),
+        "{new:?}"
+    );
+    assert!(default_name.ends_with(&new[0]), "{r}");
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S5: `export_html` — the transcript content (user + assistant echo),
+/// the structure (message cards, the stats block), and escaping of
+/// HTML-sensitive transcript content.
+#[test]
+fn e5s5_rpc_export_html() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-html-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    writeln!(
+        stdin,
+        r#"{{"id":"p1","type":"prompt","message":"hello <html> & co"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+
+    let session_id = header_of(&session_file)["id"].as_str().unwrap().to_string();
+
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "e1",
+        "export_html",
+        &json!({"outputPath":"out.html"}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    let out_path = tmp.join("out.html");
+    assert_eq!(
+        canon(std::path::Path::new(r["data"]["path"].as_str().unwrap())),
+        canon(&out_path),
+        "{r}"
+    );
+    let html = std::fs::read_to_string(&out_path).unwrap();
+
+    // Basic structure.
+    for needle in [
+        "<!DOCTYPE html>",
+        "<title>pi-rust session",
+        "class=\"message user\"",
+        "class=\"message assistant\"",
+    ] {
+        assert!(html.contains(needle), "missing {needle}");
+    }
+    // The transcript content (the user text ESCAPED, the echo reply).
+    assert!(
+        html.contains("hello &lt;html&gt; &amp; co"),
+        "user text escaped:\n{html}"
+    );
+    assert!(
+        html.contains("echo: hello"),
+        "assistant echo present:\n{html}"
+    );
+    assert!(
+        !html.contains("<html> & co</div>"),
+        "raw transcript HTML must stay escaped"
+    );
+    // The identity + the stats block.
+    assert!(html.contains(&session_id), "session id:\n{html}");
+    assert!(
+        html.contains("1 user, 1 assistant"),
+        "message counts:\n{html}"
+    );
+    assert!(html.contains("Cost:"), "cost stat:\n{html}");
+
+    // The default name (no outputPath): `pi-rust-session-<basename>.html`
+    // in the cwd.
+    let before: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let r = rpc_cmd(&mut stdin, &sink, "e2", "export_html", &json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    let new: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !before.contains(n))
+        .collect();
+    assert_eq!(
+        new,
+        vec!["pi-rust-session-s.html"],
+        "upstream default name: {new:?}"
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S5: the /export → /import round-trip — the exported file is imported
+/// (upstream importFromJsonl: the session swaps to it, its id + cwd
+/// preserved) and RESUMABLE (a new turn appends to the imported file).
+/// A second import of an existing name gets the upstream `-1` suffix
+/// (never an overwrite).
+#[test]
+fn e5s5_rpc_import_roundtrip() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    // A turn, then export it to the session dir (tmp — the store dir).
+    writeln!(
+        stdin,
+        r#"{{"id":"p1","type":"prompt","message":"before import"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+    let exported = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "e1",
+        "export_jsonl",
+        &json!({"outputPath":"exp.jsonl"}),
+    );
+    assert_eq!(exported["success"], true, "{exported}");
+    let orig_id = header_of(&session_file)["id"].as_str().unwrap().to_string();
+    let exported_raw = std::fs::read_to_string(tmp.join("exp.jsonl")).unwrap();
+
+    // A fresh session in between (the import must REPLACE it).
+    let r = rpc_cmd(&mut stdin, &sink, "ns1", "new_session", &json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    let fresh_file = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", &json!({}))["data"]
+        ["sessionFile"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        canon(std::path::Path::new(&fresh_file)),
+        canon(&session_file),
+        "{fresh_file}"
+    );
+
+    // The import: the active session becomes the exported file (same id,
+    // the source already in the store dir is used in place).
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "i1",
+        "import_session",
+        &json!({"path":"exp.jsonl"}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["data"]["sessionId"], orig_id, "id preserved: {r}");
+    assert_eq!(r["data"]["cancelled"], false, "{r}");
+    assert_eq!(
+        canon(std::path::Path::new(
+            r["data"]["sessionFile"].as_str().unwrap()
+        )),
+        canon(&tmp.join("exp.jsonl")),
+        "{r}"
+    );
+
+    // Resumable: a new turn appends to the IMPORTED file.
+    writeln!(
+        stdin,
+        r#"{{"id":"p2","type":"prompt","message":"after import"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| {
+        v["type"] == "message_end" && v.to_string().contains("echo: after import")
+    });
+    let imported_raw = std::fs::read_to_string(tmp.join("exp.jsonl")).unwrap();
+    // The transcript is the exported transcript + the new turn.
+    assert!(
+        imported_raw.starts_with(&exported_raw),
+        "the export's lines are the file's prefix (identical transcript)"
+    );
+    assert!(imported_raw.contains("after import"), "{imported_raw}");
+    let r = rpc_cmd(&mut stdin, &sink, "st2", "get_session_stats", &json!({}));
+    assert_eq!(r["data"]["sessionId"], orig_id, "{r}");
+    assert_eq!(r["data"]["userMessages"], 2, "{r}");
+    // The original session file is untouched.
+    let orig_header = header_of(&session_file);
+    assert!(
+        std::fs::read_to_string(&session_file)
+            .unwrap()
+            .contains("before import"),
+        "the original kept its turn"
+    );
+    let _ = orig_header;
+
+    // The `-1` suffix: a source OUTSIDE the store dir (upstream:
+    // `sourceAlreadyStored` reuses in place, no suffix — that was the
+    // first import; a copied source whose name already exists in the
+    // store gets the upstream `-1` suffix, never an overwrite). A /new
+    // first, then the external file imported twice.
+    let r = rpc_cmd(&mut stdin, &sink, "ns2", "new_session", &json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    let ext_dir = tmp.join("external");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let ext_file = ext_dir.join("exp.jsonl");
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "e3",
+        "export_jsonl",
+        &json!({ "outputPath": ext_file.to_string_lossy() }),
+    );
+    assert_eq!(r["success"], true, "{r}");
+
+    let before: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "i2",
+        "import_session",
+        &json!({ "path": ext_file.to_string_lossy() }),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(
+        canon(std::path::Path::new(
+            r["data"]["sessionFile"].as_str().unwrap()
+        )),
+        canon(&tmp.join("exp-1.jsonl")),
+        "the store's exp.jsonl exists → the copy is name-suffixed, never an overwrite: {r}"
+    );
+    let after: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !before.contains(n))
+        .collect();
+    assert_eq!(
+        after,
+        vec!["exp-1.jsonl"],
+        "exactly the suffixed copy: {after:?}"
+    );
+
+    // The usage error: no path argument.
+    let r = rpc_cmd(&mut stdin, &sink, "i3", "import_session", &json!({}));
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(r["error"], "Usage: /import <path.jsonl>", "{r}");
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S5: /import validation — the corrupt and truncated fixture files
+/// (tests/fixtures/session-import) fail with the typed, actionable error
+/// naming the file + the problem, and the store stays UNCHANGED (no
+/// partial import; upstream parity: copy → open, a failed open drops
+/// the copy, so no stray file).
+#[test]
+fn e5s5_rpc_import_rejects_corrupt_files() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-corrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    // The fixtures live in the repo (tests/fixtures/session-import).
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/session-import");
+    let corrupt = fixture_dir.join("corrupt-line.jsonl");
+    let truncated = fixture_dir.join("truncated-chain.jsonl");
+
+    // Corrupt JSON line: the error names the file + the line + the problem.
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "i1",
+        "import_session",
+        &json!({ "path": corrupt.to_string_lossy() }),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    let err = r["error"].as_str().unwrap().to_string();
+    assert!(err.contains("corrupt-line.jsonl"), "the file: {err}");
+    assert!(err.contains("not valid JSON"), "the problem: {err}");
+    assert!(err.contains("line 3"), "the line: {err}");
+
+    // The truncated chain: the missing parent id is named.
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "i2",
+        "import_session",
+        &json!({ "path": truncated.to_string_lossy() }),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    let err = r["error"].as_str().unwrap().to_string();
+    assert!(err.contains("unknown parent"), "the problem: {err}");
+    assert!(err.contains("missing999"), "the missing id: {err}");
+
+    // A missing file: the typed not-found error.
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "i3",
+        "import_session",
+        &json!({"path":"nope.jsonl"}),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("Session file not found"),
+        "{r}"
+    );
+
+    // The store is unchanged: the session is still the original file, and
+    // NO copy of the corrupt/truncated files landed in the store dir.
+    let r = rpc_cmd(&mut stdin, &sink, "st1", "get_session_stats", &json!({}));
+    assert_eq!(
+        r["data"]["sessionFile"],
+        session_file.to_string_lossy().into_owned(),
+        "{r}"
+    );
+    let files: Vec<String> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !files
+            .iter()
+            .any(|f| f.starts_with("corrupt-line") || f.starts_with("truncated")),
+        "no stray copy in the store: {files:?}"
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S5: /import accepts v1/v2 session files — upstream auto-migrates
+/// them to v3 on load (session-format.md: "existing sessions are
+/// automatically migrated to the current version (v3) when loaded"). The
+/// load rewrites the imported copy to v3 in place (upstream
+/// `_loadEntries`), the source file is never touched, and the imported
+/// session is resumable (a turn appends to the migrated file).
+#[test]
+fn e5s5_rpc_import_old_versions() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-oldver-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/session-import");
+
+    // v1: no version in the header, no id/parentId, a compaction with
+    // firstKeptEntryIndex — the import migrates to v3.
+    let v1_src = fixture_dir.join("v1-linear.jsonl");
+    let v1_before = std::fs::read_to_string(&v1_src).unwrap();
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "v1",
+        "import_session",
+        &json!({"path": v1_src.to_string_lossy()}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(
+        r["data"]["sessionId"], "oldv1sess001",
+        "the source's id: {r}"
+    );
+    let v1_file = r["data"]["sessionFile"].as_str().unwrap().to_string();
+    assert_eq!(
+        canon(std::path::Path::new(&v1_file)),
+        canon(&tmp.join("v1-linear.jsonl")),
+        "{r}"
+    );
+    // The store copy is v3 on disk (the load rewrites a migrated file).
+    let v1_raw = std::fs::read_to_string(&v1_file).unwrap();
+    let v1_lines: Vec<Value> = v1_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(v1_lines[0]["version"], 3, "migrated to v3: {v1_raw}");
+    assert_eq!(
+        v1_lines[1]["id"].as_str().unwrap().len(),
+        8,
+        "ids assigned: {v1_raw}"
+    );
+    assert!(
+        v1_lines[1]["parentId"].is_null(),
+        "first entry is root: {v1_raw}"
+    );
+    assert_eq!(
+        v1_lines[2]["parentId"], v1_lines[1]["id"],
+        "chained: {v1_raw}"
+    );
+    // The compaction's file position (2 = the assistant, header = 0) is
+    // mapped to that entry's id; the index itself is gone.
+    let comp = &v1_lines[3];
+    assert_eq!(
+        comp["firstKeptEntryId"], v1_lines[2]["id"],
+        "index → id: {v1_raw}"
+    );
+    assert!(comp.get("firstKeptEntryIndex").is_none(), "{v1_raw}");
+    // Resumable: a turn appends to the migrated file.
+    writeln!(
+        stdin,
+        r#"{{"id":"p1","type":"prompt","message":"after v1 import"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| {
+        v["type"] == "message_end" && v.to_string().contains("echo: after v1 import")
+    });
+    let v1_raw2 = std::fs::read_to_string(&v1_file).unwrap();
+    assert!(v1_raw2.contains("after v1 import"), "{v1_raw2}");
+    assert!(
+        v1_raw2.lines().next().unwrap().contains("\"version\":3"),
+        "{v1_raw2}"
+    );
+    // The source file is never touched (still v1 on disk).
+    assert_eq!(
+        std::fs::read_to_string(&v1_src).unwrap(),
+        v1_before,
+        "the source is not migrated in place"
+    );
+
+    // v2: the ids are kept, the hookMessage role is renamed to custom.
+    let v2_src = fixture_dir.join("v2-header.jsonl");
+    let v2_before = std::fs::read_to_string(&v2_src).unwrap();
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "v2",
+        "import_session",
+        &json!({"path": v2_src.to_string_lossy()}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(
+        r["data"]["sessionId"], "oldversion001",
+        "the source's id: {r}"
+    );
+    let v2_file = r["data"]["sessionFile"].as_str().unwrap().to_string();
+    assert_eq!(
+        canon(std::path::Path::new(&v2_file)),
+        canon(&tmp.join("v2-header.jsonl")),
+        "{r}"
+    );
+    let v2_raw = std::fs::read_to_string(&v2_file).unwrap();
+    let v2_lines: Vec<Value> = v2_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(v2_lines[0]["version"], 3, "migrated to v3: {v2_raw}");
+    assert_eq!(v2_lines[1]["id"], "c1", "v2 ids kept: {v2_raw}");
+    assert_eq!(
+        v2_lines[2]["message"]["role"], "custom",
+        "hookMessage → custom: {v2_raw}"
+    );
+    // Resumable.
+    writeln!(
+        stdin,
+        r#"{{"id":"p2","type":"prompt","message":"after v2 import"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| {
+        v["type"] == "message_end" && v.to_string().contains("echo: after v2 import")
+    });
+    let v2_raw2 = std::fs::read_to_string(&v2_file).unwrap();
+    assert!(v2_raw2.contains("after v2 import"), "{v2_raw2}");
+    // The v2 source is untouched too.
+    assert_eq!(
+        std::fs::read_to_string(&v2_src).unwrap(),
+        v2_before,
+        "the source is not migrated in place"
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S5: /share (upstream shareSession, the local part) — the artifacts
+/// land in a `pi-share-*` temp dir: the share JSONL (the branch + the
+/// trailing `pi.share` custom entry parented to the leaf) and the HTML
+/// export (the transcript content). The v0 note (no hosted upload) is
+/// carried in the response.
+#[test]
+fn e5s5_rpc_share_writes_the_artifacts() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-share-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    writeln!(
+        stdin,
+        r#"{{"id":"p1","type":"prompt","message":"share me"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+
+    let r = rpc_cmd(&mut stdin, &sink, "sh1", "share_session", &json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    let dir = r["data"]["dir"].as_str().unwrap().to_string();
+    assert!(
+        dir.contains("pi-share-"),
+        "the upstream temp dir convention: {dir}"
+    );
+    assert!(
+        r["data"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("no hosted share"),
+        "the v0 gap is documented in the response: {r}"
+    );
+
+    // The share JSONL: header + branch + the trailing pi.share entry.
+    let jsonl_path = dir.clone() + "/session.jsonl";
+    let jsonl_raw = std::fs::read_to_string(&jsonl_path).unwrap();
+    let lines: Vec<Value> = jsonl_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["type"], "session");
+    let trailing = lines.last().unwrap();
+    assert_eq!(trailing["type"], "custom", "{jsonl_raw}");
+    assert_eq!(trailing["customType"], "pi.share", "{jsonl_raw}");
+    assert_eq!(
+        trailing["parentId"],
+        lines[lines.len() - 2]["id"],
+        "parented to the leaf: {jsonl_raw}"
+    );
+    assert!(
+        trailing["data"].get("systemPrompt").is_some(),
+        "the viewer metadata: {jsonl_raw}"
+    );
+    assert!(
+        trailing["data"].get("tools").is_some(),
+        "the viewer metadata: {jsonl_raw}"
+    );
+    // The transcript content survived.
+    assert!(jsonl_raw.contains("share me"), "{jsonl_raw}");
+
+    // The HTML: the transcript content + the structure.
+    let html_path = format!("{dir}/session.html");
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("share me"), "transcript in the HTML: {html}");
+    assert!(html.contains("class=\"message user\""), "{html}");
+
+    // The session file itself is untouched (no pi.share entry in it).
+    assert!(
+        !std::fs::read_to_string(&session_file)
+            .unwrap()
+            .contains("pi.share"),
+        "the share entry is export-only, not persisted"
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "EOF must exit 0");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// E5S5: /bug (upstream reportBug, the local part) — the paste-ready
+/// report file in the cwd with the expected fields (version, model,
+/// session identity + stats, the hint, the transcript, the diagnostics
+/// section) + the `pi.bug-report` record entry in the session file.
+#[test]
+fn e5s5_rpc_bug_report_content() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s5-bug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let session_file = tmp.join("s.jsonl");
+
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--agent-dir",
+            &tmp.join("agent").to_string_lossy(),
+            "--session-file",
+            &session_file.to_string_lossy(),
+        ],
+        &[],
+    );
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(&mut child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+
+    writeln!(
+        stdin,
+        r#"{{"id":"p1","type":"prompt","message":"hello bug"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+    let session_id = header_of(&session_file)["id"].as_str().unwrap().to_string();
+
+    let r = rpc_cmd(
+        &mut stdin,
+        &sink,
+        "b1",
+        "bug_report",
+        &json!({"hint":"the tree view broke"}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    let report_path = r["data"]["path"].as_str().unwrap().to_string();
+    let report_id = r["data"]["id"].as_str().unwrap().to_string();
+    assert!(
+        report_path.ends_with(&format!("pi-bug-report-{report_id}.md")),
+        "{r}"
+    );
+    assert!(
+        canon(std::path::Path::new(&report_path)).starts_with(canon(&tmp)),
+        "in the cwd: {r}"
+    );
+
+    let report = std::fs::read_to_string(&report_path).unwrap();
+    // The expected fields (upstream collectBugReportMetadata shape).
+    assert!(report.contains("# pi-rust bug report"), "{report}");
+    assert!(
+        report.contains(&format!("- Report ID: {report_id}")),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("- pi-rust version: {}", env!("CARGO_PKG_VERSION"))),
+        "the version: {report}"
+    );
+    assert!(report.contains("- provider: fake"), "the model: {report}");
+    assert!(report.contains("- model: fake"), "the model: {report}");
+    assert!(report.contains("- thinking level: "), "{report}");
+    assert!(
+        report.contains(&format!("- id: {session_id}")),
+        "the session: {report}"
+    );
+    assert!(
+        report.contains(&format!("- file: {}", session_file.to_string_lossy())),
+        "the session file: {report}"
+    );
+    assert!(report.contains("- messages: 2"), "the stats: {report}");
+    assert!(
+        report.contains("## Diagnostics"),
+        "the diagnostics: {report}"
+    );
+    assert!(report.contains("(none)"), "no failed turns: {report}");
+    // The hint (the user's steps) + the transcript.
+    assert!(report.contains("## Description"), "{report}");
+    assert!(report.contains("the tree view broke"), "the hint: {report}");
+    assert!(report.contains("hello bug"), "the transcript: {report}");
+    assert!(
+        report.contains("echo: hello bug"),
+        "the transcript: {report}"
+    );
+
+    // The session record entry (upstream recordInSession).
+    let session_raw = std::fs::read_to_string(&session_file).unwrap();
+    assert!(
+        session_raw.contains("pi.bug-report"),
+        "the record entry persisted: {session_raw}"
+    );
+    let record: Vec<Value> = session_raw
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|e: &Value| e.get("customType").and_then(Value::as_str) == Some("pi.bug-report"))
+        .collect();
+    assert_eq!(record.len(), 1, "{session_raw}");
+    assert_eq!(record[0]["data"]["id"], report_id, "{record:?}");
+    assert_eq!(record[0]["data"]["delivery"], "file", "{record:?}");
+    assert_eq!(
+        record[0]["data"]["hint"], "the tree view broke",
+        "{record:?}"
     );
 
     drop(stdin);

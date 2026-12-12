@@ -18,7 +18,7 @@
 | P0-2 System-Prompt + Kontext-Discovery | E5S1 | ✅ done (Audit-Zeile veraltet, s. Anhang) | #219 |
 | P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | ✅ **done** (24/24 — alle 43/43 Catalog-Provider erreichbar; E5S6-Stack PRs #229, #231, #232) | #229, #231, #232 |
 | P1-1 Tools 4/8 + Tool-Selection | E5S4 | ✅ done | #220 |
-| P1-2 In-Session-Verwaltung + Output | E5S5 | 🟡 **partial** (`/compact` + Navigation/Slices: `/new`, `/tree`+double-Esc, `/fork`, `/clone`, `/name`, `/session`-Stats, RPC-Session-Commands; `/import`/`/export`/`/share`/`/bug` offen) | #226 |
+| P1-2 In-Session-Verwaltung + Output | E5S5 | ✅ **done** (alle Slices: `/compact`, `/new`, `/tree`+double-Esc, `/fork`, `/clone`, `/name`, `/session`-Stats, `/import`, `/export` (HTML/JSONL), `/share` + `/bug` (lokal — hosted-Upload dokumentierte v0-Lücke), RPC-Session-Commands inkl. `export_html`/`export_jsonl`/`import_session`/`share_session`/`bug_report`) | #226, WP4b |
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
 | P1-4 CLI-Fläche dünn | E5S12 | ❌ nicht angefangen | — |
 | P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ❌ nicht angefangen | — |
@@ -43,7 +43,7 @@ angebrochen.
 
 ## Nicht fertig (2)
 
-### P1-2 — In-Session-Session-Management + Session-Output (E5S5) — **partial**
+### P1-2 — In-Session-Session-Management + Session-Output (E5S5) — **done**
 
 **Fertig (Slice 1, PR #226):** `/compact [instructions]` im TUI führt die
 bestehende Compaction-Pfad on-demand aus (`compact_on_demand`,
@@ -88,21 +88,128 @@ Upstream-Semantik (pin 64a15f4):
   `tui::tests::wp4a_*`); TUI-Dispatch-Tests für alle sechs Commands und den
   double-Esc.
 
-**Offen — die restlichen E5S5-Acceptance-Commands antworten noch
-"not supported in v0"** (Fall-through `src/tui/mod.rs:556`):
+**Fertig (Slice 3 / WP4b, 2026-12-07):** die Session-I/O-Commands nach
+Upstream-Semantik (pin 64a15f4), Core-Logik in `src/session_io.rs` +
+Apply-Funktionen in `src/agent.rs`:
+
+- `/export [path]` — Upstream-`handleExportCommand`: `.jsonl`-Argument →
+  JSONL (Upstream-`serializeSessionBranch`: Header mit frischem Timestamp +
+  aktive Branch root→leaf mit re-linearisierten `parentId`), sonst HTML
+  (Upstream-`exportToHtml`-Semantik: self-contained Transcript mit
+  Nachrichten, Tool-Calls/Results, Thinking, Modell-/Compaction-Changes +
+  Global-Stats: Zählungen, Tokens, Cost; System-Prompt + Tool-Schemas als
+  zusammenklappbare Blöcke — die v0-Abweichung: server-side gerendert statt
+  JS-Template, gleicher Inhalt/Aufbau, keine byte-identischen Bytes);
+  Default-Namen im CWD (`session-<ts>.jsonl`, `pi-rust-session-<basename>.html`).
+- `/import <path.jsonl>` — Upstream-`importFromJsonl`: Copy in das Session-Dir
+  (Basename erhalten; bestehender Name → Upstream-`-1`/`-2`-Suffix,
+  niemals Overwrite; `sourceAlreadyStored` wird in-place wiederverwendet),
+  dann Open der Copy: die `Session::load` VALIDIERT (corrupt/truncated →
+  typisierte, actionable Fehler mit Datei + Problem, z.B. `line 3 of … is
+  not valid JSON`; bei Fehlschlag wird die Copy entfernt — Store bleibt
+  unverändert, kein Partial-Import; Reihenfolge jetzt Upstream-parität:
+  copy → open, die frühere v0-Abweichung „validiert vor dem Copy“ ist weg)
+  und MIGRIERT v1/v2-Dateien automatisch auf v3 (Upstream-`migrateV1ToV2`/
+  `migrateV2ToV3`: v1 → `id`/`parentId`-Kette + Compaction-
+  `firstKeptEntryIndex` → `firstKeptEntryId`; v2 → `hookMessage`-Role →
+  `custom`; die Copy wird als v3 neu geschrieben, die Quelldatei bleibt
+  unverändert — `session-format.md`: Legacy-Dateien werden bei der Load
+  migriert). Danach Session-Swap (ID + CWD der Datei bleiben erhalten →
+  resumable); v0-Lücke: das Upstream-Confirm-Dialog fehlt.
+- `/share` — Upstream-`shareSession`, der lokale Teil: Share-JSONL
+  (Branch + trailing `pi.share`-Custom-Entry mit System-Prompt +
+  Tool-Schemas, Upstream-`createShareTrailingEntries`-Form) + HTML-Export in
+  einem `pi-share-<uuid>`-Tempdir; v0-Lücke: der Hosted-Upload (Radius-
+  Gateway, `gh gist`-Fallback) braucht einen Service → Artefakte bleiben auf
+  Disk, die Antwort trägt die Lücke als Note.
+- `/bug [description]` — Upstream-`reportBug`, der lokale Teil:
+  Paste-ready-Report `pi-bug-report-<id>.md` im CWD (Upstream-
+  `collectBugReportMetadata`/`collectBugReportDiagnostics`-Form: pi-rust-
+  Version/Plattform, Modell + Thinking-Level, Session-ID/Datei/CWD/Stats,
+  fehlgeschlagene Assistant-Turns, Transcript) + `pi.bug-report`-Session-
+  Record-Entry (Upstream-`recordInSession`); v0-Lücken: kein Zip, kein
+  Upload (kein Issue-Tracker-Post), kein Modell-geschriebener Summary.
+- RPC: `export_html` (Upstream-RPC-Command, `outputPath` → `{path}`),
+  `export_jsonl` (pi-rust-Zusatz für den TUI-`.jsonl`-Pfad),
+  `import_session`, `share_session`, `bug_report` (Upstream hat diese drei
+  nur im TUI; Command-Namen im pi-rust-Hausstil).
+- E2E: `tests/rpc.rs` (`e5s5_rpc_export_jsonl` — Byte/Zeilen-Prüfung,
+  `e5s5_rpc_export_html` — Inhalts-/Struktur-/Escape-Prüfung, `e5s5_rpc_
+  import_roundtrip` — export→import→Resumable + `-1`-Suffix, `e5s5_rpc_
+  import_rejects_corrupt_files` — typisierte Fehler + unveränderter Store,
+  `e5s5_rpc_import_old_versions` — v1/v2-Import: Migration auf v3 in der
+  Store-Copy + Resumable + Quelle unverändert, `e5s5_rpc_share_writes_the_
+  artifacts`, `e5s5_rpc_bug_report_content`) +
+  Unit-Tests (`session_io::wp4b_tests`, `session::wp4b_import_tests` —
+  hostile Files + v1/v2-Fixtures in `tests/fixtures/session-import/`);
+  `Session::load`-Fehler jetzt mit Zeilennummer + fehlender Parent-ID
+  (actionable Import-Validierung).
+  Alle RPC-Commands werden mit `serde_json` gebaut (keine rohe Pfad-
+  Interpolation in JSON-Strings — Windows-portabel), und Pfad-Assertions
+  kanonisieren beide Seiten (macOS `/var` → `/private/var`).
+
+**Completeness Round 1 (2026-12-07):** Review-Gap „v1/v2-Import-Akzeptanz“
++ CI-Portabilität (macOS/Windows): Upstream akzeptiert v1/v2-Session-Dateien
+beim Import (Auto-Migration auf v3 bei der Load — `session-format.md`
+§Session Version, `migrateV1ToV2`/`migrateV2ToV3` in `session-manager.ts`).
+Portiert nach `Session::load` (`migrate_to_v3`): v1 → `id`/`parentId`-Kette
+(8-Zeichen-IDs, Collision-geprüft) + Compaction-`firstKeptEntryIndex` (volle
+Datei-Position, Header = 0) → `firstKeptEntryId`; v2 → `hookMessage`-Role →
+`custom`; Header auf `version: 3`. Die migrierte Datei wird in-place als v3
+neu geschrieben (Upstream-`_loadEntries` rewrites immediately after a
+migration) — beim Import ist das die Store-Copy, die Quelldatei bleibt
+unverändert; beim Resume (`--session-file`/Picker) die geladene Datei selbst.
+`/import`-Reihenfolge jetzt Upstream-parität (copy → open; Copy bei
+Fehlschlag entfernt, `sourceAlreadyStored` via Datei-Identität statt
+String-Vergleich — macOS-`/var`→`/private/var`). macOS-E2E: die 4 gefallenen
+Pfad-Assertions kanonisieren jetzt beide Seiten; Windows-E2E: alle
+`tests/rpc.rs`-RPC-Commands via `serde_json` gebaut (48 Call-Sites,
+`rpc_cmd` nimmt jetzt ein Params-Objekt). Neue Fixtures `v1-linear.jsonl`
+(+ `hookMessage`-Eintrag in `v2-header.jsonl`), neue Tests
+`session::wp4b_import_tests::old_version_files_migrate_to_v3_on_load` (+
+geflippter v2-Assert in `hostile_files_…`) + E2E `e5s5_rpc_import_
+old_versions`. Commit e6c85a7.
+
+**Bug Round 1 (2026-12-08):** HIGH HTML-metadata-XSS gefixt — `esc()`
+jetzt auf den drei Metadata-Interpolationen in `src/session_io.rs`
+(`id8` im `<title>`, Entry-`timestamp` in `ts_line`, Provider/Model-
+Zeile der Assistant-Messages); der Transcript-Body war bereits escaped,
+das `Created:`-Header-Timestamp auch (die Lücke war versehentlich).
+Hostile Session-Metadaten (realistisch via `/import` oder `--resume`
+einer Fremd-Datei) + `/export`/`/share` erzeugen keine rohen Tags mehr
+im exportierten/geteilten HTML. Regression-Test
+`session_io::wp4b_tests::render_html_escapes_hostile_session_metadata`
+(hostile Header-ID/Entry-Timestamps/Provider-Model mit
+`</div><script>alert(N)</script>` — Reviewer-Repro; ohne Fix rot:
+„raw `<script>` in the HTML“, mit Fix grün). Windows-`e5s5_rpc_
+export_jsonl`: die Header-CWD-Assertion kanonisiert jetzt BEIDE Seiten
+(Process-CWD auf Windows ist die 8.3-Kurzform `RUNNER~1` aus
+`%TEMP%`, `canonicalize` die Langform `runner` — Produkt-Verhalten
+unverändert, die Header-CWD bleibt der Process-CWD). Deferred
+Questions aus dem Review (KEINE Findings — Verhalten bewusst
+unverändert): (a) nicht-integrale `version`-Header (`"4"`/`3.0`)
+divergieren von Upstream — `as_u64().unwrap_or(1)` → destruktive
+v1-Migration statt Upstream-JS-Coercion (lädt unverändert);
+nur Malformed-Input (niemand schreibt String/Float-Versionen);
+(b) In-place-Import (Quelle bereits im Store-Dir) einer v2-Datei mit
+gebrochener Parent-Kette: die Migration schreibt die Quelle auf v3 um,
+BEVOR der Ketten-Walk fehlschlägt — Import fehlschlägt („unknown
+parent“), Quelle bleibt modifiziert (verlustfrei, nach Reparatur
+wieder importierbar; Upstream rewrites ebenfalls in-place beim Open).
+Commit bfb5ab8.
+
+**Offen (mit E5S3 — RPC-Fläche, kein E5S5-Acceptance-Teil):**
 
 | Offener Teil | Status |
 |---|---|
-| `/import` (JSONL importieren) | nicht angefangen |
-| `/export` (HTML/JSONL) | nicht angefangen |
-| `/share` / `/bug` | nicht angefangen |
 | RPC-`compact`-Command (landet mit E5S3) | nicht angefangen |
 | headless `--compact` | nicht angefangen |
 
-(Von den 16 unverbundene Menü-Einträgen — `new, tree, fork, clone, name,
+(Die E5S5-Commands sind aus dem "not supported in v0"-Fall-through weg —
+von den 16 unverbundene Menü-Einträgen — `new, tree, fork, clone, name,
 import, export, share, bug, settings, scoped-models, copy, changelog, login,
-logout, reload` — stehen 9 in der P1-2-Acceptance; 5 davon sind Slice 2
-erledigt. Die übrigen 7
+logout, reload` — stehen 9 in der P1-2-Acceptance und sind alle erledigt.
+Die übrigen 7
 (`settings, scoped-models, copy, changelog, login, logout, reload`) sind
 Upstream-Parity ohne eigene Audit-Lücke.)
 

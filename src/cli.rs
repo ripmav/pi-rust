@@ -1786,6 +1786,10 @@ pub async fn run() -> Result<i32> {
                 let c_tree = ctx.clone();
                 let c_nav = ctx.clone();
                 let c_info = ctx.clone();
+                let c_export = ctx.clone();
+                let c_import = ctx.clone();
+                let c_share = ctx.clone();
+                let c_bug = ctx.clone();
                 crate::tui::SessionCmds {
                     new: Box::new(move || crate::agent::session_new_apply(&c_new)),
                     name: Box::new(move |args: &str| -> (String, Option<String>) {
@@ -1844,6 +1848,39 @@ pub async fn run() -> Result<i32> {
                         crate::agent::session_navigate_apply(&c_nav, &entry_id)
                     }),
                     session_info: Box::new(move || crate::agent::session_info_text(&c_info)),
+                    export: Box::new(move |path: Option<String>| {
+                        // Upstream handleExportCommand: the `.jsonl`
+                        // argument picks the JSONL export, everything else
+                        // (including the no-argument case) is HTML.
+                        let format = if path
+                            .as_deref()
+                            .is_some_and(|p| p.ends_with(".jsonl"))
+                        {
+                            "jsonl"
+                        } else {
+                            "html"
+                        };
+                        let p = crate::agent::session_export_apply(&c_export, format, path)?;
+                        Ok(format!("Session exported to: {}", p.display()))
+                    }),
+                    import: Box::new(move |path: String| {
+                        crate::agent::session_import_apply(&c_import, &path)
+                    }),
+                    share: Box::new(move || {
+                        let (dir, note) = crate::agent::session_share_apply(&c_share)?;
+                        Ok(format!(
+                            "Share artifacts: {}/session.jsonl, {}/session.html\n{note}",
+                            dir.display(),
+                            dir.display()
+                        ))
+                    }),
+                    bug: Box::new(move |hint: Option<String>| {
+                        let (path, _id) = crate::agent::session_bug_report_apply(&c_bug, hint)?;
+                        Ok(format!(
+                            "Bug report written to: {}\n(v0: no upload — paste the report into an issue)",
+                            path.display()
+                        ))
+                    }),
                 }
             },
         )
@@ -2167,6 +2204,93 @@ fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
             None,
         ),
         "get_session_stats" => respond(true, Some(crate::agent::session_stats_json(ctx)), None),
+        // E5S5 slice 3: session I/O. `export_html` is the upstream RPC
+        // command (rpc-mode.ts:619 — `outputPath` → `{path}`); `export_jsonl`
+        // is the pi-rust addition for the TUI /export `.jsonl` path.
+        "export_html" | "export_jsonl" => {
+            let format = if command == "export_jsonl" {
+                "jsonl"
+            } else {
+                "html"
+            };
+            let p = v
+                .get("outputPath")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match crate::agent::session_export_apply(ctx, format, p) {
+                Ok(path) => {
+                    crate::corelog::line(&format!("[core] rpc: {command} → {}", path.display()));
+                    respond(true, Some(json!({"path": path.to_string_lossy()})), None)
+                }
+                Err(e) => respond(false, None, Some(e)),
+            }
+        }
+        // Upstream importFromJsonl (the TUI /import half — upstream exposes
+        // no RPC import; the command name is the pi-rust house style):
+        // copy into the session dir (name-suffixed, never an overwrite;
+        // a source already stored is reused in place), then open the copy
+        // — the load validates (typed errors) and auto-migrates v1/v2 to
+        // v3 (rewriting the copy), and a failed open drops the copy —
+        // then swap the active session to it.
+        "import_session" => match v.get("path").and_then(Value::as_str) {
+            Some(p) => match crate::agent::session_import_apply(ctx, p) {
+                Ok((id, name, _msgs)) => {
+                    crate::corelog::line(&format!("[core] rpc: imported session {id}"));
+                    respond(
+                        true,
+                        Some(json!({
+                            "sessionId": id,
+                            "sessionFile": ctx.session.path().to_string_lossy(),
+                            "name": name,
+                            "cancelled": false,
+                        })),
+                        None,
+                    )
+                }
+                Err(e) => respond(false, None, Some(e)),
+            },
+            None => respond(false, None, Some("Usage: /import <path.jsonl>".into())),
+        },
+        // Upstream shareSession, the local part (the hosted upload is the
+        // documented v0 gap — the `note` carries it).
+        "share_session" => match crate::agent::session_share_apply(ctx) {
+            Ok((dir, note)) => {
+                crate::corelog::line(&format!("[core] rpc: share artifacts in {}", dir.display()));
+                respond(
+                    true,
+                    Some(json!({
+                        "dir": dir.to_string_lossy(),
+                        "files": {
+                            "jsonl": dir.join("session.jsonl").to_string_lossy(),
+                            "html": dir.join("session.html").to_string_lossy(),
+                        },
+                        "note": note,
+                    })),
+                    None,
+                )
+            }
+            Err(e) => respond(false, None, Some(e)),
+        },
+        // Upstream reportBug, the local part (the upload is the documented
+        // v0 gap): the paste-ready report file in the cwd + the
+        // `pi.bug-report` session record entry.
+        "bug_report" => {
+            let hint = v.get("hint").and_then(Value::as_str).map(str::to_string);
+            match crate::agent::session_bug_report_apply(ctx, hint) {
+                Ok((path, id)) => {
+                    crate::corelog::line(&format!(
+                        "[core] rpc: bug report {id} → {}",
+                        path.display()
+                    ));
+                    respond(
+                        true,
+                        Some(json!({"path": path.to_string_lossy(), "id": id})),
+                        None,
+                    )
+                }
+                Err(e) => respond(false, None, Some(e)),
+            }
+        }
         _ => respond(false, None, Some(format!("Unknown command: {command}"))),
     }
 }

@@ -19,6 +19,7 @@ mod prompt;
 mod provider;
 mod registry;
 mod session;
+mod session_io;
 mod skills;
 mod templates;
 mod tools;

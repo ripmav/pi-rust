@@ -1,0 +1,5 @@
+{"type":"session","id":"oldv1sess001","timestamp":"2026-12-07T00:00:00.000Z","cwd":"/work"}
+{"type":"message","timestamp":"2026-12-07T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"one"}]}}
+{"type":"message","timestamp":"2026-12-07T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"two"}]}}
+{"type":"compaction","timestamp":"2026-12-07T00:00:03.000Z","summary":"so far: one/two","firstKeptEntryIndex":2}
+{"type":"message","timestamp":"2026-12-07T00:00:04.000Z","message":{"role":"user","content":[{"type":"text","text":"three"}]}}
