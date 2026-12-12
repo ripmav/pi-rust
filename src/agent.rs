@@ -920,6 +920,17 @@ async fn run_tool(
             return Ok(core_mcp_call(ctx, &server, &tool, input).await);
         }
     }
+    // E5S9: the three MCP resource tools execute natively against the core's
+    // MCP host (upstream `extensions/mcp/resources.ts`); an extension tool of
+    // the same name still wins (the `ext_hit` check above).
+    if !ext_hit
+        && matches!(
+            name,
+            "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
+        )
+    {
+        return Ok(core_resource_tool_call(ctx, name, input).await);
+    }
     // WP-702: MCP tool names (upstream `mcp__<server>__<tool>` scheme and the
     // resource tools) are bridge-routable even when the server never connected
     // (no entry in ext_tools): the sidecar answers "Unknown extension tool" and
@@ -995,6 +1006,63 @@ async fn core_mcp_call(ctx: &Core, server: &str, tool: &str, input: &Value) -> t
         Err(e) => tools::ExecResult {
             content: json!([{ "type": "text", "text": e }]),
             details: json!({ "server": server, "tool": tool }),
+            is_error: true,
+            terminate: false,
+        },
+    }
+}
+
+/// E5S9: one native MCP resource-tool call (upstream
+/// `extensions/mcp/resources.ts`): the listings reach the model as JSON text
+/// (upstream `jsonResult`), the read as its content blocks. A typed failure
+/// is an error tool result, never a model-script abort.
+async fn core_resource_tool_call(ctx: &Core, name: &str, input: &Value) -> tools::ExecResult {
+    let arg = |k: &str| {
+        input
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let server = arg("server");
+    let details = json!({ "tool": name, "server": server.clone().unwrap_or_default() });
+    let result = match name {
+        "list_mcp_resources" => {
+            ctx.mcp
+                .list_resources(server.as_deref(), arg("cursor").as_deref())
+                .await
+        }
+        "list_mcp_resource_templates" => {
+            ctx.mcp
+                .list_resource_templates(server.as_deref(), arg("cursor").as_deref())
+                .await
+        }
+        _ => match (server.as_deref(), arg("uri")) {
+            (Some(server), Some(uri)) => ctx.mcp.read_resource(server, &uri).await,
+            (None, _) => Err("server must be provided".to_string()),
+            (Some(_), None) => Err("uri must be provided".to_string()),
+        },
+    };
+    match result {
+        Ok(value) => {
+            // The read returns its content blocks; the listings are a JSON
+            // text block (upstream `jsonResult`).
+            let content = if name == "read_mcp_resource" {
+                value
+            } else {
+                json!([{"type": "text", "text": value.to_string()}])
+            };
+            tools::ExecResult {
+                content,
+                details,
+                is_error: false,
+                terminate: false,
+            }
+        }
+        Err(e) => tools::ExecResult {
+            content: json!([{ "type": "text", "text": e }]),
+            details,
             is_error: true,
             terminate: false,
         },
@@ -1293,6 +1361,9 @@ fn run_prompt_parts(ctx: &Core) -> (String, Vec<(String, String)>) {
         selected_tools: merged_tool_names(ctx),
         skills: skills_block,
         context_files,
+        // E5S9: the core MCP host renders the `mcp_servers` section (the
+        // upstream mcp extension's contribution to the section map).
+        mcp_servers: ctx.mcp.servers_section(),
         cwd: &cwd_str,
     };
     (

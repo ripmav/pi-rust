@@ -1551,6 +1551,80 @@ fn e5s1_rpc_system_prompt_system_md_replace_and_append() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+// --- E5S9: the `mcp_servers` system-prompt section (the core MCP host's
+// contribution; upstream extensions/mcp/index.ts renderServersSection). ---
+
+/// E5S9 acceptance 5 (prompt shape): with MCP servers configured (codemode +
+/// deferred), the system message carries the `mcp_servers` section — the
+/// intro naming both reach mechanisms, one line per server (namespace +
+/// exposure + the config `description` summary), servers name-sorted.
+#[test]
+fn e5s9_rpc_mcp_servers_section() {
+    let (tmp, project, agent) = e5s4_dirs("e5s9-mcp-section");
+    // A codemode server with a description + a deferred server (the fixture
+    // project pins the section shape; the servers never need to connect —
+    // the section is config-based).
+    std::fs::write(
+        agent.join("mcp.json"),
+        r#"{"mcpServers":{
+            "docs": {"url": "http://127.0.0.1:1/m", "description": "Search and read the product documentation"},
+            "search-srv": {"url": "http://127.0.0.1:2/m", "exposure": "deferred"}
+        }}"#,
+    )
+    .unwrap();
+    let s = rpc_prompt_sections(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s.jsonl").to_string_lossy(),
+        ],
+    );
+    let section = s["mcp_servers"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no mcp_servers section: {s}"));
+    assert!(
+        section.starts_with(
+            "MCP servers whose tools are not declared to you. Call the tools of `codemode` servers from codemode scripts. Load the tools of `tool_search` servers with `tool_search`."
+        ),
+        "{section}"
+    );
+    // Name-sorted; the dash in the server name becomes `_` in the namespace;
+    // the description is the summary, the server without one falls back to
+    // its (unconnected) state — no summary line yet.
+    assert!(
+        section.contains("- mcp__docs (codemode): Search and read the product documentation"),
+        "{section}"
+    );
+    assert!(
+        section.contains("- mcp__search_srv (tool_search)"),
+        "{section}"
+    );
+    // A direct-only config carries no section (no indirect tools). The
+    // command never spawns (a failed connect settles at once — no 10 s
+    // await_direct wait for a live direct server).
+    std::fs::write(
+        agent.join("mcp.json"),
+        r#"{"mcpServers":{"direct-one": {"command": "definitely-not-a-cmd", "exposure": "direct"}}}"#,
+    )
+    .unwrap();
+    let s = rpc_prompt_sections(
+        &project,
+        &[
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &project.join("s2.jsonl").to_string_lossy(),
+        ],
+    );
+    assert!(
+        s.get("mcp_servers").is_none(),
+        "direct-only config must not render the section: {s}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 // --- E5S4 part 2: tool selection e2e (the prompt's `<tools>` section is
 // the model's built-in set; MCP/extension tools are absent in these
 // hermetic runs, so the section pins the built-in selection exactly). ---

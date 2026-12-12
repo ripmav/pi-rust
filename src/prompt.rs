@@ -6,15 +6,18 @@
 //! Section order (upstream): the untagged `preamble` first, then the wrapped
 //! sections in this order: `tools`, `rules`, `addendum` (APPEND_SYSTEM.md),
 //! `project_context` (the discovered context files), `skills`, `cwd`.
-//! Extension-patched sections (the `before_agent_start` `sections` decision,
-//! `agent.rs`' `apply_prompt_sections`) still append after this base — the
-//! custom-section rendering is unchanged.
+//! E5S9: the `mcp_servers` section (the core MCP host's contribution,
+//! upstream `renderServersSection`) lands last — upstream the mcp extension
+//! adds it to the section map in `before_agent_start`, after the base
+//! sections incl. `cwd`. Extension-patched sections (the
+//! `before_agent_start` `sections` decision, `agent.rs`' `apply_prompt_sections`)
+//! still append after this base — the custom-section rendering is unchanged.
 //!
 //! Documented v0 divergences from upstream: no `docs` section (the release
 //! ships no docs tree to point at), no git-worktree context-file shadowing
-//! (the nested-worktree edge case in `findShadowedContextFile`), and the
-//! `mcp_servers` section is owned by E5S9 (the core MCP host's prompt
-//! contribution, added with the MCP remainder).
+//! (the nested-worktree edge case in `findShadowedContextFile`), and no
+//! character caps in the `mcp_servers` section (upstream shrinks descriptions
+//! to fit 4096 chars — `mcp::McpHost::servers_section`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -296,6 +299,9 @@ pub struct PromptInput<'a> {
     pub skills: String,
     /// The discovered context files (global first, then ancestors).
     pub context_files: Vec<(PathBuf, String)>,
+    /// E5S9: the rendered `mcp_servers` section (`mcp::McpHost::servers_section`);
+    /// None/empty = no MCP server with indirect tools (no section).
+    pub mcp_servers: Option<String>,
     /// The working directory (upstream prints it with forward slashes).
     pub cwd: &'a str,
 }
@@ -325,6 +331,17 @@ pub fn section_map(input: &PromptInput) -> Vec<(String, String)> {
         out.push(("skills".into(), skills.to_string()));
     }
     out.push(("cwd".into(), input.cwd.replace('\\', "/")));
+    // E5S9: the `mcp_servers` section lands last (upstream: the mcp
+    // extension adds it to the section map in `before_agent_start`, after
+    // the base sections incl. `cwd`).
+    if let Some(s) = input
+        .mcp_servers
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(("mcp_servers".into(), s.to_string()));
+    }
     out
 }
 
@@ -360,6 +377,7 @@ mod tests {
             selected_tools: vec!["read".into(), "bash".into(), "edit".into(), "write".into()],
             skills: String::new(),
             context_files: Vec::new(),
+            mcp_servers: None,
             cwd: "/proj",
         };
         let out = render(&in_);
@@ -501,6 +519,7 @@ mod tests {
             selected_tools: vec!["bash".into()],
             skills: String::new(),
             context_files: Vec::new(),
+            mcp_servers: None,
             cwd: "/p",
         };
         let out = render(&in_);
@@ -508,6 +527,35 @@ mod tests {
         assert!(!out.contains("<tools>"), "{out}");
         assert!(!out.contains("<rules>"), "{out}");
         assert!(out.contains("<addendum>\nextra line\n</addendum>"), "{out}");
+    }
+
+    /// E5S9: the `mcp_servers` section renders last (after `cwd`, upstream
+    /// section-map order) and only when a server has indirect tools.
+    #[test]
+    fn mcp_servers_section_renders_last_when_present() {
+        let in_ = PromptInput {
+            custom_preamble: None,
+            append: None,
+            selected_tools: vec!["read".into()],
+            skills: String::new(),
+            context_files: Vec::new(),
+            mcp_servers: Some(
+                "MCP servers whose tools are not declared to you. Call the tools of `codemode` servers from codemode scripts.\n- mcp__docs (codemode): Docs server"
+                    .to_string(),
+            ),
+            cwd: "/proj",
+        };
+        let out = render(&in_);
+        assert!(out.contains("<mcp_servers>\n"), "{out}");
+        assert!(out.contains("- mcp__docs (codemode): Docs server"), "{out}");
+        // The section lands after `cwd` (the last base section).
+        let cwd_pos = out.find("<cwd>").unwrap();
+        let mcp_pos = out.find("<mcp_servers>").unwrap();
+        assert!(mcp_pos > cwd_pos, "{out}");
+        // Absent when no server has indirect tools.
+        let mut in2 = in_;
+        in2.mcp_servers = None;
+        assert!(!render(&in2).contains("mcp_servers"));
     }
 
     #[test]

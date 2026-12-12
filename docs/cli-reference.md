@@ -73,6 +73,13 @@ subcommands:
   auth print-bearer-token [--provider|--model] [--min-expiry <duration>]
                             print a resolved OAuth bearer token (v0: no refresh)
   ext new <name>            scaffold a new Rust extension into <name>/ (--dir, --pi-ext; see docs/ext-authoring.md)
+  mcp add <name> [--] <command...>
+                            add an MCP server to the agent-dir mcp.json (--url <url> for HTTP;
+                            --env/--cwd/--exposure/--description; pi mcp --help for all)
+  mcp remove <name>         remove an MCP server from mcp.json
+  mcp list                  show configured MCP servers + live state (exit 1 on failure)
+  mcp login <name>          typed rejection: OAuth sign-in ships with E3S6 (D17 backlog)
+  mcp logout <name>         typed rejection: OAuth sign-out ships with E3S6 (D17 backlog)
 
 env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_OFFLINE (offline mode marker), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
@@ -349,6 +356,39 @@ before any option; `--offline` is accepted and filtered):
 
 `--model` resolves through the bundled catalog (`provider/id` or a bare
 id); v0: no models.json/plugin models in the auth resolution.
+
+## MCP subcommands
+
+`pi-rust mcp <command>` (E5S9; upstream invocation form — the subcommand
+before any option; manages the agent-dir `mcp.json`, `PI_CODING_AGENT_DIR`
+ honoured, no session/model needed):
+
+- `mcp add <server> [options] [--] <command> [args...]` / `mcp add <server>
+  [options] --url <url>`: add or replace a server in the agent-dir
+  `mcp.json` (created when missing; other entries and top-level keys are
+  untouched). Options: `--url <url>`, `--env KEY=VALUE` (repeatable),
+  `--cwd <dir>`, `--exposure <mode>` (codemode default, deferred, direct,
+  hidden; `codemode-deferred` accepted), `--description <text>`, `--header
+  KEY=VALUE` + `--bearer-token-env-var <NAME>` (HTTP). Exactly one of
+  `--url` or a command; `--` ends the options (a command's own `--flags`
+  pass through). Typed errors (exit 1): usage, bad name charset (letters,
+  digits, `_`, `-` only), bad exposure, unknown option, misplaced option
+  (`--env`/`--cwd` stdio-only, `--header` HTTP-only).
+- `mcp remove <server>`: remove the entry; an unknown name is a typed error
+  naming the configured servers (exit 1, file untouched).
+- `mcp list`: connect every enabled server through the core's MCP host and
+  print state, tools, and errors per server (upstream report shape:
+  `name: connected, N tools (exposure)` + transport + tool list + errors).
+  Exit 1 when an entry is invalid (config errors on stderr) or an enabled
+  server is not connected. v0 divergences: no `--json`, no scope column,
+  no project-file merge (the agent-dir file is the scoped surface); the
+  mcp.json rewrite normalizes to two-space indent + sorted keys (the
+  entries themselves are untouched).
+- `mcp login <server>` / `mcp logout <server>`: TYPED rejections naming the
+  E3S6 backlog (D17, PO 2026-11-24) — MCP OAuth sign-in is not implemented
+  in pi-rust yet; exit 1.
+- `pi-rust mcp` / `mcp help` / `--help`: the mcp help block, exit 0; an
+  unknown mcp command is `error: Unknown mcp command "<x>".`, exit 1.
 
 ## Precedence
 

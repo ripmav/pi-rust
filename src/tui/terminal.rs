@@ -421,6 +421,10 @@ where
                                 super::TuiAction::SessionInfo => {
                                     app.push_command_output((cmds.session_info)());
                                 }
+                                // E5S9: /mcp — the MCP server status report.
+                                super::TuiAction::McpStatus => {
+                                    app.push_command_output((cmds.mcp_status)());
+                                }
                                 // E5S5 slice 3: /export — the upstream format
                                 // rule lives in the closure (the .jsonl
                                 // extension picks JSONL); the result line is

@@ -13,6 +13,7 @@ mod edit_diff;
 mod ext_new;
 mod first_run;
 mod mcp;
+mod mcp_cli;
 mod model;
 mod models_json;
 mod oauth;

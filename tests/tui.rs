@@ -958,3 +958,165 @@ fn tui_slash_command_roundtrip() {
         "pty slash-command harness failed (menu/result missing). Screen:\n{screen}"
     );
 }
+
+/// E5S9 acceptance 3 (smoke): `/mcp` in the TUI prints the server status
+/// report (the v0 slice of the upstream manager — state, transport,
+/// exposure per configured server). The agent dir pre-configures one
+/// DISABLED server (no connection needed — the report is live from the
+/// host's config + state).
+const PYTHON_MCP: &str = r#"
+#!/usr/bin/env python3
+import os, pty, select, sys, time, fcntl, termios, struct, re
+
+BIN = os.path.join(sys.argv[1], "target", "debug", "pi-rust")
+WORKDIR = sys.argv[2]
+AGENT_DIR = sys.argv[3]
+EXT_DIR = sys.argv[4]
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["PI_RUST_SIDECAR"] = os.path.join(sys.argv[1], "sidecar", "index.mjs")
+    os.chdir(WORKDIR)
+    os.execvp(BIN, [BIN, "--provider", "fake", "--agent-dir", AGENT_DIR,
+                    "--extension-dir", EXT_DIR])
+
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+
+ROWS, COLS = 24, 120
+grid = [[" "] * COLS for _ in range(ROWS)]
+cur = [0, 0]
+
+def feed(data: bytes):
+    i, n = 0, len(data)
+    while i < n:
+        b = data[i:i+1]
+        if b == b"\x1b":
+            m = re.match(rb"\x1b\[(\d+);(\d+)H", data[i:])
+            if m:
+                cur[0] = min(int(m.group(1)) - 1, ROWS - 1)
+                cur[1] = min(int(m.group(2)) - 1, COLS - 1)
+                i += len(m.group(0))
+                continue
+            m = re.match(rb"\x1b\[[0-9;?]*[A-Za-z]", data[i:])
+            if m:
+                i += len(m.group(0))
+                continue
+            m = re.match(rb"\x1b\][^\x07\x1b]*(\x07|\x1b\\)?", data[i:])
+            if m:
+                i += len(m.group(0))
+                continue
+            m = re.match(rb"\x1b.", data[i:])
+            if m:
+                i += 2
+                continue
+            i += 1
+            continue
+        if b == b"\r":
+            cur[1] = 0
+            i += 1
+            continue
+        if b == b"\n":
+            cur[0] = min(cur[0] + 1, ROWS - 1)
+            i += 1
+            continue
+        if 32 <= data[i] < 127:
+            if cur[0] < ROWS and cur[1] < COLS:
+                grid[cur[0]][cur[1]] = chr(data[i])
+            cur[1] = min(cur[1] + 1, COLS - 1)
+        elif data[i] >= 0xC0:
+            # UTF-8 multi-byte char (e.g. the … truncation glyph): one cell,
+            # rendered as '.' — dropping the bytes without consuming a cell
+            # shifted every later character (macOS status bar found it).
+            length = 2 if data[i] < 0xE0 else 3
+            if cur[0] < ROWS and cur[1] < COLS:
+                grid[cur[0]][cur[1]] = "."
+            cur[1] = min(cur[1] + 1, COLS - 1)
+            i += length
+            continue
+        i += 1
+
+def screen_text():
+    return "\n".join("".join(r).rstrip() for r in grid)
+
+def wait_for(needle: bytes, timeout=15.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                return needle in screen_text().encode("latin-1")
+            if not data:
+                return needle in screen_text().encode("latin-1")
+            feed(data)
+            if needle in screen_text().encode("latin-1"):
+                return True
+    return needle in screen_text().encode("latin-1")
+
+steps = []
+steps.append(wait_for(b"fake/fake"))          # TUI ready
+os.write(fd, b"/mcp ")                        # the space closes the menu
+time.sleep(0.3)
+os.write(fd, b"\r")                           # submit
+steps.append(wait_for(b"off: disabled (codemode)"))  # the status report
+os.write(fd, b"\x04")                         # ctrl+d exit
+
+time.sleep(0.5)
+try:
+    os.close(fd)
+except OSError:
+    pass
+_, status = os.waitpid(pid, 0)
+code = os.waitstatus_to_exitcode(status)
+sys.stderr.write(screen_text())
+sys.stderr.write("\n===EXIT %d STEPS %s\n" % (code, "".join(map(str, steps))))
+sys.exit(0 if (code == 0 and all(steps)) else 11)
+"#;
+
+#[test]
+fn tui_mcp_command_smoke() {
+    // WP-1008: the PTY harness needs the POSIX pty module; Windows runs the
+    // headless suite only (manual TUI smoke checklist instead).
+    if cfg!(windows) {
+        eprintln!("skipping: PTY harness unavailable on Windows (WP-1008)");
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("pi-rust-tui-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // One DISABLED server: the /mcp report lists it without connecting.
+    let agent = tmp.join("agent-dir");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("mcp.json"),
+        r#"{"mcpServers":{"off":{"command":"node","args":["x.mjs"],"enabled":false}}}"#,
+    )
+    .unwrap();
+
+    let py = tmp.join("mcp_harness.py");
+    std::fs::write(&py, PYTHON_MCP).unwrap();
+
+    let out = Command::new("python3")
+        .args([
+            py.display().to_string().as_str(),
+            repo().display().to_string().as_str(),
+            tmp.display().to_string().as_str(),
+            agent.display().to_string().as_str(),
+            repo()
+                .join("tests/fixtures/cmd")
+                .display()
+                .to_string()
+                .as_str(),
+        ])
+        .output()
+        .expect("running pty harness");
+    let screen = String::from_utf8_lossy(&out.stderr).to_string();
+    let code = out.status.code().unwrap_or(-1);
+    assert_eq!(
+        code, 0,
+        "pty /mcp harness failed (status report missing). Screen:\n{screen}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

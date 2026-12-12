@@ -258,6 +258,10 @@ pub enum TuiAction {
     /// E5S5 slice 3: `/bug [description]` — the hint is the whole
     /// remainder (upstream: the input dialog prefill from the args).
     BugReport(Option<String>),
+    /// E5S9: `/mcp` — the MCP server status report (upstream prints it
+    /// outside the TUI; the v0 slice prints it in the transcript too —
+    /// no manager UI, no sign-in/reconnect actions).
+    McpStatus,
     /// WP-609: `/resume` — the terminal loads the session list and opens
     /// the picker (it owns the agent dir).
     OpenSessionsPicker,
@@ -317,6 +321,9 @@ pub struct SessionCmds {
     /// `/bug [description]` (upstream reportBug, the local part) → the
     /// transcript line (the report file lands in the cwd).
     pub bug: Box<dyn FnMut(Option<String>) -> Result<String, String> + Send>,
+    /// `/mcp` (E5S9): the MCP server status report (upstream
+    /// `formatStatus` — state, tools, errors per configured server).
+    pub mcp_status: Box<dyn FnMut() -> String + Send>,
 }
 
 impl TuiApp {
@@ -720,6 +727,36 @@ impl TuiApp {
             self.leave_history();
             self.scroll = 0;
             return Some(TuiAction::ShareSession);
+        }
+        // E5S9: /mcp — the server status report. Upstream opens the manager
+        // UI in the TUI and prints the status outside it; the v0 slice prints
+        // the status in the transcript. login/logout are the typed E3S6
+        // rejections (D17); reconnect is not wired in v0.
+        if name == "mcp" {
+            let action = args.trim();
+            if action.is_empty() {
+                self.input.clear();
+                self.cursor = (0, 0);
+                self.leave_history();
+                self.scroll = 0;
+                return Some(TuiAction::McpStatus);
+            }
+            match action.split_whitespace().next().unwrap_or("") {
+                "login" | "logout" => {
+                    self.set_cmd_error(
+                        "MCP OAuth sign-in is not implemented in pi-rust yet (E3S6 backlog, D17)",
+                    );
+                    return None;
+                }
+                "reconnect" => {
+                    self.set_cmd_error("/mcp reconnect is not supported in v0");
+                    return None;
+                }
+                _ => {
+                    self.set_cmd_error("Usage: /mcp");
+                    return None;
+                }
+            }
         }
         if name == "bug" {
             // Upstream: the whole remainder is the hint (optional).
@@ -2482,6 +2519,37 @@ mod tests {
         app.cursor = (0, 0);
         assert_eq!(submit_cmd(&mut app, "/quit"), None);
         assert!(app.exit);
+    }
+
+    /// E5S9: /mcp dispatch — bare opens the status report (the terminal
+    /// renders it via SessionCmds.mcp_status); login/logout are the typed
+    /// E3S6 rejections; reconnect and junk args are typed v0 errors.
+    #[test]
+    fn e5s9_mcp_dispatch() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        assert_eq!(submit_cmd(&mut app, "/mcp"), Some(TuiAction::McpStatus));
+        app.input.clear();
+        app.cursor = (0, 0);
+        assert_eq!(submit_cmd(&mut app, "/mcp login docs"), None);
+        let err = app.last_error.clone().expect("error set");
+        assert!(err.contains("E3S6"), "{err}");
+        app.input.clear();
+        app.cursor = (0, 0);
+        app.last_error = None;
+        assert_eq!(submit_cmd(&mut app, "/mcp reconnect docs"), None);
+        assert!(app
+            .last_error
+            .clone()
+            .expect("error set")
+            .contains("not supported in v0"));
+        app.input.clear();
+        app.cursor = (0, 0);
+        app.last_error = None;
+        assert_eq!(submit_cmd(&mut app, "/mcp bogus"), None);
+        assert_eq!(app.last_error.clone().expect("error set"), "Usage: /mcp");
+        // The menu lists /mcp (the upstream built-in registration).
+        let menu = crate::tui::commands::collect_menu(&[], &[]);
+        assert!(menu.iter().any(|c| c.name == "mcp"));
     }
 
     /// E5S5 slice 3: the session-I/O dispatch — /export (no arg + the

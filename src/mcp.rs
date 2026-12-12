@@ -32,16 +32,27 @@
 //! entry, duplicate, `oauth`/`auth` — D17) is a typed error the sidecar
 //! surfaces to the extension.
 //!
+//! E5S9 v0 slice adds the MCP remainder: the three resource tools
+//! (`list_mcp_resources` / `list_mcp_resource_templates` /
+//! `read_mcp_resource`, upstream `extensions/mcp/resources.ts` — stdio
+//! servers only, all pages fetched at connect), the `mcp.log` server-log
+//! sink (upstream `extensions/mcp/log.ts`), the server status report
+//! (`pi mcp list` / `/mcp`), and the `mcp_servers` prompt section
+//! (upstream `renderServersSection`).
+//!
 //! v0 core limits (the sidecar serves none of these any more — E3S5):
-//! OAuth/`auth` server fields (typed skip), resource tools,
-//! the `/mcp` manager, the `mcp_servers` prompt section, and
-//! codemode/deferred reachability (no core codemode/tool_search — such
-//! tools are registered but only reachable by explicit name).
+//! OAuth/`auth` server fields (typed skip — E3S6 backlog), HTTP-server
+//! resources (the stdio fixture covers the acceptance; stdio only),
+//! resource-list pagination at call time (pages are fetched at connect),
+//! and codemode/deferred reachability (no core codemode/tool_search — such
+//! tools are registered but only reachable by explicit name; codemode
+//! auto-activation rides E5S17).
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -630,6 +641,8 @@ pub enum ConnState {
 enum ActorCmd {
     Request {
         id: u64,
+        /// The JSON-RPC method (`tools/call` or `resources/read`).
+        method: &'static str,
         params: Value,
         reply: oneshot::Sender<Result<Value, String>>,
     },
@@ -644,6 +657,15 @@ enum ServerUpdate {
         gen: Gen,
         name: String,
         tools: Vec<ServerTool>,
+        /// The server advertises the `resources` capability.
+        has_resources: bool,
+        /// Cleaned `resources/list` items (all pages, connect-time fetch).
+        resources: Vec<Value>,
+        /// Cleaned `resources/templates/list` items.
+        templates: Vec<Value>,
+        /// The initialize result's `instructions` (the prompt-section summary
+        /// fallback, upstream `mcpServerSummary`).
+        instructions: Option<String>,
     },
     Disconnected {
         gen: Gen,
@@ -687,6 +709,11 @@ struct Server {
     state: ConnState,
     error: Option<String>,
     tools: Vec<ServerTool>,
+    /// The `resources` capability (upstream `connection.hasResources`).
+    has_resources: bool,
+    resources: Vec<Value>,
+    templates: Vec<Value>,
+    instructions: Option<String>,
     gen: Gen,
     actor: Option<mpsc::UnboundedSender<ActorCmd>>,
     done: Option<oneshot::Receiver<()>>,
@@ -739,6 +766,10 @@ impl McpHost {
                     state,
                     error: None,
                     tools: Vec::new(),
+                    has_resources: false,
+                    resources: Vec::new(),
+                    templates: Vec::new(),
+                    instructions: None,
                     gen: Gen(0),
                     actor: None,
                     done: None,
@@ -850,10 +881,21 @@ impl McpHost {
                 return;
             }
             match upd {
-                ServerUpdate::Connected { tools, .. } => {
+                ServerUpdate::Connected {
+                    tools,
+                    has_resources,
+                    resources,
+                    templates,
+                    instructions,
+                    ..
+                } => {
                     s.state = ConnState::Connected;
                     s.error = None;
                     s.tools = tools;
+                    s.has_resources = has_resources;
+                    s.resources = resources;
+                    s.templates = templates;
+                    s.instructions = instructions;
                 }
                 ServerUpdate::Disconnected { error, .. } => {
                     s.state = ConnState::Disconnected;
@@ -957,6 +999,34 @@ impl McpHost {
                     declared.push(entry.to_json());
                 }
                 tools.push(entry);
+            }
+        }
+        // E5S9 resource tools (upstream `syncResourceTools`): they reach
+        // every connected server that offers resources (server exposure not
+        // `hidden`) and are declared with the widest exposure among those
+        // servers (`direct`, then `codemode` or `deferred`). v0: only
+        // `direct` is reachable — no codemode/tool_search to carry the
+        // others (E5S17).
+        let res_exposures: Vec<String> = servers
+            .values()
+            .filter(|s| {
+                s.state == ConnState::Connected && s.has_resources && s.cfg.exposure != "hidden"
+            })
+            .map(|s| s.cfg.exposure.clone())
+            .collect();
+        let resource_exposure = ["direct", "codemode", "deferred"]
+            .iter()
+            .find(|e| res_exposures.contains(&(*e).to_string()))
+            .copied();
+        if resource_exposure == Some("direct") {
+            for (name, description, parameters) in resource_tool_defs() {
+                declared.push(json!({
+                    "name": name,
+                    "label": name,
+                    "description": description,
+                    "parameters": parameters,
+                    "exposure": "direct",
+                }));
             }
         }
         *self.inner.tools.lock().unwrap() = tools;
@@ -1143,6 +1213,7 @@ impl McpHost {
         actor
             .send(ActorCmd::Request {
                 id,
+                method: "tools/call",
                 params,
                 reply: otx,
             })
@@ -1158,6 +1229,366 @@ impl McpHost {
                 cfg.timeout_secs
             )),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // E5S9: resource tools, status report, prompt section
+    // -----------------------------------------------------------------------
+
+    /// Waits until every enabled server has settled (connected or failed) or
+    /// `STARTUP_WAIT_MS` passes (upstream: the resource tools wait for all
+    /// the servers they reach). Best effort: a server still connecting is
+    /// simply not in the listing.
+    pub async fn await_all_settled(&self) {
+        let deadline = Instant::now() + Duration::from_millis(STARTUP_WAIT_MS);
+        loop {
+            let unsettled = {
+                let g = self.inner.servers.lock().unwrap();
+                g.values()
+                    .any(|s| s.cfg.enabled && s.state == ConnState::Starting)
+            };
+            if !unsettled || Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The servers the resource tools reach (upstream `serversWithResources`):
+    /// connected, offering resources, server exposure not `hidden`.
+    fn resource_server_names(&self) -> Vec<String> {
+        self.inner
+            .servers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| {
+                s.state == ConnState::Connected && s.has_resources && s.cfg.exposure != "hidden"
+            })
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// One listed item tagged with its server (upstream `listed`).
+    fn tagged_items(name: &str, items: &[Value]) -> Vec<Value> {
+        items
+            .iter()
+            .map(|i| {
+                let mut o = i.as_object().cloned().unwrap_or_default();
+                o.insert("server".into(), json!(name));
+                Value::Object(o)
+            })
+            .collect()
+    }
+
+    /// `list_mcp_resources` payload (upstream `resources.ts` `list`).
+    pub async fn list_resources(
+        &self,
+        server: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        self.list_resource_items("resources", server, cursor).await
+    }
+
+    /// `list_mcp_resource_templates` payload.
+    pub async fn list_resource_templates(
+        &self,
+        server: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        self.list_resource_items("resourceTemplates", server, cursor)
+            .await
+    }
+
+    async fn list_resource_items(
+        &self,
+        key: &str,
+        server: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        if cursor.is_some() {
+            return Err(
+                "cursor is not supported in v0: every page is fetched when the server connects"
+                    .into(),
+            );
+        }
+        if let Some(name) = server {
+            self.ensure_connected(name).await?;
+            // Clone the listing out under the lock, then drop the guard:
+            // `resource_server_names()` re-locks the same non-reentrant
+            // mutex (bug round 1 — holding the guard across it deadlocked
+            // the tool-call task forever on a server without resources).
+            let listing = {
+                let g = self.inner.servers.lock().unwrap();
+                let s = g
+                    .get(name)
+                    .ok_or_else(|| format!("unknown MCP server \"{name}\""))?;
+                if !s.has_resources {
+                    None
+                } else {
+                    let items = match key {
+                        "resources" => &s.resources,
+                        _ => &s.templates,
+                    };
+                    Some(Self::tagged_items(name, items))
+                }
+            };
+            let Some(items) = listing else {
+                let available = self.resource_server_names().join(", ");
+                return Err(format!(
+                    "MCP server \"{name}\" has no resources{}",
+                    if available.is_empty() {
+                        String::new()
+                    } else {
+                        format!(". Servers with resources: {available}")
+                    }
+                ));
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("server".into(), json!(name));
+            obj.insert(key.into(), json!(items));
+            return Ok(Value::Object(obj));
+        }
+        // No server filter: wait for every enabled server (upstream: the
+        // resource tools reach all of them), then list every reachable one.
+        self.await_all_settled().await;
+        let names = self.resource_server_names();
+        let g = self.inner.servers.lock().unwrap();
+        let mut items = Vec::new();
+        for name in &names {
+            if let Some(s) = g.get(name) {
+                let list = match key {
+                    "resources" => &s.resources,
+                    _ => &s.templates,
+                };
+                items.extend(Self::tagged_items(name, list));
+            }
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert(key.into(), json!(items));
+        Ok(Value::Object(obj))
+    }
+
+    /// `read_mcp_resource` (upstream): one `resources/read` round trip. The
+    /// contents map to model content — text as text, images as image blocks,
+    /// other binary as a typed placeholder (v0: no temp-file save; upstream
+    /// saves binary resources to files and names the path).
+    pub async fn read_resource(&self, server: &str, uri: &str) -> Result<Value, String> {
+        self.ensure_connected(server).await?;
+        let (actor, timeout) = {
+            let g = self.inner.servers.lock().unwrap();
+            let s = g
+                .get(server)
+                .ok_or_else(|| format!("unknown MCP server \"{server}\""))?;
+            if !s.has_resources {
+                return Err(format!("MCP server \"{server}\" has no resources"));
+            }
+            let actor = s.actor.clone().ok_or_else(|| {
+                format!("MCP server \"{server}\" disconnected; it reconnects on the next call")
+            })?;
+            (actor, s.cfg.timeout_secs)
+        };
+        let (otx, orx) = oneshot::channel();
+        let id = self.inner.gen_seq.fetch_add(1, Ordering::SeqCst) + 100_000_000;
+        actor
+            .send(ActorCmd::Request {
+                id,
+                method: "resources/read",
+                params: json!({ "uri": uri }),
+                reply: otx,
+            })
+            .map_err(|_| {
+                format!("MCP server \"{server}\" disconnected; it reconnects on the next call")
+            })?;
+        let result = match tokio::time::timeout(Duration::from_secs(timeout), orx).await {
+            Ok(Ok(Ok(result))) => result,
+            Ok(Ok(Err(e))) => return Err(e),
+            Ok(Err(_)) => return Err(format!("MCP server \"{server}\" disconnected mid-read")),
+            Err(_) => {
+                return Err(format!(
+                    "MCP resource read of \"{uri}\" timed out after {}s",
+                    timeout
+                ))
+            }
+        };
+        let contents = result
+            .get("contents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut content: Vec<Value> = Vec::new();
+        for c in &contents {
+            // Several contents (for example a directory) are labeled with
+            // their URIs (upstream).
+            if contents.len() > 1 {
+                if let Some(curi) = c.get("uri").and_then(Value::as_str) {
+                    content.push(json!({"type": "text", "text": format!("{curi}:")}));
+                }
+            }
+            let curi = c.get("uri").and_then(Value::as_str).unwrap_or(uri);
+            let mime = c.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            if let Some(text) = c.get("text").and_then(Value::as_str) {
+                content.push(json!({"type": "text", "text": text}));
+            } else if let Some(blob) = c.get("blob").and_then(Value::as_str) {
+                if mime.starts_with("image/") {
+                    content.push(json!({"type": "image", "data": blob, "mimeType": mime}));
+                } else {
+                    content.push(json!({"type": "text", "text": format!("[Binary resource {curi} (omitted by the core in v0)]")}));
+                }
+            }
+        }
+        if content.is_empty() {
+            content.push(json!({"type": "text", "text": format!("Resource {uri} is empty.")}));
+        }
+        Ok(json!(content))
+    }
+
+    /// `pi mcp list` / `/mcp` report lines (upstream `cli.ts` list report +
+    /// `index.ts` `describeState`): one block per configured server — state,
+    /// transport, tools, errors. v0: no scope column (the host does not track
+    /// which mcp.json defined the entry) and no "needs sign-in" (oauth
+    /// servers are skipped at parse — D17/E3S6).
+    pub fn status_lines(&self) -> Vec<String> {
+        let g = self.inner.servers.lock().unwrap();
+        if g.is_empty() {
+            return vec!["No MCP servers configured.".into()];
+        }
+        let mut out = Vec::new();
+        for (name, s) in g.iter() {
+            let transport = match &s.cfg.kind {
+                Kind::Stdio { command, args, .. } => {
+                    format!("{} {}", command, args.join(" ")).trim().to_string()
+                }
+                Kind::Http { url, .. } => url.clone(),
+            };
+            let state = if !s.cfg.enabled {
+                "disabled".to_string()
+            } else {
+                match s.state {
+                    ConnState::Connected => {
+                        let n = s.tools.len();
+                        let mut line =
+                            format!("connected, {n} tool{}", if n == 1 { "" } else { "s" });
+                        if s.has_resources {
+                            line.push_str(" · resources");
+                        }
+                        line
+                    }
+                    ConnState::Failed => format!(
+                        "failed: {}",
+                        first_line(s.error.as_deref().unwrap_or("unknown error"))
+                    ),
+                    ConnState::Disconnected => "disconnected".into(),
+                    ConnState::Starting => "connecting…".into(),
+                    ConnState::Disabled => "disabled".into(),
+                    ConnState::Closed => "closed".into(),
+                }
+            };
+            out.push(format!("{name}: {state} ({})", s.cfg.exposure));
+            out.push(format!("  {transport}"));
+            if !s.tools.is_empty() {
+                let tools: Vec<String> = s
+                    .tools
+                    .iter()
+                    .map(|t| {
+                        let e = tool_exposure(&s.cfg, &t.original);
+                        if e == s.cfg.exposure {
+                            t.original.clone()
+                        } else {
+                            format!("{} [{e}]", t.original)
+                        }
+                    })
+                    .collect();
+                out.push(format!("  tools: {}", tools.join(", ")));
+            }
+            if s.has_resources {
+                out.push("  offers resources".into());
+            }
+            if matches!(s.state, ConnState::Failed | ConnState::Disconnected) {
+                if let Some(e) = s.error.as_deref() {
+                    out.push(format!("  {}", e.replace('\n', "\n  ")));
+                }
+            }
+        }
+        out
+    }
+
+    /// `pi mcp list` exit-code input (upstream: exit 1 when an entry is
+    /// invalid — the caller's warnings — or an enabled server is not
+    /// connected).
+    pub fn has_failed(&self) -> bool {
+        self.inner
+            .servers
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.cfg.enabled && s.state != ConnState::Connected)
+    }
+
+    /// The `mcp_servers` system-prompt section (upstream
+    /// `extensions/mcp/index.ts` `renderServersSection`): every enabled
+    /// server with codemode or deferred tools, with how its tools are reached
+    /// and a one-line summary — the config `description`, else the first line
+    /// of the server instructions once connected. None when no server has
+    /// indirect tools. v0: no character caps (upstream shrinks descriptions
+    /// to fit 4096 chars — shortcut: many-server prompt bloat, upgrade with
+    /// the caps if server counts grow).
+    pub fn servers_section(&self) -> Option<String> {
+        let g = self.inner.servers.lock().unwrap();
+        let indirect = |s: &Server| {
+            let exposures = configured_exposures(&s.cfg);
+            exposures.contains(&"codemode".to_string())
+                || exposures.contains(&"deferred".to_string())
+        };
+        let listed: Vec<&Server> = g
+            .values()
+            .filter(|s| s.cfg.enabled && indirect(s))
+            .collect();
+        if listed.is_empty() {
+            return None;
+        }
+        // BTreeMap order = the upstream name sort (localeCompare aside).
+        let reaches = |s: &Server| configured_exposures(&s.cfg).contains(&"codemode".to_string());
+        let mut intro = String::from("MCP servers whose tools are not declared to you.");
+        if listed.iter().any(|s| reaches(s)) {
+            intro.push_str(" Call the tools of `codemode` servers from codemode scripts.");
+        }
+        if listed.iter().any(|s| !reaches(s)) {
+            intro.push_str(" Load the tools of `tool_search` servers with `tool_search`.");
+        }
+        let mut lines = vec![intro];
+        for s in listed {
+            let summary = s
+                .cfg
+                .raw
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    s.instructions
+                        .as_deref()
+                        .and_then(|i| i.lines().next())
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                });
+            let head = format!(
+                "- {} ({})",
+                mcp_namespace(&s.cfg.name),
+                if reaches(s) {
+                    "codemode"
+                } else {
+                    "tool_search"
+                }
+            );
+            lines.push(match summary {
+                Some(sum) => format!("{head}: {sum}"),
+                None => head,
+            });
+        }
+        Some(lines.join("\n"))
     }
 
     /// Closes every connection (session shutdown): the actors end their
@@ -1243,6 +1674,10 @@ impl McpHost {
                     state,
                     error: None,
                     tools: Vec::new(),
+                    has_resources: false,
+                    resources: Vec::new(),
+                    templates: Vec::new(),
+                    instructions: None,
                     gen: Gen(0),
                     actor: None,
                     done: None,
@@ -1327,6 +1762,115 @@ fn parse_tools(result: &Value) -> Vec<ServerTool> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// One listed resource/template item, cleaned for the model-facing listing
+/// (upstream `listed` + `isMcpAppResource`): `_meta` and icons dropped, MCP
+/// App resources (`ui://` URIs, `profile=mcp-app` mime) omitted — only hosts
+/// that render them can use those.
+fn clean_resource_item(item: &Value) -> Option<Value> {
+    let obj = item.as_object()?;
+    let uri = obj
+        .get("uri")
+        .or_else(|| obj.get("uriTemplate"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mime = obj.get("mimeType").and_then(Value::as_str).unwrap_or("");
+    if uri.starts_with("ui://") || mime.to_ascii_lowercase().contains("profile=mcp-app") {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if k == "_meta" || k == "icons" {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Some(Value::Object(out))
+}
+
+/// One paginated `resources/list`-style fetch (up to 50 pages, upstream
+/// `allResources`): the collected, cleaned items. The `cursor` round trip is
+/// the MCP spec's; the collected listing is what the resource tools serve.
+/// `next_id` is the shared request counter: advanced by one per page
+/// actually spent (bug round 2, bug 1 — a caller that only added 1 per
+/// listing would under-count a multi-page fetch and let the serve loop
+/// reuse handshake ids).
+// The transport handles + the fetch target are the minimal argument set
+// (the same shape as the actor entry points).
+#[allow(clippy::too_many_arguments)]
+async fn fetch_resource_pages(
+    stdin: &mut tokio::process::ChildStdin,
+    in_rx: &mut mpsc::UnboundedReceiver<Value>,
+    child: &mut tokio::process::Child,
+    next_id: &mut u64,
+    method: &str,
+    items_key: &str,
+    timeout: Duration,
+    name: &str,
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..50 {
+        let id = *next_id;
+        *next_id += 1;
+        let mut params = json!({});
+        if let Some(c) = &cursor {
+            params["cursor"] = json!(c);
+        }
+        send_line(stdin, &rpc_request(method, params, id)).await?;
+        let res = recv_response(in_rx, child, id, timeout, name).await?;
+        let Some(arr) = res.get(items_key).and_then(Value::as_array) else {
+            break;
+        };
+        out.extend(arr.iter().filter_map(clean_resource_item));
+        match res.get("nextCursor").and_then(Value::as_str) {
+            Some(c) if !c.is_empty() => cursor = Some(c.to_string()),
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+/// The three MCP resource tools (upstream `core/mcp-servers.ts` names +
+/// `extensions/mcp/resources.ts` definitions, verbatim descriptions and
+/// parameter schemas). v0: `cursor` is a typed rejection — every page is
+/// fetched when the server connects (shortcut: live pagination, upgrade when
+/// a server outgrows the connect-time fetch).
+pub fn resource_tool_defs() -> Vec<(&'static str, &'static str, Value)> {
+    let server_filter = json!({ "type": "string", "description": "MCP server name. Omit to list every server with resources." });
+    let cursor = json!({ "type": "string", "description": "Opaque cursor from a previous call with the same server; omit for the first page." });
+    let list_params = json!({
+        "type": "object",
+        "properties": { "server": server_filter, "cursor": cursor },
+        "additionalProperties": false,
+    });
+    let read_params = json!({
+        "type": "object",
+        "properties": {
+            "server": { "type": "string", "description": "MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources." },
+            "uri": { "type": "string", "description": "Resource URI to read. Must be one of the URIs returned by list_mcp_resources." },
+        },
+        "required": ["server", "uri"],
+        "additionalProperties": false,
+    });
+    vec![
+        (
+            "list_mcp_resources",
+            "Lists resources provided by MCP servers. Resources allow servers to share data that provides context to language models, such as files, database schemas, or application-specific information. Prefer resources over web search when possible.",
+            list_params.clone(),
+        ),
+        (
+            "list_mcp_resource_templates",
+            "Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to share data that takes parameters and provides context to language models, such as files, database schemas, or application-specific information. Prefer resource templates over web search when possible.",
+            list_params.clone(),
+        ),
+        (
+            "read_mcp_resource",
+            "Read a specific resource from an MCP server given the server name and resource URI.",
+            read_params,
+        ),
+    ]
 }
 
 /// MCP `CallToolResult` into the model-facing content (upstream
@@ -1560,12 +2104,17 @@ async fn stdio_actor(
     });
     let handshake = async {
         send_line(&mut stdin, &rpc_request("initialize", init_params, 1)).await?;
-        let init = recv_response(&mut in_rx, &mut child, 1, timeout).await?;
+        let init = recv_response(&mut in_rx, &mut child, 1, timeout, &name).await?;
         send_line(&mut stdin, &rpc_notification("notifications/initialized")).await?;
         Ok::<_, String>(init)
     }
     .await;
-    let tools = match handshake {
+    // One id counter across handshake AND serve loop (bug round 1): the
+    // handshake spends ids 2+ on tools/list and the resource pages, so the
+    // serve loop must continue it — a hardcoded restart could hand a late
+    // handshake response to a later tools/call.
+    let mut next_id = 2u64;
+    let (tools, has_resources, resources, templates, instructions) = match handshake {
         Err(e) => {
             let _ = update_tx.send(ServerUpdate::Failed {
                 gen,
@@ -1575,18 +2124,25 @@ async fn stdio_actor(
             return;
         }
         Ok(init) => {
+            let instructions = init
+                .get("instructions")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
             // Servers without the tools capability (prompts/resources only)
             // do not answer tools/list (upstream).
-            if init
+            let tools = if init
                 .get("capabilities")
                 .and_then(|c| c.get("tools"))
                 .is_none()
             {
                 Vec::new()
             } else {
+                let id = next_id;
+                next_id += 1;
                 match async {
-                    send_line(&mut stdin, &rpc_request("tools/list", json!({}), 2)).await?;
-                    recv_response(&mut in_rx, &mut child, 2, timeout).await
+                    send_line(&mut stdin, &rpc_request("tools/list", json!({}), id)).await?;
+                    recv_response(&mut in_rx, &mut child, id, timeout, &name).await
                 }
                 .await
                 {
@@ -1600,29 +2156,94 @@ async fn stdio_actor(
                         return;
                     }
                 }
-            }
+            };
+            // E5S9: the resource listings of a server with the `resources`
+            // capability (upstream: fetched so the resource tools can list
+            // them). Fail-soft: a failing listing leaves the server connected
+            // without resources (its tools still work).
+            let (has_resources, resources, templates) = if init
+                .get("capabilities")
+                .and_then(|c| c.get("resources"))
+                .is_some()
+            {
+                let resources = async {
+                    fetch_resource_pages(
+                        &mut stdin,
+                        &mut in_rx,
+                        &mut child,
+                        &mut next_id,
+                        "resources/list",
+                        "resources",
+                        timeout,
+                        &name,
+                    )
+                    .await
+                }
+                .await;
+                let templates = async {
+                    fetch_resource_pages(
+                        &mut stdin,
+                        &mut in_rx,
+                        &mut child,
+                        &mut next_id,
+                        "resources/templates/list",
+                        "resourceTemplates",
+                        timeout,
+                        &name,
+                    )
+                    .await
+                }
+                .await;
+                let warn = |method: &str, e: String| {
+                    crate::corelog::line(&format!(
+                            "[core] mcp \"{name}\": {method} failed ({e}) — server stays connected without {method}"
+                        ));
+                };
+                let (resources, resources_err) = match resources {
+                    Ok(v) => (v, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                let (templates, templates_err) = match templates {
+                    Ok(v) => (v, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                if let Some(e) = resources_err {
+                    warn("resources/list", e);
+                }
+                if let Some(e) = templates_err {
+                    warn("resources/templates/list", e);
+                }
+                (true, resources, templates)
+            } else {
+                (false, Vec::new(), Vec::new())
+            };
+            (tools, has_resources, resources, templates, instructions)
         }
     };
     let _ = update_tx.send(ServerUpdate::Connected {
         gen,
         name: name.to_string(),
         tools,
+        has_resources,
+        resources,
+        templates,
+        instructions,
     });
 
     // Serving loop: tools/call requests + the tools_list_changed refresh,
-    // until the host closes or the server exits.
-    let mut next_id = 3u64;
+    // until the host closes or the server exits. `next_id` continues the
+    // handshake's counter (hoisted above).
     let mut pending: HashMap<u64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
     let mut refresh: Option<u64> = None; // in-flight tools/list id
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
                 Some(ActorCmd::Close) => break,
-                Some(ActorCmd::Request { params, reply, .. }) => {
+                Some(ActorCmd::Request { method, params, reply, .. }) => {
                     let id = next_id;
                     next_id += 1;
                     pending.insert(id, reply);
-                    if let Err(e) = send_line(&mut stdin, &rpc_request("tools/call", params, id)).await {
+                    if let Err(e) = send_line(&mut stdin, &rpc_request(method, params, id)).await {
                         if let Some(r) = pending.remove(&id) {
                             let _ = r.send(Err(e));
                         }
@@ -1671,6 +2292,14 @@ async fn stdio_actor(
                         }
                     }
                     if v.get("method").and_then(Value::as_str)
+                        == Some("notifications/message")
+                    {
+                        // E5S9: server log messages land in the agent-dir
+                        // mcp.log (upstream `extensions/mcp/log.ts`).
+                        log_message(&name, v.get("params").unwrap_or(&Value::Null));
+                        continue;
+                    }
+                    if v.get("method").and_then(Value::as_str)
                         == Some("notifications/tools_list_changed")
                         && refresh.is_none()
                     {
@@ -1689,12 +2318,15 @@ async fn stdio_actor(
 }
 
 /// Waits for the response to `want_id` on the message stream; the child
-/// dying (or the stream ending) is an error.
+/// dying (or the stream ending) is an error. A `notifications/message` on
+/// the way lands in the mcp.log (upstream logs server messages at any
+/// lifecycle point, including the handshake).
 async fn recv_response(
     in_rx: &mut mpsc::UnboundedReceiver<Value>,
     child: &mut tokio::process::Child,
     want_id: u64,
     timeout: Duration,
+    name: &str,
 ) -> Result<Value, String> {
     let res = tokio::time::timeout(timeout, async {
         loop {
@@ -1706,6 +2338,11 @@ async fn recv_response(
                             && v.get("method").is_none()
                         {
                             return rpc_result(&v);
+                        }
+                        if v.get("method").and_then(Value::as_str)
+                            == Some("notifications/message")
+                        {
+                            log_message(name, v.get("params").unwrap_or(&Value::Null));
                         }
                         // A stray notification before the response: ignore.
                     }
@@ -1748,11 +2385,12 @@ async fn http_actor(
     // Upstream retry: initial attempt + one retry per delay ([250, 1000]).
     let mut error: Option<String> = None;
     let mut tools = Vec::new();
+    let mut instructions = None;
     for (attempt, delay) in [None, Some(250u64), Some(1_000)].into_iter().enumerate() {
         if let Some(d) = delay {
             tokio::time::sleep(Duration::from_millis(d)).await;
         }
-        let (t, _instructions, err) = http_handshake(&client, url, headers, timeout).await;
+        let (t, instr, err) = http_handshake(&client, url, headers, timeout).await;
         error = err;
         let transient = error
             .as_deref()
@@ -1760,6 +2398,7 @@ async fn http_actor(
         error = error.map(|e| e.strip_prefix("transient: ").unwrap_or(&e).to_string());
         if error.is_none() {
             tools = t;
+            instructions = instr;
             break;
         }
         if !transient || attempt == 2 {
@@ -1778,14 +2417,25 @@ async fn http_actor(
         gen,
         name: name.to_string(),
         tools,
+        // v0: HTTP-server resources are not fetched (the stdio fixture
+        // covers the acceptance) — the server stays connected without them.
+        has_resources: false,
+        resources: Vec::new(),
+        templates: Vec::new(),
+        instructions,
     });
     // Serving loop: one request at a time (the agent loop is sequential).
     let mut session: Option<String> = None;
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             ActorCmd::Close => break,
-            ActorCmd::Request { id, params, reply } => {
-                let msg = rpc_request("tools/call", params, id);
+            ActorCmd::Request {
+                id,
+                method,
+                params,
+                reply,
+            } => {
+                let msg = rpc_request(method, params, id);
                 match http_rpc(&client, url, headers, &mut session, timeout, &msg, false).await {
                     Ok(Some(result)) => {
                         let _ = reply.send(rpc_result(&result));
@@ -2196,6 +2846,113 @@ impl SseReader {
 impl Default for SseReader {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mcp.log (E5S9, upstream `extensions/mcp/log.ts`)
+// ---------------------------------------------------------------------------
+
+/// Log messages MCP servers send with `notifications/message`, appended to
+/// `mcp.log` in the agent directory. Several pi processes may write the same
+/// file, so every message is one synchronous append; the file moves to
+/// `mcp.log.1` past [`MAX_LOG_BYTES`].
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+struct McpLogFile {
+    file: std::fs::File,
+    size: u64,
+}
+
+static LOG: Mutex<Option<McpLogFile>> = Mutex::new(None);
+static LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Route server log messages to `path` (the agent dir's `mcp.log`; the cli
+/// sets it at startup, `pi mcp list` likewise). A failed open drops the
+/// messages — the log is best effort (upstream ignores write errors).
+pub fn set_log_file(path: impl AsRef<Path>) {
+    let path = path.as_ref().to_path_buf();
+    *LOG_PATH.lock().unwrap() = Some(path.clone());
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(file) => {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            *LOG.lock().unwrap() = Some(McpLogFile { file, size });
+        }
+        Err(_) => {
+            *LOG.lock().unwrap() = None;
+        }
+    }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or(s).to_string()
+}
+
+/// One `notifications/message` from `server` (upstream `formatMcpLogMessage`):
+/// `<time> [<server>] <level>[ <logger>:] <message>` — the message data is
+/// the raw string or its JSON; continuation lines are indented. Write errors
+/// are ignored: logging must not break tools.
+pub fn log_message(server: &str, params: &Value) {
+    let Some(path) = LOG_PATH.lock().unwrap().clone() else {
+        return;
+    };
+    // Upstream: isRecord(params) ? params : { data: params } — a non-object
+    // params (including null) becomes the data itself.
+    let obj = params.as_object();
+    let level = obj
+        .and_then(|o| o.get("level"))
+        .and_then(Value::as_str)
+        .unwrap_or("info");
+    let logger = obj
+        .and_then(|o| o.get("logger"))
+        .and_then(Value::as_str)
+        .filter(|l| !l.is_empty())
+        .map(|l| format!(" {l}:"))
+        .unwrap_or_default();
+    let data = match obj {
+        Some(o) => o.get("data"),
+        None => Some(params),
+    };
+    let text = match data {
+        None => "undefined".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    };
+    let text = text.replace("\r\n", "\n").replace('\n', "\n    ");
+    let line = format!(
+        "{} [{server}] {level}{logger} {text}\n",
+        crate::session::now_iso()
+    );
+    let mut g = LOG.lock().unwrap();
+    let Some(entry) = g.as_mut() else {
+        return;
+    };
+    // Rotation (upstream McpServerLog.write): re-stat before renaming —
+    // another process may have rotated it already. After the rename the
+    // handle must reopen: the old one points at the renamed file.
+    if entry.size > MAX_LOG_BYTES {
+        let current = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if current > MAX_LOG_BYTES {
+            let _ = std::fs::rename(&path, format!("{}.1", path.display()));
+        }
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                entry.file = file;
+                entry.size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            }
+            Err(_) => return,
+        }
+    }
+    if entry.file.write_all(line.as_bytes()).is_ok() {
+        entry.size += line.len() as u64;
     }
 }
 
@@ -2659,5 +3416,148 @@ mod tests {
             .register_server("late", &json!({ "command": "node" }), None)
             .unwrap_err();
         assert!(err.contains("closed"), "{err}");
+    }
+
+    // --- E5S9: resource item cleaning ---
+
+    #[test]
+    fn clean_resource_item_drops_meta_icons_and_mcp_apps() {
+        let item = json!({
+            "uri": "file://a.md", "name": "a", "mimeType": "text/markdown",
+            "_meta": {"x": 1}, "icons": [{"src": "i"}], "description": "d"
+        });
+        let cleaned = clean_resource_item(&item).unwrap();
+        assert_eq!(cleaned["uri"], "file://a.md");
+        assert_eq!(cleaned["description"], "d");
+        assert!(cleaned.get("_meta").is_none());
+        assert!(cleaned.get("icons").is_none());
+        // MCP App resources (ui:// URIs, mcp-app profiles) are omitted.
+        assert!(clean_resource_item(&json!({"uri": "ui://panel", "name": "p"})).is_none());
+        assert!(clean_resource_item(
+            &json!({"uri": "file://x", "name": "x", "mimeType": "text/html;profile=mcp-app"})
+        )
+        .is_none());
+        // A template lists through `uriTemplate`.
+        let t = clean_resource_item(&json!({"uriTemplate": "file://{p}", "name": "t"})).unwrap();
+        assert_eq!(t["uriTemplate"], "file://{p}");
+    }
+
+    // --- E5S9: the mcp.log sink ---
+
+    #[test]
+    fn log_message_formats_like_upstream_and_rotates() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-rust-mcplog-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp.log");
+        set_log_file(&path);
+        log_message(
+            "fixture",
+            &json!({"level": "info", "logger": "fixture", "data": "initialized"}),
+        );
+        // Non-record params become the data (upstream `{ data: params }`).
+        log_message("fixture", &json!("plain"));
+        // Missing level/logger default; multi-line data indents continuations.
+        log_message("fixture", &json!({"data": "line1\nline2"}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // Three messages; the multi-line one spans two file lines.
+        assert_eq!(lines.len(), 4);
+        assert!(
+            lines[0].ends_with(" [fixture] info fixture: initialized"),
+            "{}",
+            lines[0]
+        );
+        // ISO-8601 UTC with millis (upstream toISOString).
+        let ts = lines[0].split(" [fixture]").next().unwrap();
+        assert!(
+            ts.contains('T') && ts.ends_with('Z') && ts.contains('.'),
+            "{ts}"
+        );
+        assert!(lines[1].ends_with(" [fixture] info plain"), "{}", lines[1]);
+        assert!(lines[2].ends_with(" [fixture] info line1"), "{}", lines[2]);
+        // Continuation lines are indented by four spaces.
+        assert_eq!(lines[3], "    line2");
+        // Rotation: pre-fill past the cap; the next write moves the file.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(&vec![b'x'; (MAX_LOG_BYTES + 10) as usize])
+                .unwrap();
+        }
+        set_log_file(&path); // re-open (fresh size)
+        log_message("fixture", &json!("after-rotation"));
+        assert!(path.exists());
+        assert!(dir.join("mcp.log.1").exists(), "rotated file missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        set_log_file("/nonexistent-dir-xyz/mcp.log"); // failed open: no panic
+        log_message("fixture", &json!("dropped"));
+    }
+
+    // --- E5S9: status report + prompt section ---
+
+    #[tokio::test]
+    async fn status_lines_and_section_from_config() {
+        // No servers: the upstream "nothing configured" line.
+        let (host, _) = McpHost::new(None, Path::new("."));
+        assert_eq!(host.status_lines(), vec!["No MCP servers configured."]);
+        assert!(host.servers_section().is_none());
+        assert!(!host.has_failed());
+        host.close().await;
+
+        // Configured servers (never connected — disabled keeps it hermetic
+        // for the section; the failed one drives has_failed).
+        let (host, _) = McpHost::new(
+            Some(&json!({"mcpServers": {
+                "docs": {"url": "http://127.0.0.1:1/m", "description": "Search and read the product documentation"},
+                "off": {"command": "node", "args": ["x.mjs"], "enabled": false},
+                "direct-one": {"command": "node", "exposure": "direct"}
+            }})),
+            Path::new("."),
+        );
+        // The section lists the codemode/deferred servers (docs), not the
+        // direct or disabled ones; the description is the summary.
+        let section = host.servers_section().unwrap();
+        assert!(
+            section.starts_with("MCP servers whose tools are not declared to you."),
+            "{section}"
+        );
+        assert!(
+            section.contains("- mcp__docs (codemode): Search and read the product documentation"),
+            "{section}"
+        );
+        assert!(!section.contains("direct-one"), "{section}");
+        assert!(!section.contains("off"), "{section}");
+        // The status report: state + transport + exposure per server.
+        let lines = host.status_lines().join("\n");
+        assert!(lines.contains("docs: connecting… (codemode)"), "{lines}");
+        assert!(lines.contains("off: disabled (codemode)"), "{lines}");
+        assert!(
+            lines.contains("direct-one: connecting… (direct)"),
+            "{lines}"
+        );
+        assert!(lines.contains("  node x.mjs"), "{lines}");
+        assert!(lines.contains("  http://127.0.0.1:1/m"), "{lines}");
+        host.close().await;
+    }
+
+    #[test]
+    fn resource_tool_defs_match_upstream_shapes() {
+        let defs = resource_tool_defs();
+        assert_eq!(defs.len(), 3);
+        assert_eq!(defs[0].0, "list_mcp_resources");
+        assert_eq!(defs[1].0, "list_mcp_resource_templates");
+        assert_eq!(defs[2].0, "read_mcp_resource");
+        // The list tools take the optional server/cursor filters; the read
+        // tool the mandatory server/uri pair (upstream LIST/READ_PARAMETERS).
+        assert!(defs[0].2["properties"]["server"].is_object());
+        assert!(defs[0].2["properties"]["cursor"].is_object());
+        assert_eq!(defs[2].2["required"], json!(["server", "uri"]));
     }
 }
