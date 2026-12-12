@@ -236,7 +236,9 @@ Conflicts are typed errors: `--session-id` with `--resume`/`--session`/
   agent-dir (`<agentDir>/extensions`) discovery; the explicit CLI paths
   (`--extension-dir`, `-e`) still load (upstream: "Explicit -e paths
   still load"). v0 divergence: the sidecar's js/ts built-ins
-  (tool_search/llama/codemode) are not separately switchable yet.
+  (llama/codemode) are not separately switchable yet (tool_search is
+  core-native since E5S15 — it follows the MCP tool set, not the
+  sidecar).
 - `--no-mcp`: disables the built-in MCP support for the run — the
   mcp.json config is not loaded at all: no servers connect, no MCP
   tools, no `/mcp` (the core hosts every MCP server itself since

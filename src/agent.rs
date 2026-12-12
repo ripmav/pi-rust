@@ -931,6 +931,14 @@ async fn run_tool(
     {
         return Ok(core_resource_tool_call(ctx, name, input).await);
     }
+    // E5S15: the core-native `tool_search` (upstream
+    // `extensions/tool-search`) — ranks the host's searchable MCP tools
+    // (codemode/deferred exposure) and declares the matches for the next
+    // model call. An extension tool of the same name still wins (upstream:
+    // the built-in is replaceable).
+    if !ext_hit && name == crate::tool_search::TOOL_SEARCH_TOOL_NAME {
+        return Ok(core_tool_search_call(ctx, input).await);
+    }
     // WP-702: MCP tool names (upstream `mcp__<server>__<tool>` scheme and the
     // resource tools) are bridge-routable even when the server never connected
     // (no entry in ext_tools): the sidecar answers "Unknown extension tool" and
@@ -1066,6 +1074,76 @@ async fn core_resource_tool_call(ctx: &Core, name: &str, input: &Value) -> tools
             is_error: true,
             terminate: false,
         },
+    }
+}
+
+/// E5S15: parse `tool_search`'s `limit` argument (upstream execute:
+/// `limit ?? DEFAULT`, then `!Number.isInteger(max) || max <= 0` throws).
+/// Upstream runs on JS doubles — `Number.isInteger(8.0)` is true and the
+/// tool's own schema declares `"type": "number"` — so an integral float
+/// (what a float-serializing gateway emits for `8`) is accepted like `8`,
+/// and a huge integral value (`1e19`) saturates to `i64::MAX` instead of
+/// erroring (Rust's float→int cast saturates; upstream keeps it). `Err`
+/// is the typed error text.
+fn tool_search_limit(input: &Value) -> Result<i64, &'static str> {
+    const POSITIVE_INTEGER: &str = "limit must be a positive integer";
+    match input.get("limit") {
+        None => Ok(crate::tool_search::DEFAULT_TOOL_SEARCH_LIMIT),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(v) if v.fract() == 0.0 && v >= 1.0 => Ok(v as i64),
+            _ => Err(POSITIVE_INTEGER),
+        },
+        Some(_) => Err(POSITIVE_INTEGER),
+    }
+}
+
+/// E5S15: one `tool_search` call (upstream
+/// `createToolSearchToolDefinition`'s execute): validate (typed errors —
+/// never a model-script abort), wait for the searchable servers, rank the
+/// host's documents (BM25, upstream), declare the matches (the host's
+/// loaded set → `rebuild_tools` → the next turn's `merged_tool_defs`),
+/// and answer with the upstream text shape + `details.loaded`.
+async fn core_tool_search_call(ctx: &Core, input: &Value) -> tools::ExecResult {
+    let typed_error = |text: &str| tools::ExecResult {
+        content: json!([{ "type": "text", "text": text }]),
+        details: json!({}),
+        is_error: true,
+        terminate: false,
+    };
+    let query = input.get("query").and_then(Value::as_str).unwrap_or("");
+    if query.trim().is_empty() {
+        return typed_error("query must not be empty");
+    }
+    // Upstream: `limit ?? DEFAULT`, then a positive integer.
+    let max = match tool_search_limit(input) {
+        Ok(v) => v,
+        Err(text) => return typed_error(text),
+    };
+    // Upstream: tool_search waits for the servers it needs when it runs.
+    ctx.mcp.await_indirect().await;
+    let candidates = ctx.mcp.tool_search_documents();
+    let documents: Vec<crate::tool_search::ToolSearchDocument> =
+        candidates.iter().map(|c| c.document.clone()).collect();
+    let matches = crate::tool_search::rank(query, &documents, max as usize);
+    let names: Vec<String> = matches.iter().map(|m| m.name.clone()).collect();
+    ctx.mcp.load_tools(&names);
+    let loaded: Vec<(&str, &str)> = matches
+        .iter()
+        .filter_map(|m| {
+            candidates
+                .iter()
+                .find(|c| c.document.name == m.name)
+                .map(|c| (m.name.as_str(), c.description.as_str()))
+        })
+        .collect();
+    tools::ExecResult {
+        content: json!([{
+            "type": "text",
+            "text": crate::tool_search::result_text(&loaded)
+        }]),
+        details: json!({ "loaded": names }),
+        is_error: false,
+        terminate: false,
     }
 }
 
@@ -4610,5 +4688,51 @@ mod wp1216_session_reset_tests {
             "the plan-disabled tools are back: {resumed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tool_search_limit_tests {
+    use super::tool_search_limit;
+    use serde_json::json;
+
+    /// E5S15 bug round 1 (MED): upstream checks `Number.isInteger(max)` on
+    /// a JS double — `8.0` IS an integer and the tool's own schema says
+    /// `"type": "number"`. An integral float (a float-serializing
+    /// gateway's `8`) must behave like `8`, and a huge integral float
+    /// (`1e19`, upstream-valid) must be accepted via the saturating cast
+    /// instead of erroring.
+    #[test]
+    fn integral_floats_and_huge_values_are_accepted() {
+        assert_eq!(tool_search_limit(&json!({"limit": 8})).unwrap(), 8);
+        // The bug: `as_i64()` is None for ANY float representation.
+        assert_eq!(tool_search_limit(&json!({"limit": 8.0})).unwrap(), 8);
+        assert_eq!(tool_search_limit(&json!({"limit": 1.0})).unwrap(), 1);
+        // Upstream `Number.isInteger(1e19)` is true — the saturating cast
+        // accepts it instead of erroring.
+        assert_eq!(
+            tool_search_limit(&json!({"limit": 1e19})).unwrap(),
+            i64::MAX
+        );
+        // Absent limit → the upstream default.
+        assert_eq!(tool_search_limit(&json!({})).unwrap(), 8);
+    }
+
+    /// Genuinely invalid limits keep the typed error (upstream throws
+    /// `limit must be a positive integer`).
+    #[test]
+    fn non_integral_non_positive_and_non_number_limits_error() {
+        for bad in [
+            json!({"limit": 8.5}),
+            json!({"limit": 0}),
+            json!({"limit": 0.0}),
+            json!({"limit": -1}),
+            json!({"limit": -1.0}),
+            json!({"limit": "8"}),
+            json!({"limit": true}),
+        ] {
+            let err = tool_search_limit(&bad).unwrap_err();
+            assert_eq!(err, "limit must be a positive integer", "{bad}");
+        }
     }
 }

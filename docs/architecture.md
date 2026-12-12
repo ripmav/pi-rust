@@ -94,8 +94,12 @@ flowchart LR
   plugins do not own (Node required; parity audit 2026-11, §2 #27). Its
   remaining
   built-in extension hosting
-  (tool-search/llama/codemode) is itself js/ts and stays until its own
-  core-native stories, if the user wants them.
+  (llama/codemode) is itself js/ts and stays until its own
+  core-native stories (E5S16/E5S17); tool-search is core-native since
+  E5S15 — `src/tool_search.rs` ports the upstream BM25 ranker + `tool_search`
+  tool, the MCP host declares it while searchable (`codemode`/`deferred`)
+  tools exist and a call declares the matches (the sidecar's built-in
+  hosting was removed; the Rust-only run therefore keeps tool discovery).
 - **Bridge:** NDJSON over stdio,
   [bridge protocol v6](./bridge-protocol.md) — handshake with
   `protocolVersion` + capability negotiation, `ready` catalog

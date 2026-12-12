@@ -389,9 +389,10 @@ export async function runBridge({ extensionDirs, agentDir }) {
 	// ---- WP-702: the built-in extensions' shared `pi` surface (upstream
 	// extensions/mcp/index.ts uses exactly: on, registerTool, registerCommand,
 	// registerToolRenderer, getMcpServers, getAllTools, getActiveTools,
-	// setActiveTools). E3S5: the mcp extension is gone — tool-search/llama/
-	// codemode still run on this surface. Writes go into an Extension-shaped
-	// object; actions delegate to the shared runtime (the same one user
+	// setActiveTools). E3S5: the mcp extension is gone — llama/codemode
+	// still run on this surface (E5S15: tool-search is core-native — its
+	// hosting was removed). Writes go into an Extension-shaped object;
+	// actions delegate to the shared runtime (the same one user
 	// extensions use).
 	function createBuiltinMcpApi(extension, runtime) {
 		return {
@@ -452,8 +453,9 @@ export async function runBridge({ extensionDirs, agentDir }) {
 	// export loadExtensionFromFactory, so a factory runs against the minimal
 	// API above. The original loader stays untouched for user extensions.
 	// E3S5: the built-in MCP extension is REMOVED (the core is the single
-	// source of truth for MCP — D13) — the remaining builtins (tool-search,
-	// llama, codemode) are js/ts and stay.
+	// source of truth for MCP — D13) — the remaining builtins (llama,
+	// codemode) are js/ts and stay. E5S15: the built-in tool-search is
+	// REMOVED too (the core hosts it natively — src/tool_search.rs).
 	function createBuiltinExtension(name) {
 		return {
 			path: `builtin:${name}`,
@@ -470,24 +472,17 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		};
 	}
 
-	// WP-1003: host the BUILT-IN tool-search extension the same way (upstream
-	// main.ts auto-loads it; the dist bundle exports createToolSearchExtension).
-	// Its tool registers INACTIVE (exposure model-only, defaultActive false) —
-	// activation happens through setActiveTools, which is now observable on the
-	// wire (tools_activated, protocol v5). The ranker sources tools/active set
-	// from the runtime (createBuiltinMcpApi proxies to runtime.*).
-	async function loadBuiltinToolSearchExtension(runtime) {
-		const extension = createBuiltinExtension("tool-search");
-		const factory = ca.createToolSearchExtension();
-		await factory(createBuiltinMcpApi(extension, runtime));
-		return extension;
-	}
+	// WP-1003/E5S15: the built-in tool-search hosting is REMOVED — the core
+	// hosts `tool_search` natively (src/tool_search.rs: the BM25 ranker over
+	// the core's MCP tools, declared while searchable tools exist, the
+	// matches loaded through the host's loaded set). The sidecar no longer
+	// registers the tool (smoke pins the negative).
 
 	// WP-1004: host the BUILT-IN codemode extension (upstream main.ts auto-loads
 	// it with the models namespace). pi-rust hosts it with models: false —
 	// the models.* namespace needs model-API calls the v0 bridge cannot serve
 	// (a new wire event; follow-up). It registers INACTIVE (model-only,
-	// defaultActive false) like tool_search; activation goes through the
+	// defaultActive false); activation goes through the
 	// v5 active-set path. The factory needs runtime.appendEntry/getSettings,
 	// which bindCore wires, so it loads AFTER bindCore.
 	async function loadBuiltinCodemodeExtension(runtime) {
@@ -569,8 +564,8 @@ export async function runBridge({ extensionDirs, agentDir }) {
 
 		// E3S5: the built-in mcp extension is REMOVED — the sidecar hosts no
 		// MCP servers (the core is the single source of truth for MCP, D13).
+		// E5S15: the built-in tool-search is REMOVED too (core-native).
 		// The remaining built-in extensions are js/ts and stay.
-		extensions.push(await loadBuiltinToolSearchExtension(loaded.runtime));
 		extensions.push(await loadBuiltinLlamaExtension(loaded.runtime));
 
 		const contextActions = {

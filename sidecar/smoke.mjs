@@ -295,15 +295,17 @@ async function main() {
 		const hello = ready.tools.find((t) => t.name === "hello");
 		check("hello keeps TypeBox schema", hello?.parameters?.type === "object" && hello?.parameters?.properties?.name?.type === "string", hello?.parameters);
 		// WP-1003 (v5): the active set + exposure/defaultActive are on the wire.
+		// E5S15: the sidecar no longer registers the built-in tool-search — the
+		// core hosts it natively (src/tool_search.rs); pin the negative.
 		const toolSearch = ready.tools.find((t) => t.name === "tool_search");
 		check("ready carries activeTools array", Array.isArray(ready.activeTools), ready.activeTools);
 		check(
-			"tool_search registered inactive (model-only, defaultActive false)",
-			toolSearch?.exposure === "model-only" && toolSearch?.defaultActive === false && !ready.activeTools.includes("tool_search"),
+			"tool_search NOT registered by the sidecar (E5S15: core-native)",
+			toolSearch === undefined && !ready.activeTools.includes("tool_search"),
 			toolSearch,
 		);
 		check("hello is active in ready.activeTools", ready.activeTools.includes("hello"), ready.activeTools);
-		// WP-1004: codemode registers inactive like tool_search (model-only, defaultActive false).
+		// WP-1004: codemode registers inactive (model-only, defaultActive false).
 		const codemode = ready.tools.find((t) => t.name === "codemode");
 		check(
 			"codemode registered inactive (model-only, defaultActive false)",
@@ -317,7 +319,7 @@ async function main() {
 			["tool_call", "session_start", "before_agent_start"].every((ev) => ready.events.includes(ev)),
 			ready.events,
 		);
-		check("ready lists 10 extensions (7 + builtins tool-search/codemode/llama), no errors", ready.extensions.length === 10 && ready.errors.length === 0, ready.errors);
+		check("ready lists 9 extensions (7 + builtins codemode/llama), no errors", ready.extensions.length === 9 && ready.errors.length === 0, ready.errors);
 
 		// (b2) WP-701: ready.providers is the object shape [{name, models:[...]}].
 		const smokeProv = ready.providers?.find((p) => p?.name === "smokeprovider");
@@ -657,8 +659,8 @@ async function main() {
 		const ready3 = await core3.nextEvent((e) => e.type === "ready", "ready (gitlab-duo)");
 		const gld = ready3.providers?.find((p) => p?.name === "gitlab-duo");
 		check(
-			"gitlab-duo loads unmodified (1 user extension + builtins tool-search/codemode/llama), no errors",
-			ready3.extensions.length === 4 && ready3.errors.length === 0,
+			"gitlab-duo loads unmodified (1 user extension + builtins codemode/llama), no errors",
+			ready3.extensions.length === 3 && ready3.errors.length === 0,
 			ready3.errors,
 		);
 		check("gitlab-duo provider registered with 9 models", gld && gld.models.length === 9, gld && gld.models?.length);
@@ -884,7 +886,7 @@ async function main() {
 		});
 		check("D13 sidecar init (registering extension)", init8.success === true, init8);
 		const ready8 = await core8.nextEvent((e) => e.type === "ready", "ready (D13)");
-		check("D13 fixture loads (1 user extension + builtins), no errors", ready8.extensions.length === 4 && ready8.errors.length === 0, ready8.errors);
+		check("D13 fixture loads (1 user extension + builtins codemode/llama), no errors", ready8.extensions.length === 3 && ready8.errors.length === 0, ready8.errors);
 		const reqA = await core8.nextEvent(
 			(e) => e.type === "mcp_server_register" && e.name === "smokemcp-a",
 			"mcp_server_register (smokemcp-a)",

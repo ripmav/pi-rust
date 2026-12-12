@@ -24,6 +24,7 @@ mod session;
 mod session_io;
 mod skills;
 mod templates;
+mod tool_search;
 mod tools;
 mod transport;
 mod trust;
