@@ -319,9 +319,14 @@ jobs:
             # lock (not just the staging dir) — the `ext new` install-layout
             # resolution (src/ext_new.rs) needs them; without a checkout
             # this is the only pi-ext a user has.
-            tar -tzf "dist/${name}.tar.gz" | grep -q "^${name}/pi-ext/Cargo.toml$" \
+            # One tar listing, drained to EOF via command substitution:
+            # `tar -tzf | grep -q` kills tar with SIGPIPE (141) when grep
+            # matches early — a FALSE FATAL under pipefail. This form is
+            # immune either way.
+            listing="$(tar -tzf "dist/${name}.tar.gz")"
+            grep -q "^${name}/pi-ext/Cargo.toml$" <<<"$listing" \
               || { echo "FATAL: tarball missing pi-ext/ sources"; exit 1; }
-            tar -tzf "dist/${name}.tar.gz" | grep -q "^${name}/Cargo.lock$" \
+            grep -q "^${name}/Cargo.lock$" <<<"$listing" \
               || { echo "FATAL: tarball missing Cargo.lock"; exit 1; }
             echo "${name}.tar.gz: $(du -h "dist/${name}.tar.gz" | cut -f1)"
           done
