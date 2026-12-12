@@ -327,6 +327,30 @@ impl ExecResult {
     }
 }
 
+/// WP11/E5S14: a tool the embedder registered in-process (upstream
+/// `customTools` — `docs/sdk.md`): the agent loop's tool dispatch
+/// (`run_tool`) executes it ahead of the built-ins (the registration is
+/// explicit intent — it shadows a built-in of the same name, upstream
+/// override semantics) and `merged_tool_defs` declares it to the model like
+/// any other tool. v0: the executor is synchronous — a blocking tool
+/// occupies the agent task's worker thread (upgrade path: the boxed-future
+/// executor the `ModelDriver` uses).
+pub struct CustomTool {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema for the tool input (the model-facing `parameters`).
+    pub parameters: Value,
+    pub execute: std::sync::Arc<dyn Fn(&Value) -> CustomToolResult + Send + Sync>,
+}
+
+/// The outcome of a [`CustomTool`] executor: one text block + the error
+/// flag. v0 keeps the shape minimal — `details`/`terminate` stay at their
+/// built-in defaults.
+pub struct CustomToolResult {
+    pub text: String,
+    pub is_error: bool,
+}
+
 /// E5S21 (upstream bash.ts `resolveSpawnContext`, pinned): the session
 /// metadata the bash tool injects as `PI_*` environment variables into the
 /// shell child — plus the settings `shellPath`. All-None = the pre-E5S21

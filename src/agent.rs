@@ -292,6 +292,11 @@ pub struct Core {
     /// set around `run_compaction` (the single choke point for manual and
     /// automatic compaction alike).
     pub is_compacting: Arc<std::sync::atomic::AtomicBool>,
+    /// WP11/E5S14: the tools the embedder registered in-process (upstream
+    /// `customTools` — `sdk::AgentSession::register_tool`): `run_tool`
+    /// executes them ahead of the built-ins and `merged_tool_defs` declares
+    /// them to the model. Empty on every surface except the embedding SDK.
+    pub custom_tools: std::sync::Mutex<Vec<crate::tools::CustomTool>>,
 }
 
 /// WP-610: Json mode — write one upstream-shaped event line.
@@ -939,6 +944,31 @@ async fn run_tool(
     name: &str,
     input: &Value,
 ) -> Result<tools::ExecResult, ToolFailure> {
+    // WP11/E5S14: a tool the embedder registered in-process (upstream
+    // `customTools`) — the registration is explicit intent, so it wins over
+    // the built-ins (an SDK session has no bridge peers, so no collision
+    // with an extension tool is possible there; every other surface leaves
+    // the registry empty).
+    let custom = ctx
+        .custom_tools
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.name == name)
+        .map(|t| t.execute.clone());
+    if let Some(execute) = custom {
+        // shortcut: v0 executors are synchronous — a blocking tool occupies
+        // the agent task's worker thread; upgrade to the boxed-future
+        // executor (the `ModelDriver` pattern) when a host needs to await
+        // inside a tool.
+        let outcome = execute(input);
+        return Ok(tools::ExecResult {
+            content: json!([{"type":"text","text":outcome.text}]),
+            details: json!({}),
+            is_error: outcome.is_error,
+            terminate: false,
+        });
+    }
     // Upstream precedence: an extension tool shadows the built-in of the same
     // name. WP-1207: the tool's OWNING peer (a running one, architecture
     // order) decides — a degraded peer's tool is not routable.
@@ -3397,6 +3427,18 @@ pub(crate) fn merged_tool_defs(ctx: &Core) -> Vec<Value> {
     // collisions: the later peer's tool is dropped + logged).
     let ext = ctx.rt.model_tools();
     let defs = tools::merge_with_extensions(defs, ext);
+    // WP11/E5S14: the embedder's in-process tools (upstream `customTools`)
+    // join the model's set — they pass through the exclusion filter and the
+    // active-set selection below like any other tool (a non-builtin name
+    // falls into the `ext_active` branch; a builtin name shadows it).
+    let custom: Vec<Value> = ctx
+        .custom_tools
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| json!({"name": t.name, "description": t.description, "parameters": t.parameters}))
+        .collect();
+    let defs = tools::merge_with_extensions(defs, custom);
     // E5S4 part 2: `--exclude-tools` removes tools from the registry
     // entirely (upstream `_isAllowedTool`'s exclude check — built-ins,
     // MCP, extension alike).
@@ -4878,6 +4920,7 @@ pub(crate) mod wp1216_session_reset_tests {
             ))),
             auto_compaction: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             is_compacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            custom_tools: std::sync::Mutex::new(Vec::new()),
         });
         // NOTE: the self-reference is NOT set here (a `Weak` would break
         // `Arc::get_mut` on the test core — the compact tests rely on it).
@@ -4980,5 +5023,79 @@ mod tool_search_limit_tests {
             let err = tool_search_limit(&bad).unwrap_err();
             assert_eq!(err, "limit must be a positive integer", "{bad}");
         }
+    }
+}
+
+/// WP11/E5S14: the in-process custom-tool seam (upstream `customTools`) —
+/// registration, declaration and execution through the normal tool
+/// pipeline. The embedding SDK's e2e (sdk-e2e/) drives the full flow; these
+/// pin the core seam itself.
+#[cfg(test)]
+mod wp11_custom_tool_tests {
+    use super::*;
+    use crate::tools::{CustomTool, CustomToolResult};
+
+    fn hello_tool() -> CustomTool {
+        CustomTool {
+            name: "hello".to_string(),
+            description: "say hello".to_string(),
+            parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+            execute: Arc::new(|input: &Value| CustomToolResult {
+                text: format!(
+                    "hello {}",
+                    input.get("name").and_then(Value::as_str).unwrap_or("?")
+                ),
+                is_error: false,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registered_custom_tool_is_declared_and_executes_in_process() {
+        let (ctx, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        ctx.custom_tools.lock().unwrap().push(hello_tool());
+        assert!(merged_tool_names(&ctx).contains(&"hello".to_string()));
+        let (trm, _terminate) =
+            execute_tool_call(&ctx, "c1", "hello", &json!({"name": "world"}), false)
+                .await
+                .unwrap();
+        assert_eq!(crate::session::extract_text(&trm), "hello world");
+    }
+
+    #[tokio::test]
+    async fn a_custom_tool_shadows_a_builtin() {
+        // Upstream override semantics: the explicit registration replaces
+        // the built-in of the same name (declaration + execution).
+        let (ctx, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        ctx.custom_tools.lock().unwrap().push(CustomTool {
+            name: "bash".to_string(),
+            description: "shadow".to_string(),
+            parameters: json!({"type": "object", "properties": {}}),
+            execute: Arc::new(|_| CustomToolResult {
+                text: "shadowed".to_string(),
+                is_error: false,
+            }),
+        });
+        let (trm, _terminate) =
+            execute_tool_call(&ctx, "c1", "bash", &json!({"command": "true"}), false)
+                .await
+                .unwrap();
+        assert_eq!(crate::session::extract_text(&trm), "shadowed");
+    }
+
+    // `minimal_core`'s BridgeRuntime needs a reactor context — async like
+    // its sibling tests.
+    #[tokio::test]
+    async fn an_excluded_custom_tool_is_not_declared() {
+        let (mut ctx, _dir) = super::wp1216_session_reset_tests::minimal_core();
+        ctx.custom_tools.lock().unwrap().push(hello_tool());
+        Arc::get_mut(&mut ctx).unwrap().tool_selection = Arc::new(tools::compute_tool_selection(
+            None,
+            None,
+            Some(vec!["hello".to_string()]),
+            false,
+            false,
+        ));
+        assert!(!merged_tool_names(&ctx).contains(&"hello".to_string()));
     }
 }

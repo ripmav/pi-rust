@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["pi-ext", "core-ext/hello", "core-ext/permission-gate", "core-ext/claude-rules", "core-ext/prompt-customizer", "core-ext/with-deps", "core-ext/plan-mode", "examples/pi-ext-core-example", "tests/fixtures/core-ext-gate"]
+members = ["pi-ext", "core-ext/hello", "core-ext/permission-gate", "core-ext/claude-rules", "core-ext/prompt-customizer", "core-ext/with-deps", "core-ext/plan-mode", "examples/pi-ext-core-example", "tests/fixtures/core-ext-gate", "sdk-e2e"]
 
 [package]
 name = "pi-rust"
