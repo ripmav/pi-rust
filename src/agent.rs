@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -938,6 +939,21 @@ pub(crate) async fn execute_tool_call(
     .await)
 }
 
+/// The message of an unwound panic payload (`&str` or `String` — the two
+/// shapes `panic!` produces — else a placeholder): the host-visible detail
+/// of a contained panic (bug round 1 #2). Takes `&dyn Any` (not
+/// `&dyn Any + Send`): rustc 1.99's `downcast_ref` misses on the Send-
+/// qualified trait object.
+fn panic_message(payload: &dyn std::any::Any) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "a non-string panic payload".to_string()
+    }
+}
+
 async fn run_tool(
     ctx: &Core,
     call_id: &str,
@@ -961,7 +977,24 @@ async fn run_tool(
         // the agent task's worker thread; upgrade to the boxed-future
         // executor (the `ModelDriver` pattern) when a host needs to await
         // inside a tool.
-        let outcome = execute(input);
+        // Bug round 1 #2: a panicking host executor must not take the agent
+        // task down (the house containment pattern — src/provider/plugin.rs
+        // wraps every FFI vtable call the same way): the panic maps to an
+        // error tool result, so the loop survives and the run settles.
+        let outcome = match catch_unwind(AssertUnwindSafe(|| execute(input))) {
+            Ok(outcome) => outcome,
+            Err(payload) => {
+                return Ok(tools::ExecResult {
+                    content: json!([{"type":"text","text":format!(
+                        "the tool '{name}' panicked: {}",
+                        panic_message(&*payload)
+                    )}]),
+                    details: json!({}),
+                    is_error: true,
+                    terminate: false,
+                });
+            }
+        };
         return Ok(tools::ExecResult {
             content: json!([{"type":"text","text":outcome.text}]),
             details: json!({}),

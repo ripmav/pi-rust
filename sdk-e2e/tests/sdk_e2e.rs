@@ -682,3 +682,188 @@ async fn a_failed_run_surfaces_as_a_typed_error() {
     ));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Bug round 1 #1: a steer queued during a failing run is dropped without
+/// running — its FIFO slot would otherwise wedge the dead session into a
+/// permanent `Error::Busy` (the failure path emits ONE settled, popping only
+/// the prompt's slot, then drops the queued item). Liveness wins: the next
+/// prompt answers `NotRunning`, the queue methods answer `NotRunning`,
+/// `abort` is a no-op. Multi-thread runtime on purpose: the hold tool is a
+/// synchronous executor occupying the agent task's worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_steer_during_a_failed_run_does_not_wedge_the_session() {
+    let dir = temp_dir("stale-slot");
+    // The run is held open by a registered (slow) tool, then fails on the
+    // unregistered second tool — the steer lands mid-run, deterministically.
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session = std::sync::Arc::new(
+        create_session(SessionOptions {
+            cwd: Some(dir.clone()),
+            model_script: vec![
+                json!({"tool_call": {"name": "hold", "input": {}}}),
+                json!({"tool_call": {"name": "nope", "input": {}}}),
+            ],
+            ..SessionOptions::default()
+        })
+        .await
+        .unwrap(),
+    );
+    session
+        .register_tool(CustomTool {
+            name: "hold".to_string(),
+            description: "holds the run open".to_string(),
+            parameters: json!({"type": "object", "properties": {}}),
+            execute: {
+                let flag = started.clone();
+                std::sync::Arc::new(move |_| {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    CustomToolResult {
+                        text: "held".to_string(),
+                        is_error: false,
+                    }
+                })
+            },
+        })
+        .unwrap();
+
+    let run = tokio::spawn({
+        // `prompt` borrows the session — the Arc clone keeps it alive.
+        let task_session = session.clone();
+        async move { task_session.prompt("run").await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tool never started");
+    // The steer lands while the run is in flight: it queues (a FIFO slot +
+    // the item); the run then fails and drops the item — the slot is the
+    // stale one this test pins.
+    session.steer("queued").unwrap();
+
+    assert!(matches!(run.await.unwrap(), Err(Error::Run(_))));
+    // The loop is dead (the failed run took it down — v0): the liveness gate
+    // beats the stale slot (before the fix: `prompt` answered `Busy` forever).
+    assert!(matches!(
+        session.prompt("again").await,
+        Err(Error::NotRunning)
+    ));
+    assert!(matches!(session.steer("more"), Err(Error::NotRunning)));
+    assert!(matches!(session.follow_up("more"), Err(Error::NotRunning)));
+    assert!(session.abort().is_ok());
+    let mut session = std::sync::Arc::try_unwrap(session).expect("the spawned task is done");
+    session.dispose().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Bug round 1 #2: a panicking custom-tool executor must not take the agent
+/// task down (before the fix the prompt hung forever, no settled event ever
+/// fired, and the leaked slot wedged the next prompt `Busy`). The panic maps
+/// to an error tool result — the run settles and the loop stays alive.
+#[tokio::test]
+async fn a_panicking_custom_tool_executor_survives_as_an_error_result() {
+    let dir = temp_dir("panic-tool");
+    let mut session = create_session(SessionOptions {
+        cwd: Some(dir.clone()),
+        model_script: vec![
+            json!({"tool_call": {"name": "boom", "input": {}}}),
+            json!({"text": "recovered"}),
+        ],
+        ..SessionOptions::default()
+    })
+    .await
+    .unwrap();
+    session
+        .register_tool(CustomTool {
+            name: "boom".to_string(),
+            description: "panics (the host bug)".to_string(),
+            parameters: json!({"type": "object", "properties": {}}),
+            execute: std::sync::Arc::new(|_| panic!("host bug")),
+        })
+        .unwrap();
+    let mut events = session.events();
+    // Before the fix this awaited forever (the task died, no settled).
+    session
+        .prompt("run")
+        .await
+        .expect("the run survives the panicking executor");
+    let collected =
+        collect_until(&mut events, |e| matches!(e, AgentEvent::ToolResult { .. })).await;
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolResult { name, .. } if name == "boom")),
+        "the typed stream carries the tool result: {collected:?}"
+    );
+    // The error marker is the transcript's toolResult message — the canonical
+    // `ExecResult.is_error` shape every tool error uses (the typed wire
+    // event's `isError` derives from content blocks, the pre-existing shape
+    // shared with every built-in tool error).
+    let tool_result = session
+        .messages()
+        .into_iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("toolResult"))
+        .expect("the toolResult message is in the transcript");
+    assert_eq!(
+        tool_result["isError"],
+        json!(true),
+        "the contained panic maps to an error tool result: {tool_result}"
+    );
+    assert_eq!(tool_result["toolName"], json!("boom"));
+    assert!(
+        tool_result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("host bug"),
+        "the error text carries the panic message: {tool_result}"
+    );
+    // The loop is alive: a second run works (no Busy wedge, no leaked slot).
+    session
+        .prompt("again")
+        .await
+        .expect("the loop stays alive after the panic");
+    session.dispose().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Bug round 1 #3: a failed `create_session` (invalid model — the build
+/// fails AFTER the session file was created) must remove the just-created
+/// header-only file; otherwise the path is poisoned ("already exists") for
+/// a retry, contradicting the documented "the file must not exist" contract.
+#[tokio::test]
+async fn a_failed_create_session_removes_the_session_file() {
+    let dir = temp_dir("create-cleanup");
+    let path = dir.join("session.jsonl");
+    let err = create_session(SessionOptions {
+        cwd: Some(dir.clone()),
+        session_file: Some(path.clone()),
+        // Unknown provider: the creation-time model apply fails the build.
+        model: Some(("no-such-provider".to_string(), "no-such-model".to_string())),
+        ..SessionOptions::default()
+    })
+    .await
+    .expect_err("the invalid model fails the build");
+    assert!(
+        matches!(err, Error::Config(_)),
+        "the typed config error: {err:?}"
+    );
+    assert!(
+        !path.exists(),
+        "the failed create must not leave the file behind"
+    );
+    // The path is clean for a retry — the create contract holds.
+    let mut session = create_session(SessionOptions {
+        cwd: Some(dir.clone()),
+        session_file: Some(path.clone()),
+        model_script: vec![json!({"text": "retry ok"})],
+        ..SessionOptions::default()
+    })
+    .await
+    .unwrap();
+    session.prompt("run").await.unwrap();
+    session.dispose().await;
+    std::fs::remove_dir_all(&dir).ok();
+}

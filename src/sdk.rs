@@ -352,12 +352,16 @@ impl AgentSession {
     /// rather than guesses).
     pub async fn prompt(&self, text: &str) -> Result<(), Error> {
         let rx = {
+            // Liveness first (bug round 1 #1): a dead loop cannot come back,
+            // so stale slots (a queued steer dropped when its run failed —
+            // the settled event popped only one of the two) must not wedge
+            // the session into a permanent `Busy`.
+            if self.ctx.done.lock().unwrap().is_none() {
+                return Err(Error::NotRunning);
+            }
             let mut slots = self.slots.lock().unwrap();
             if !slots.is_empty() {
                 return Err(Error::Busy);
-            }
-            if self.ctx.done.lock().unwrap().is_none() {
-                return Err(Error::NotRunning);
             }
             let (tx, rx) = oneshot::channel();
             slots.push_back(tx);
@@ -394,6 +398,11 @@ impl AgentSession {
     /// flight this answers the same typed error the RPC surface reports;
     /// while idle it is a no-op.
     pub fn abort(&self) -> Result<(), Error> {
+        // Liveness first (bug round 1 #1): a dead loop is idle — stale slots
+        // must not answer `Unsupported` forever.
+        if self.ctx.done.lock().unwrap().is_none() {
+            return Ok(());
+        }
         if !self.slots.lock().unwrap().is_empty() {
             return Err(Error::Unsupported(
                 "abort is not supported while a turn is in progress (v0: the run loop is not cancellable)"
@@ -578,7 +587,15 @@ pub async fn create_session(opts: SessionOptions) -> Result<AgentSession, Error>
             &uuid::Uuid::new_v4().to_string(),
         ),
     };
-    build_session(session, opts)
+    // Bug round 1 #3: a failed build (invalid model, missing credential)
+    // must not leave the just-created header-only file behind — the path
+    // would be poisoned ("already exists") for a retry.
+    let created_file = opts.session_file.clone();
+    build_session(session, opts).inspect_err(|_| {
+        if let Some(path) = &created_file {
+            let _ = std::fs::remove_file(path);
+        }
+    })
 }
 
 /// Reopen a persisted session (upstream: the session manager's open/continue
