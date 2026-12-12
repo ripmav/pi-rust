@@ -16,7 +16,7 @@
 |---|---|---|---|
 | P0-1 First-Run statt silent `fake` | E5S18 | ✅ done | #221 |
 | P0-2 System-Prompt + Kontext-Discovery | E5S1 | ✅ done (Audit-Zeile veraltet, s. Anhang) | #219 |
-| P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | 🟡 **in progress** (slice a: 15/24 openai-completions-Familie done, E5S6-Stack PR #229) | #229 |
+| P0-3 24/43 Catalog-Provider unerreichbar | E5S6 | 🟡 **in progress** (slices a+b: 21/24 done — 15 openai-completions + 2 anthropic-messages + 4 Gateways, E5S6-Stack PRs #229, #231) | #229, #231 |
 | P1-1 Tools 4/8 + Tool-Selection | E5S4 | ✅ done | #220 |
 | P1-2 In-Session-Verwaltung + Output | E5S5 | 🟡 **partial** (nur `/compact`-Slice) | #226 |
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
@@ -74,7 +74,7 @@ Upstream-Parity ohne eigene Audit-Lücke.)
 
 ---
 
-### P0-3 — 24 von 43 Catalog-Provider unerreichbar (E5S6) — **in progress (slice a)**
+### P0-3 — 24 von 43 Catalog-Provider unerreichbar (E5S6) — **in progress (slices a+b)**
 
 **Slice a (E5S6-Stack, PR #229, 2026-12-06):** die 15
 openai-completions-Provider sind Core-Drivers —
@@ -84,13 +84,25 @@ OpenAI-kompatible Familie (`compat_family_base`,
 `src/provider/mod.rs`), Base-URLs aus dem gefrorenen Catalog (D14),
 tool-call-Runs e2e gegen Mock-SSE.
 
-**Stand: 34/43 erreichbar** (15 Core-Drivers + 4 Provider-Plugins + 15
-openai-completions-Core-Drivers). Die anderen **9** (`minimax`(±`-cn`),
-`mistral`, `fireworks`, `opencode`(±`go`), `openai-codex`, `typesafe`,
-`vercel-ai-gateway`) → typisierter `not_supported_v0`/unknown-provider-Fehler
-(`src/provider/mod.rs`). E5S6-Stack: slice b (anthropic-messages-Familie +
-per-Model-Dispatch) und slice c (mistral-conversations / typesafe-system-one /
-codex-backend) laufen noch.
+**Slice b (E5S6-Stack, PR #231, 2026-12-06):** `minimax`(±`-cn`) als
+Anthropic-kompatible Core-Drivers (Base-URLs aus dem Catalog:
+`api.minimax.io/anthropic` / `api.minimaxi.com/anthropic`, der Driver
+hängt `/v1/messages` an). Die 4 Multi-API-Gateways `fireworks`,
+`opencode`(±`go`), `vercel-ai-gateway` mit per-Model-Dispatch über die
+Catalog-Einträge (`api` + `baseUrl`, `src/provider/mod.rs`):
+`openai-completions` → OpenAI-Chat/Completions-Driver,
+`anthropic-messages` → Anthropic-Messages-Driver, `google-generative-ai` →
+Google-Driver (arbeitet generisch mit Custom-Base-URL, mock-e2e-geprüft);
+die Modell-`baseUrl` gewinnt über die Provider-Default. Andere Wire-APIs
+(`openai-responses`, `typesafe-system-one`) bleiben typisierte Rejections
+mit Wire-API-Namen (WP3, E5S6-Stack weiter oben).
+
+**Stand: 40/43 erreichbar** (15 Core-Drivers + 4 Provider-Plugins + 15
+openai-completions-Core-Drivers + 2 anthropic-messages-Core-Drivers +
+4 Gateway-Core-Drivers). Die anderen **3** (`mistral`, `openai-codex`,
+`typesafe`) → typisierter `not_supported_v0`/unknown-provider-Fehler
+(`src/provider/mod.rs`). E5S6-Stack: slice c (mistral-conversations /
+typesafe-system-one / codex-backend) läuft noch.
 
 - D19 (2026-11-28, Option 1): **alle 43** werden erreichbar (Core-Drivers oder
   Provider-Plugin-ABI, E4S1).
