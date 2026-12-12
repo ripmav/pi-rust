@@ -623,7 +623,9 @@ results), so extensions with tools work unchanged against real models.
 | `groq` `cerebras` `deepseek` `together` `huggingface` `openrouter` | `chat/completions` SSE (upstream defaults per family) | `<PROVIDER>_API_KEY` | `<PROVIDER>_BASE_URL` |
 | `ant-ling` `baseten` `moonshotai` `moonshotai-cn` `nvidia` `qwen-token-plan` `qwen-token-plan-cn` `qwen-token-plan-individual` `qwen-token-plan-individual-cn` `xiaomi` `xiaomi-token-plan-ams` `xiaomi-token-plan-cn` `xiaomi-token-plan-sgp` `zai` `zai-coding-cn` | `chat/completions` SSE (base URLs from the frozen catalog — E5S6 slice a) | `auth.json` api_key (plus ambient `ZAI_API_KEY` for `zai`/`zai-coding-cn`) | `<PROVIDER>_BASE_URL` |
 | `minimax` `minimax-cn` | `messages` SSE (Anthropic-compatible endpoints, base URLs from the frozen catalog — E5S6 slice b) | `auth.json` api_key (plus ambient `MINIMAX_API_KEY` for `minimax`) | `MINIMAX_BASE_URL` / `MINIMAX-CN_BASE_URL` |
-| `fireworks` `opencode` `opencode-go` `vercel-ai-gateway` | per-model wire dispatch by the frozen catalog entry: `chat/completions` SSE / `messages` SSE / `generateContent` SSE (E5S6 slice b) | `auth.json` api_key (plus ambient `FIREWORKS_API_KEY` for `fireworks`) | `<PROVIDER>_BASE_URL` (overrides the model's catalog base URL) |
+| `fireworks` `opencode` `opencode-go` `typesafe` `vercel-ai-gateway` | per-model wire dispatch by the frozen catalog entry: `chat/completions` SSE / `messages` SSE / `generateContent` SSE (E5S6 slice b) / `responses` SSE / `systemone` classification (E5S6 slice c) | `auth.json` api_key (plus ambient `FIREWORKS_API_KEY` for `fireworks`, `TYPESAFE_API_KEY` for `typesafe`) | `<PROVIDER>_BASE_URL` (overrides the model's catalog base URL) |
+| `mistral` | `chat/completions` SSE (the Mistral conversations wire at `{base}/v1/chat/completions`, base URL from the frozen catalog — E5S6 slice c) | `auth.json` api_key (plus ambient `MISTRAL_API_KEY`) | `MISTRAL_BASE_URL` |
+| `openai-codex` | `codex/responses` SSE (ChatGPT backend, base `https://chatgpt.com/backend-api` — E5S6 slice c) | `auth.json` api_key carrying a ChatGPT sign-in token (or the `pi-rust auth login openai-codex` oauth credential — refreshed core-side); ambient `OPENAI_API_KEY` as the sign-in token | `OPENAI_CODEX_BASE_URL` |
 | `google` | `generateContent` SSE (text + `functionCall`) | `GEMINI_API_KEY` | `GOOGLE_BASE_URL` |
 | `google-vertex` | `generateContent` SSE (API key auth) | `GEMINI_API_KEY` | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
 | `azure` | `chat/completions?api-version`, `api-key` header | `AZURE_OPENAI_API_KEY` | `AZURE_OPENAI_BASE_URL` or `AZURE_OPENAI_RESOURCE_NAME`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` |
@@ -642,11 +644,7 @@ provider"). Non-`api_key` credential kinds (oauth, command refs) are typed
 rejections in v0.
 
 Not supported in v0 (typed error naming the upstream wire API): `xai`
-(OpenAI Responses), `mistral` (conversations API), `openai-codex`
-(ChatGPT backend). Gateway models whose catalog wire API is not core-native
-yet (`opencode`/`opencode-go` `openai-responses`, `opencode`/`vercel-ai-gateway`
-`typesafe-system-one`) are per-model typed rejections naming the wire API
-(a later E5S6 slice lands those wires).
+(OpenAI Responses).
 
 Extras:
 

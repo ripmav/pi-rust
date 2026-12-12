@@ -181,17 +181,33 @@ fn sse_mock(responses: Vec<String>, max: usize) -> (String, std::thread::JoinHan
             let Ok((mut s, _)) = listener.accept() else {
                 break;
             };
-            let mut buf = vec![0u8; 65536];
+            let mut buf = vec![0u8; 262144];
             let mut n = 0usize;
+            // Read the full request (headers + body) before responding —
+            // a real server drains Content-Length, and responding to a
+            // half-sent body and closing aborts the client's send.
             loop {
+                let header_end = buf[..n]
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4);
+                if let Some(h) = header_end {
+                    let raw = String::from_utf8_lossy(&buf[..h]);
+                    let clen = raw
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length"))
+                        .and_then(|l| {
+                            l.split_once(':')
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if n >= h + clen || n >= buf.len() {
+                        break;
+                    }
+                }
                 match s.read(&mut buf[n..]) {
                     Ok(0) | Err(_) => break,
-                    Ok(k) => {
-                        n += k;
-                        if n > 4 && buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
+                    Ok(k) => n += k,
                 }
             }
             let _ = s.set_nodelay(true);
@@ -795,12 +811,13 @@ fn e5s6b_models_json_entry_wins_over_bundled_gateway() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// E5S6 slice b typed rejection: a gateway model whose catalog wire API has
-/// no core driver yet (WP3) fails the run with the typed, actionable error
-/// naming the wire API — no panic, no generic "unknown provider".
+/// E5S6 slice c (flip of the WP2 typed-rejection test): the gateway
+/// model whose catalog wire API was a typed rejection — opencode/gpt-5,
+/// `openai-responses` — now streams a mocked tool-call run e2e through the
+/// Responses wire at the gateway's model base URL.
 #[test]
-fn e5s6b_unsupported_model_api_is_a_typed_rejection() {
-    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6b-typed-{}", std::process::id()));
+fn e5s6c_openai_responses_tool_call_run() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6c-resp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let agent = tmp.join("agent");
     std::fs::create_dir_all(&agent).unwrap();
@@ -809,8 +826,7 @@ fn e5s6b_unsupported_model_api_is_a_typed_rejection() {
         serde_json::json!({"opencode": {"type": "api_key", "key": "key-opencode"}}).to_string(),
     )
     .unwrap();
-    // opencode/gpt-5 is an openai-responses model in the committed catalog
-    // (WP3 wire — typed rejection in this slice).
+    let (base, _server) = responses_mock(2 * 2 + 2, "e5s6c-ok");
     let mut child = spawn_rpc(
         &tmp,
         &[
@@ -823,30 +839,372 @@ fn e5s6b_unsupported_model_api_is_a_typed_rejection() {
             "--session-file",
             &tmp.join("s.jsonl").to_string_lossy(),
         ],
-        &[],
+        &[("OPENCODE_BASE_URL", &base)],
     );
-    let status = child.wait().expect("wait");
-    let stderr = {
-        use std::io::Read;
-        let mut s = child.stderr.take().unwrap();
-        let mut b = Vec::new();
-        s.read_to_end(&mut b).expect("reading child stderr");
-        String::from_utf8_lossy(&b).into_owned()
-    };
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "typed rejection exits 1, stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("openai-responses"),
-        "error must name the wire API: {stderr}"
-    );
-    assert!(
-        !stderr.contains("unknown provider"),
-        "no generic unknown-provider: {stderr}"
-    );
+    assert_tool_call_run_settles(&mut child, "e5s6c/opencode/gpt-5");
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The OpenAI Responses wire mock (shared by the openai-responses and the
+/// codex-backend runs): conn % 2 = tool-call turn / final text turn,
+/// `response.*` SSE events (upstream processResponsesStream names).
+fn responses_mock(max: usize, tag: &str) -> (String, std::thread::JoinHandle<()>) {
+    // The arguments payload, and its JSON-string-escaped form (for the
+    // `"arguments":"..."` / `"delta":"..."` fields of the wire events).
+    let args = serde_json::json!({ "command": format!("echo {tag}") }).to_string();
+    let args_escaped = serde_json::json!(args).to_string();
+    let line_added = r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":""}}"#;
+    let line_delta = format!(
+        "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":{args_escaped}}}"
+    );
+    let line_args_done = format!(
+        "data: {{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":{args_escaped}}}"
+    );
+    let line_item_done = format!(
+        "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":{args_escaped}}}}}"
+    );
+    let line_completed = r#"data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":15,"output_tokens":7,"input_tokens_details":{"cached_tokens":5}}}}"#;
+    let turn1 = sse_raw(&format!(
+        "{}\n\n",
+        [
+            line_added,
+            &line_delta,
+            &line_args_done,
+            &line_item_done,
+            line_completed
+        ]
+        .join("\n\n")
+    ));
+    let turn2 = sse_raw(concat!(
+        r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}"#,
+        "\n\n",
+        r#"data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","content_index":0,"delta":"done"}"#,
+        "\n\n",
+        r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"done"}]}}"#,
+        "\n\n",
+        r#"data: {"type":"response.completed","response":{"id":"resp_2","status":"completed","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+        "\n\n",
+    ));
+    sse_mock(vec![turn1, turn2], max)
+}
+
+/// E5S6 slice c: the `openai-codex` provider (the codex-backend wire,
+/// openai-codex-responses shape) streams a mocked tool-call run e2e —
+/// the ChatGPT sign-in token (a JWT with the chatgpt_account_id claim) via
+/// the api-key seam, the account-id header, the instructions body, the
+/// /codex/responses endpoint.
+#[test]
+fn e5s6c_codex_backend_tool_call_run() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6c-codex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    // The ChatGPT sign-in token: a 3-part JWT carrying the account claim.
+    let token = jwt_with_account("acct-e5s6c");
+    std::fs::write(
+        agent.join("auth.json"),
+        serde_json::json!({"openai-codex": {"type": "api_key", "key": token}}).to_string(),
+    )
+    .unwrap();
+    let (base, _server) = responses_mock(2 * 2 + 2, "e5s6c-codex");
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "openai-codex",
+            "--model",
+            "gpt-5.6-luna",
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[("OPENAI_CODEX_BASE_URL", &base)],
+    );
+    assert_tool_call_run_settles(&mut child, "e5s6c/openai-codex/gpt-5.6-luna");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S6 slice c: mistral (the mistral-conversations wire) streams a mocked
+/// tool-call run e2e — the catalog base URL overridden to the mock.
+#[test]
+fn e5s6c_mistral_tool_call_run() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6c-mistral-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("auth.json"),
+        serde_json::json!({"mistral": {"type": "api_key", "key": "key-mistral"}}).to_string(),
+    )
+    .unwrap();
+    // Mistral chat/completions SSE (upstream streamSimple shape): the tool
+    // call arrives as one delta chunk, the text turn as string content.
+    let turn1 = sse_body(&[
+        r#"{"id":"m1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tca_9x8y7z6w5","function":{"name":"bash","arguments":"{\"command\":\"echo e5s6c-ok\"}"}}]}}]}"#,
+        r#"{"id":"m1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    ]);
+    let turn2 = sse_body(&[
+        r#"{"id":"m2","choices":[{"index":0,"delta":{"content":"done"}}]}"#,
+        r#"{"id":"m2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+    ]);
+    let (base, _server) = sse_mock(vec![turn1, turn2], 2 * 2 + 2);
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "mistral",
+            "--model",
+            "codestral-2508",
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[("MISTRAL_BASE_URL", &base)],
+    );
+    assert_tool_call_run_settles(&mut child, "e5s6c/mistral/codestral-2508");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S6 slice c: typesafe (the typesafe-system-one wire) runs e2e — the
+/// protocol is a single non-streaming JSON classification call (no tool
+/// surface): the run settles with one turn, and the mock saw POST
+/// /systemone with the conversation as the model's state.
+#[test]
+fn e5s6c_system_one_run() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6c-sysone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("auth.json"),
+        serde_json::json!({"typesafe": {"type": "api_key", "key": "key-typesafe"}}).to_string(),
+    )
+    .unwrap();
+    let (base, seen) = system_one_mock();
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "typesafe",
+            "--model",
+            "jev-latest",
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        &[("TYPESAFE_BASE_URL", &base)],
+    );
+    assert_system_one_settled(&mut child, &seen, "e5s6c/typesafe/jev-latest");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// E5S6 slice c (completeness round 1): the typesafe-system-one wire
+/// THROUGH the per-model gateway dispatch — `vercel-ai-gateway/typesafe-ai/jev`
+/// (one of the gateway's 23 `typesafe-system-one` classifier models,
+/// catalog base https://ai-gateway.vercel.sh/typesafe/v1; the in-crate
+/// dispatch table test pins that base on the driver) selects SystemOne
+/// by its catalog `api`: the base override stands in for the model's
+/// catalog base, and the run settles as the wire's no-tool single turn
+/// with POST /systemone.
+#[test]
+fn e5s6c_system_one_gateway_dispatch_run() {
+    let tmp = std::env::temp_dir().join(format!("pi-rust-e5s6c-sysone-gw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let agent = tmp.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("auth.json"),
+        serde_json::json!({"vercel-ai-gateway": {"type": "api_key", "key": "key-vercel-ai-gateway"}})
+            .to_string(),
+    )
+    .unwrap();
+    let (base, seen) = system_one_mock();
+    let mut child = spawn_rpc(
+        &tmp,
+        &[
+            "--provider",
+            "vercel-ai-gateway",
+            "--model",
+            "typesafe-ai/jev",
+            "--agent-dir",
+            &agent.to_string_lossy(),
+            "--session-file",
+            &tmp.join("s.jsonl").to_string_lossy(),
+        ],
+        // Hyphenated env name — {provider}_BASE_URL uppercased keeps the
+        // provider's hyphen (the e5s6b e2e pattern).
+        &[("VERCEL-AI-GATEWAY_BASE_URL", &base)],
+    );
+    assert_system_one_settled(&mut child, &seen, "e5s6c/vercel-ai-gateway/typesafe-ai/jev");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The System One e2e mock: one connection, records the raw request,
+/// answers the fixed non-streaming classification JSON (the wire has no
+/// tool surface).
+fn system_one_mock() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_s = seen.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let body = r#"{"answers":{},"usage":{"input_tokens":12,"output_tokens":3}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let Ok((mut s, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = vec![0u8; 262144];
+        let mut n = 0usize;
+        // Drain the full request (headers + Content-Length body) before
+        // responding — same as the shared sse_mock (a half-sent body +
+        // early close aborts the client's send).
+        loop {
+            let header_end = buf[..n]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4);
+            if let Some(h) = header_end {
+                let raw = String::from_utf8_lossy(&buf[..h]);
+                let clen = raw
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length"))
+                    .and_then(|l| {
+                        l.split_once(':')
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if n >= h + clen || n >= buf.len() {
+                    break;
+                }
+            }
+            match s.read(&mut buf[n..]) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => n += k,
+            }
+        }
+        seen_s
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+        let _ = s.write_all(resp.as_bytes());
+        let _ = s.flush();
+    });
+    (base, seen)
+}
+
+/// The System One e2e settlement: prompt "run it", wait for
+/// agent_settled, clean exit, and the wire's no-tool single turn — the
+/// mock saw POST /systemone with the conversation as the model's state.
+fn assert_system_one_settled(child: &mut Child, seen: &Arc<Mutex<Vec<String>>>, what: &str) {
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(child, sink.clone());
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"id":"req_1","type":"prompt","message":"run it"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0), "{what} exited non-zero");
+    let req = seen.lock().unwrap().first().cloned().unwrap_or_default();
+    let first = req.lines().next().unwrap_or_default().to_string();
+    assert!(
+        first.contains("POST /systemone"),
+        "{what} request line: {first}"
+    );
+    assert!(
+        req.contains("\"state\""),
+        "{what} body carries the model state: {req}"
+    );
+    assert!(
+        req.contains("run it"),
+        "{what} conversation is the state: {req}"
+    );
+    // The protocol has no tool surface: one turn, settled, no tool events.
+    let lines = lines_json(&sink);
+    assert_eq!(
+        lines.iter().filter(|v| v["type"] == "turn_end").count(),
+        1,
+        "{what}: {lines:?}"
+    );
+    assert!(
+        lines.iter().all(|v| v["type"] != "tool_execution_start"),
+        "{what}: {lines:?}"
+    );
+}
+
+/// The E5S6 slice c e2e driver: prompt "run it", wait for agent_settled,
+/// clean exit, and the slice-a tool-call transcript assertions.
+fn assert_tool_call_run_settles(child: &mut Child, what: &str) {
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let _pump = pump(child, sink.clone());
+    let err_sink = Arc::new(Mutex::new(Vec::new()));
+    let err_pump = {
+        let mut se = child.stderr.take().unwrap();
+        let es = err_sink.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            loop {
+                match se.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => es.lock().unwrap().extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"id":"req_1","type":"prompt","message":"run it"}}"#
+    )
+    .unwrap();
+    wait_for(&sink, "type", |v| v["type"] == "agent_settled");
+    drop(stdin);
+    let status = child.wait().expect("wait");
+    let err = String::from_utf8_lossy(&err_sink.lock().unwrap().clone()).to_string();
+    assert_eq!(status.code(), Some(0), "{what} exited non-zero:\n{err}");
+    let _ = err_pump.join();
+    assert_tool_call_transcript(&lines_json(&sink), what);
+}
+
+/// A 3-part JWT whose payload carries the chatgpt_account_id claim
+/// (the ChatGPT sign-in token shape the codex wire authenticates with).
+fn jwt_with_account(account_id: &str) -> String {
+    fn b64url(data: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(A[((n >> 18) & 63) as usize] as char);
+            out.push(A[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(A[((n >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(A[(n & 63) as usize] as char);
+            }
+        }
+        out
+    }
+    let payload = b64url(
+        format!(r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#)
+            .as_bytes(),
+    );
+    format!("{}.{}.sig", b64url(b"{}"), payload)
 }
 
 /// (3) The UPSTREAM RpcClient (pinned dist) drives pi-rust: promptAndWait

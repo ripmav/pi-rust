@@ -41,6 +41,9 @@ pub fn env_var_for(provider: &str) -> Option<&'static str> {
         "minimax" => "MINIMAX_API_KEY",
         "together" => "TOGETHER_API_KEY",
         "fireworks" => "FIREWORKS_API_KEY",
+        // E5S6 slice c: the TypeSafe System One provider (upstream
+        // envApiKeyAuth(["TYPESAFE_API_KEY"])).
+        "typesafe" => "TYPESAFE_API_KEY",
         "zai" | "zai-coding-cn" => "ZAI_API_KEY",
         "bedrock" => "AWS_BEARER_TOKEN_BEDROCK",
         "openai-compat" => "OPENAI_API_KEY",

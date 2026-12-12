@@ -37,8 +37,23 @@ use std::time::Duration;
 /// owns what it can stream; the other four stay sidecar-side until E4S2).
 pub const KIMI_CODING: &str = "kimi-coding";
 
+/// E5S6 slice c: the ChatGPT (Codex) subscription builtin — the stored
+/// credential comes from `pi-rust auth login openai-codex` (the sidecar-routed
+/// upstream flow) and is refreshed core-side (the upstream refresh grant is
+/// a plain `refresh_token` form-POST, no PKCE).
+pub const OPENAI_CODEX: &str = "openai-codex";
+
 /// Upstream `kimi-coding.ts` constants (pinned 64a15f4).
 const KIMI_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
+
+/// Upstream `openai-codex.ts` constants (pinned 64a15f4): the ChatGPT
+/// sign-in token endpoint + the Codex client id (the refresh grant takes
+/// only these + the refresh token).
+const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+/// The ChatGPT sign-in JWT claim carrying the account id (upstream
+/// `JWT_CLAIM_PATH` / `extractAccountId`).
+const CODEX_JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 const DEFAULT_OAUTH_HOST: &str = "https://auth.kimi.com";
 const DEVICE_CODE_TIMEOUT_SECONDS: u64 = 15 * 60;
 const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 5;
@@ -161,8 +176,14 @@ pub fn save(agent_dir: &Path, provider: &str, cred: &OauthCredential) -> Result<
 // ---------------------------------------------------------------------------
 // Kimi Code oauth flow (device code + refresh)
 
-/// One form-POST to the kimi oauth endpoint: (status, parsed JSON, body text).
-async fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<(u16, Value, String)> {
+/// One form-POST to the oauth endpoint: (status, parsed JSON, body text).
+/// `label` names the flow in the error context (kimi-coding and
+/// openai-codex share this helper).
+async fn post_form(
+    url: &str,
+    fields: &[(&str, &str)],
+    label: &str,
+) -> Result<(u16, Value, String)> {
     let body: BTreeMap<&str, &str> = fields.iter().copied().collect();
     let client = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -174,7 +195,7 @@ async fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<(u16, Value, St
         .header("Accept", "application/json")
         .send()
         .await
-        .with_context(|| "requesting the kimi oauth endpoint")?;
+        .with_context(|| format!("requesting the {label} oauth endpoint"))?;
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     let json = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -197,6 +218,7 @@ async fn device_authorization(host: &str) -> Result<DeviceCode> {
     let (status, json, text) = post_form(
         &format!("{host}/api/oauth/device_authorization"),
         &[("client_id", KIMI_CLIENT_ID)],
+        "Kimi Code",
     )
     .await?;
     if !(200..300).contains(&status) {
@@ -246,6 +268,12 @@ async fn device_authorization(host: &str) -> Result<DeviceCode> {
 /// `access_token`/`refresh_token`/`expires_in` -> credential (upstream
 /// parseTokenResponse: all required, expires = now + expires_in).
 fn token_response(json: &Value, operation: &str) -> Result<OauthCredential> {
+    token_response_for(json, operation, "Kimi Code")
+}
+
+/// Same as [`token_response`] for a different flow label (the openai-codex
+/// refresh uses the identical upstream response shape).
+fn token_response_for(json: &Value, operation: &str, label: &str) -> Result<OauthCredential> {
     let access = json
         .get("access_token")
         .and_then(Value::as_str)
@@ -264,7 +292,19 @@ fn token_response(json: &Value, operation: &str) -> Result<OauthCredential> {
             refresh: refresh.to_string(),
             expires: now_ms() + expires_in as i64 * 1000,
         }),
-        _ => bail!("Kimi Code token {operation} response missing fields: {json}"),
+        _ => {
+            // Redaction (WP-904): report WHICH fields are missing, never
+            // the response body — it carries the freshly issued tokens.
+            let missing: Vec<&str> = ["access_token", "refresh_token", "expires_in"]
+                .iter()
+                .zip([access.is_none(), refresh.is_none(), expires_in.is_none()])
+                .filter_map(|(name, missing)| missing.then_some(*name))
+                .collect();
+            bail!(
+                "{label} token {operation} response missing fields: {}",
+                missing.join(", ")
+            )
+        }
     }
 }
 
@@ -331,6 +371,7 @@ async fn poll_token_once(host: &str, device: &DeviceCode) -> Result<PollOutcome>
             ("device_code", &device.device_code),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ],
+        "Kimi Code",
     )
     .await?;
     if status >= 500 {
@@ -393,25 +434,30 @@ enum RefreshError {
 }
 
 /// One refresh attempt (upstream refreshToken's fetch+parse body).
+/// `token_url`/`client_id`/`label` parameterize the flow (kimi-coding and
+/// openai-codex share the upstream form-POST shape; `label` names the
+/// provider in the error strings).
 async fn refresh_once(
-    host: String,
-    refresh_token: String,
+    token_url: &str,
+    client_id: &str,
+    refresh_token: &str,
+    label: &str,
 ) -> std::result::Result<OauthCredential, RefreshError> {
     let result = post_form(
-        &format!("{host}/api/oauth/token"),
+        token_url,
         &[
-            ("client_id", KIMI_CLIENT_ID),
+            ("client_id", client_id),
             ("grant_type", "refresh_token"),
-            ("refresh_token", &refresh_token),
+            ("refresh_token", refresh_token),
         ],
+        label,
     )
     .await;
     match result {
         Ok((status, json, _text)) => {
             if (200..300).contains(&status) {
-                return token_response(&json, "refresh").map_err(|e| {
-                    RefreshError::Fail(format!("Kimi Code token refresh failed: {e}"))
-                });
+                return token_response_for(&json, "refresh", label)
+                    .map_err(|e| RefreshError::Fail(format!("{label} token refresh failed: {e}")));
             }
             let is_invalid_grant =
                 json.get("error").and_then(Value::as_str) == Some("invalid_grant");
@@ -421,18 +467,18 @@ async fn refresh_once(
                     .and_then(Value::as_str)
                     .map(|d| format!(": {d}"));
                 return Err(RefreshError::Unauthorized(format!(
-                    "Kimi Code token refresh unauthorized (status {status}){}",
+                    "{label} token refresh unauthorized (status {status}){}",
                     description.unwrap_or_default()
                 )));
             }
             if status == 429 || status >= 500 {
                 return Err(RefreshError::Retryable(format!(
-                    "Kimi Code token refresh failed with status {status}"
+                    "{label} token refresh failed with status {status}"
                 )));
             }
             let detail = json.to_string();
             Err(RefreshError::Fail(format!(
-                "Kimi Code token refresh failed with status {status}{}",
+                "{label} token refresh failed with status {status}{}",
                 if detail == "null" {
                     String::new()
                 } else {
@@ -441,7 +487,7 @@ async fn refresh_once(
             )))
         }
         Err(e) => Err(RefreshError::Retryable(format!(
-            "Kimi Code token refresh request failed: {e}"
+            "{label} token refresh request failed: {e}"
         ))),
     }
 }
@@ -450,7 +496,12 @@ async fn refresh_once(
 /// with 1/2/4 s backoff; 401/403/invalid_grant fails immediately). Owns its
 /// strings so the future is `'static` (the sync caller blocks on a worker
 /// thread, `block_on`).
-async fn refresh_token(host: String, refresh_token: String) -> Result<OauthCredential> {
+async fn refresh_token(
+    token_url: String,
+    client_id: String,
+    refresh_token: String,
+    label: &'static str,
+) -> Result<OauthCredential> {
     let mut last_error: Option<Error> = None;
     for attempt in 0..=REFRESH_MAX_RETRIES {
         if attempt > 0 {
@@ -459,7 +510,7 @@ async fn refresh_token(host: String, refresh_token: String) -> Result<OauthCrede
             ))
             .await;
         }
-        match refresh_once(host.clone(), refresh_token.clone()).await {
+        match refresh_once(&token_url, &client_id, &refresh_token, label).await {
             Ok(cred) => return Ok(cred),
             Err(RefreshError::Unauthorized(msg)) => bail!("{msg}"),
             Err(RefreshError::Fail(msg)) => bail!("{msg}"),
@@ -508,7 +559,12 @@ pub fn resolve_kimi_coding_bearer(agent_dir: &Path) -> Result<String> {
         Some(cred) if !is_expired(&cred) => Ok(cred.access),
         Some(cred) => {
             let host = kimi_oauth_host();
-            let new_cred = match block_on(refresh_token(host, cred.refresh)) {
+            let new_cred = match block_on(refresh_token(
+                format!("{host}/api/oauth/token"),
+                KIMI_CLIENT_ID.to_string(),
+                cred.refresh,
+                "Kimi Code",
+            )) {
                 Ok(c) => c,
                 Err(e) => {
                     corelog::line(&format!(
@@ -523,6 +579,108 @@ pub fn resolve_kimi_coding_bearer(agent_dir: &Path) -> Result<String> {
             Ok(new_cred.access)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Codex (ChatGPT subscription) bearer resolution (E5S6 slice c)
+
+/// Base64url-decodes one JWT segment (no padding, `+`/`/` → `-`/`_`).
+/// Hand-rolled (no new dependency for one decode of a credential claim).
+fn base64url_decode(segment: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits = 0u32;
+    for c in segment.chars() {
+        let v = ALPHABET.find(c)? as u32;
+        buffer = (buffer << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The `chatgpt_account_id` claim of a ChatGPT sign-in token (upstream
+/// `extractAccountId`: a 3-part JWT whose payload carries the
+/// `https://api.openai.com/auth` claim object). `None` when the token is
+/// not such a JWT (e.g. an `sk-` API key).
+pub fn jwt_chatgpt_account(token: &str) -> Option<String> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let payload = base64url_decode(parts[1])?;
+    let json: Value = serde_json::from_slice(&payload).ok()?;
+    json.get(CODEX_JWT_CLAIM_PATH)?
+        .get("chatgpt_account_id")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Resolves the ChatGPT bearer and account id for `openai-codex` from the
+/// stored oauth credential (the upstream shape: `access`/`refresh`/
+/// `expires`; the account id is derived from the access token's
+/// `chatgpt_account_id` claim, as upstream does at request time). A
+/// credential with < 5 min remaining is refreshed first (the upstream
+/// openai-codex refresh grant: a plain `refresh_token` form-POST, no
+/// PKCE) and the rotated credential is written back. `None` = no stored
+/// oauth credential (the caller falls back to the api-key seam: a pasted
+/// ChatGPT sign-in token).
+pub fn resolve_openai_codex(agent_dir: &Path) -> Result<Option<(String, String)>> {
+    let Some(cred) = stored_raw(agent_dir, OPENAI_CODEX)? else {
+        return Ok(None);
+    };
+    let access = cred["access"].as_str().unwrap().to_string();
+    // Upstream derives the account id from the token claim at request
+    // time (`extractAccountId(apiKey)`); the stored credential carries no
+    // extra.
+    let account_id = |token: &str| {
+        jwt_chatgpt_account(token).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the openai-codex credential is not a ChatGPT sign-in token (no chatgpt_account_id JWT claim) — run `pi-rust auth login {OPENAI_CODEX}`"
+        )
+    })
+    };
+    let expires = cred["expires"].as_i64().unwrap();
+    if (now_ms() + MINIMUM_VALIDITY.as_millis() as i64) < expires {
+        let account_id = account_id(&access)?;
+        return Ok(Some((access, account_id)));
+    }
+    let refresh = cred["refresh"].as_str().unwrap().to_string();
+    let new_cred = match block_on(refresh_token(
+        CODEX_TOKEN_URL.to_string(),
+        CODEX_CLIENT_ID.to_string(),
+        refresh,
+        OPENAI_CODEX,
+    )) {
+        Ok(c) => c,
+        Err(e) => {
+            corelog::line(&format!(
+                "[core] oauth refresh for {OPENAI_CODEX} failed: {e:#}"
+            ));
+            bail!(
+                "OAuth refresh failed for {OPENAI_CODEX} ({e:#}) — the stored credential may be dead; run `pi-rust auth login {OPENAI_CODEX}`"
+            );
+        }
+    };
+    let account_id = account_id(&new_cred.access)?;
+    // Write back the rotated credential (the upstream shape, unchanged
+    // otherwise).
+    crate::auth::save_credential(
+        agent_dir,
+        OPENAI_CODEX,
+        &json!({
+            "type": "oauth",
+            "access": new_cred.access,
+            "refresh": new_cred.refresh,
+            "expires": new_cred.expires,
+        }),
+    )?;
+    Ok(Some((new_cred.access, account_id)))
 }
 
 // ---------------------------------------------------------------------------
@@ -856,6 +1014,75 @@ mod tests {
     }
 
     #[tokio::test]
+    // Regression (WP3 bug round 1, findings 1+2): a refresh failure must
+    // never print the token material (the missing-fields error used to
+    // interpolate the raw response, leaking the freshly issued pair via
+    // the corelog line AND the bail message), and the codex flow's errors
+    // must name openai-codex, not "Kimi Code".
+    async fn refresh_failure_never_prints_tokens_and_labels_the_flow() {
+        // Codex flow: 200 with a fresh token pair but no `expires_in` ->
+        // the missing-fields failure. The error names the flow + the
+        // missing field and carries no key material (stored or fresh).
+        let (base, _rec) = mock(vec![(
+            200,
+            r#"{"access_token":"fresh-at-leak","refresh_token":"fresh-rt-leak"}"#,
+        )]);
+        let err = refresh_token(
+            format!("{base}/api/oauth/token"),
+            CODEX_CLIENT_ID.to_string(),
+            "stored-rt-never-print".to_string(),
+            OPENAI_CODEX,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(OPENAI_CODEX), "labels the flow: {err}");
+        assert!(!err.contains("Kimi Code"), "codex flow mislabeled: {err}");
+        assert!(err.contains("expires_in"), "names the missing field: {err}");
+        assert!(
+            !err.contains("fresh-at-leak")
+                && !err.contains("fresh-rt-leak")
+                && !err.contains("stored-rt-never-print"),
+            "no key material: {err}"
+        );
+        // Sibling: 400 invalid_grant on the codex flow -> unauthorized,
+        // still labeled openai-codex.
+        let (base2, _rec2) = mock(vec![(
+            400,
+            r#"{"error":"invalid_grant","error_description":"nope"}"#,
+        )]);
+        let err2 = refresh_token(
+            format!("{base2}/api/oauth/token"),
+            CODEX_CLIENT_ID.to_string(),
+            "stored-rt-never-print".to_string(),
+            OPENAI_CODEX,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err2.contains("unauthorized"), "{err2}");
+        assert!(err2.contains(OPENAI_CODEX), "labels the flow: {err2}");
+        assert!(!err2.contains("Kimi Code"), "codex flow mislabeled: {err2}");
+        assert!(!err2.contains("stored-rt-never-print"), "{err2}");
+        // And the kimi flow keeps its own label (no regression).
+        let (base3, _rec3) = mock(vec![(
+            400,
+            r#"{"error":"invalid_grant","error_description":"nope"}"#,
+        )]);
+        let err3 = refresh_token(
+            format!("{base3}/api/oauth/token"),
+            KIMI_CLIENT_ID.to_string(),
+            "kimi-rt-never-print".to_string(),
+            "Kimi Code",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err3.contains("Kimi Code"), "{err3}");
+        assert!(!err3.contains("kimi-rt-never-print"), "{err3}");
+    }
+
+    #[tokio::test]
     // The KIMI_ENV_LOCK guard is held across the awaits below on purpose:
     // #[tokio::test] is a current-thread runtime (the guard is never
     // moved), and the env var must stay stable for the whole flow.
@@ -961,6 +1188,64 @@ mod tests {
             err.contains("Invalid Kimi Code device authorization"),
             "{err}"
         );
+    }
+
+    /// A 3-part ChatGPT sign-in token (test-local: the payload is the
+    /// base64url of the auth claim object).
+    const CODEX_JWT: &str =
+        "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC0xIn19.sig";
+
+    #[test]
+    fn jwt_chatgpt_account_extracts_the_claim() {
+        assert_eq!(jwt_chatgpt_account(CODEX_JWT), Some("acct-1".into()));
+        assert_eq!(jwt_chatgpt_account("sk-plain-api-key"), None);
+        assert_eq!(jwt_chatgpt_account("two.parts"), None);
+        assert_eq!(jwt_chatgpt_account("a.b.c"), None);
+    }
+
+    #[test]
+    fn resolve_openai_codex_reads_the_stored_credential() {
+        let dir = std::env::temp_dir().join(format!("pi-rust-codex-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // No credential: None (the caller falls back to the api-key seam).
+        assert_eq!(resolve_openai_codex(&dir).unwrap(), None);
+        // A stored ChatGPT oauth credential: bearer + the account id from
+        // the token claim (no network while the validity is not exhausted).
+        let expires = crate::oauth::now_ms() + 3_600_000;
+        std::fs::write(
+            dir.join("auth.json"),
+            serde_json::json!({
+                "openai-codex": {
+                    "type": "oauth",
+                    "access": CODEX_JWT,
+                    "refresh": "r-1",
+                    "expires": expires,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_openai_codex(&dir).unwrap(),
+            Some((CODEX_JWT.to_string(), "acct-1".into()))
+        );
+        // A non-ChatGPT access token is a typed rejection naming the claim.
+        std::fs::write(
+            dir.join("auth.json"),
+            serde_json::json!({
+                "openai-codex": {
+                    "type": "oauth",
+                    "access": "sk-not-a-jwt",
+                    "refresh": "r-1",
+                    "expires": expires,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = resolve_openai_codex(&dir).unwrap_err().to_string();
+        assert!(err.contains("chatgpt_account_id"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
