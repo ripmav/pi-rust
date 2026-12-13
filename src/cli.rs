@@ -3517,14 +3517,13 @@ async fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                 Some("set_auto_compaction requires a boolean enabled".to_string()),
             ),
         },
-        // v0 has NO agent-level auto-retry (the provider HTTP layer has a
-        // fixed 2-attempt retry that is not toggleable or observable) — a
-        // stored flag would be a silent no-op, so these answer the typed
-        // error instead (documented in the PR body).
+        // The retry policy is settings-driven since E5S13 (settings.json
+        // `retry.*` — the upstream policy); a runtime toggle would be a
+        // silent no-op, so this answers the typed error instead.
         "set_auto_retry" => respond(
             false,
             None,
-            Some("set_auto_retry: auto-retry is not supported in v0 (no agent-level retry — provider HTTP retries are fixed)".to_string()),
+            Some("set_auto_retry: not supported in v0 — the retry policy is configured via settings.json `retry` (E5S13); runtime toggling is not supported".to_string()),
         ),
         "abort_retry" => respond(
             false,

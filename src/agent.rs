@@ -750,6 +750,12 @@ fn apply_thinking_to_driver(ctx: &Core) {
             d.set_thinking_level(Some(l));
         }
     }
+    // E5S13: the session id rides the driver too (session-affinity headers
+    // + prompt-cache key) — the driver is swapped per model, so it is
+    // re-applied at every swap (and once at run start).
+    if let Some(d) = ctx.provider.lock().unwrap().as_ref() {
+        d.set_session_id(Some(&ctx.session.id()));
+    }
 }
 
 /// WP-1210: the `set_thinking_level_request` apply (the shared half — the
@@ -1606,6 +1612,9 @@ fn rpc_system_message(ctx: &Core) -> Value {
 }
 
 pub async fn agent_task(ctx: Arc<Core>, mut items: mpsc::UnboundedReceiver<Item>) {
+    // E5S13: the initial driver gets the session id (the swap path applies
+    // it again per model change).
+    apply_thinking_to_driver(&ctx);
     let mut index = 0u32;
     loop {
         let Some(item) = items.recv().await else {
@@ -2295,7 +2304,13 @@ async fn model_call<'a>(
                         .rt
                         .request(
                             "provider_stream",
-                            json!({"streamId":stream_id,"model":model,"messages":convo,"options":{}}),
+                            // E5S13 (E4S2 known limitation closed): the v0
+                            // stream request carries the session id; the
+                            // sidecar forwards `options` verbatim to
+                            // streamSimple (temperature/toolChoice ride the
+                            // same options when a producer exists — none in
+                            // v0, upstream's is SDK-level).
+                            json!({"streamId":stream_id,"model":model,"messages":convo,"options":{"sessionId":ctx.session.id()}}),
                         )
                         .await;
                     (rx, resp)

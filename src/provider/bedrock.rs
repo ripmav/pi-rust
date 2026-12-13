@@ -27,6 +27,8 @@ pub struct BedrockDriver {
     /// E5S2: thinking metadata (catalog) + the active thinking level.
     pub meta: super::ThinkingMeta,
     pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// E5S13: the retry policy (settings `retry.*`).
+    retry: super::RetryPolicy,
 }
 
 impl BedrockDriver {
@@ -47,7 +49,15 @@ impl BedrockDriver {
             client: reqwest::Client::new(),
             meta: super::ThinkingMeta::default(),
             thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            retry: super::RetryPolicy::default(),
         }
+    }
+
+    /// E5S13: the retry policy (settings `retry.*`; called from
+    /// `build_provider`).
+    pub fn with_retry(mut self, retry: super::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Test hook: point the driver at a mock endpoint (signing still runs
@@ -288,16 +298,19 @@ impl BedrockDriver {
         }
         let (_, auth_headers) = self.sign("POST", &path, &sign_headers, &payload, &amz_date);
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
-        let resp = super::send_with_retry(|| {
-            let mut req = self
-                .client
-                .post(&url)
-                .header("content-type", "application/json");
-            for (k, v) in &auth_headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            req.body(payload.clone())
-        })
+        let resp = super::send_with_retry_with(
+            || {
+                let mut req = self
+                    .client
+                    .post(&url)
+                    .header("content-type", "application/json");
+                for (k, v) in &auth_headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.body(payload.clone())
+            },
+            &self.retry,
+        )
         .await
         .map_err(|f| anyhow::anyhow!("{}", f.message("bedrock")))?;
         let mut text = String::new();

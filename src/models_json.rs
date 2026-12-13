@@ -47,6 +47,16 @@ pub struct Provider {
     pub base_url: Option<String>,
     pub api: Option<String>,
     pub api_key: Option<String>,
+    /// E5S13: the provider-level `compat` overrides (models-configuration.md
+    /// §Compatibility) — overlaid per field over the catalog defaults, under
+    /// the model-level `compat`.
+    pub compat: Option<crate::provider::compat::Compat>,
+    /// E5S13: the provider-level `promptCache` lifetimes (upstream
+    /// models-configuration.md provider field).
+    pub prompt_cache: Option<crate::registry::PromptCache>,
+    /// E5S13: the provider-level `samplingParams` (merged into every request
+    /// body of the provider's models — OpenAI-compatible APIs only).
+    pub sampling_params: Option<serde_json::Value>,
     /// Core-registry-shaped models: `api`/`provider` pre-filled, upstream
     /// defaults applied (reasoning `false`, input `["text"]`, cost 0,
     /// contextWindow 128000, maxTokens 16384).
@@ -89,6 +99,11 @@ struct ProviderRaw {
     base_url: Option<String>,
     api: Option<String>,
     api_key: Option<String>,
+    /// E5S13: upstream compat surface (typed subset honored; unknown fields
+    /// inside `compat` are ignored — forward compat).
+    compat: Option<crate::provider::compat::Compat>,
+    prompt_cache: Option<crate::registry::PromptCache>,
+    sampling_params: Option<serde_json::Value>,
     models: Option<Vec<ModelRaw>>,
 }
 
@@ -102,6 +117,13 @@ struct ModelRaw {
     cost: Option<Cost>,
     context_window: Option<u64>,
     max_tokens: Option<u64>,
+    /// E5S2: the model's `thinkingLevelMap` (level → wire value | null).
+    thinking_level_map: Option<serde_json::Value>,
+    /// E5S13: the model-level `compat` overrides (win over the provider
+    /// level per field).
+    compat: Option<crate::provider::compat::Compat>,
+    prompt_cache: Option<crate::registry::PromptCache>,
+    sampling_params: Option<serde_json::Value>,
 }
 
 /// Loads `<agent_dir>/models.json`. Missing file → `Ok` empty (no-op).
@@ -166,7 +188,17 @@ pub fn load(agent_dir: &Path) -> std::result::Result<ModelsJson, ModelsJsonError
                 // models.json extras are chat models (ModelRaw has no type).
                 model_type: Some("chat".to_string()),
                 max_tokens: m.max_tokens.or(Some(16_384)),
-                thinking_level_map: None,
+                thinking_level_map: m.thinking_level_map.clone(),
+                // E5S13: model-level over provider-level per field.
+                compat: Some(crate::provider::compat::Compat::merge(
+                    raw.compat.as_ref(),
+                    m.compat.as_ref(),
+                )),
+                prompt_cache: m.prompt_cache.clone().or_else(|| raw.prompt_cache.clone()),
+                sampling_params: m
+                    .sampling_params
+                    .clone()
+                    .or_else(|| raw.sampling_params.clone()),
             })
             .collect();
         out.insert(
@@ -176,6 +208,9 @@ pub fn load(agent_dir: &Path) -> std::result::Result<ModelsJson, ModelsJsonError
                 base_url: raw.base_url,
                 api,
                 api_key: raw.api_key,
+                compat: raw.compat,
+                prompt_cache: raw.prompt_cache,
+                sampling_params: raw.sampling_params,
                 models,
             },
         );
@@ -363,11 +398,37 @@ pub fn build_driver(
         Some(k) => k.to_string(),
         None => resolve_key(prov, agent_dir)?,
     };
-    Ok(ProviderDriver::OpenAi(Arc::new(OpenAiDriver::new(
-        base,
-        key,
-        model_id.to_string(),
-    ))))
+    // E5S13: the wire state from settings + the resolved compat surface
+    // (catalog base — none for a custom provider — under the models.json
+    // provider/model `compat`) + the `samplingParams` of the entry.
+    let (retry, cache_active) = crate::provider::wire_settings(agent_dir);
+    let cache_long = std::env::var("PI_CACHE_RETENTION")
+        .map(|v| v == "long")
+        .unwrap_or(false);
+    let compat = crate::provider::compat::resolve(&prov.id, model_id, agent_dir);
+    let sampling_params = prov
+        .models
+        .iter()
+        .find(|m| m.id == model_id)
+        .and_then(|m| m.sampling_params.clone());
+    // E5S13 fix: the models.json entry's thinking metadata rides the
+    // driver too (a models.json model with `reasoning: true` +
+    // `thinkingLevelMap` streams its thinking level — the entry was
+    // previously dropped, a silent no-op).
+    let entry = prov.models.iter().find(|m| m.id == model_id);
+    let meta = crate::provider::ThinkingMeta {
+        reasoning: entry.map(|m| m.reasoning).unwrap_or(false),
+        level_map: entry.and_then(|m| m.thinking_level_map.clone()),
+        max_tokens: entry.and_then(|m| m.max_tokens),
+    };
+    Ok(ProviderDriver::OpenAi(Arc::new(
+        OpenAiDriver::new(base, key, model_id.to_string())
+            .with_thinking(meta, None)
+            .with_retry(retry)
+            .with_compat(compat)
+            .with_cache(cache_active, cache_long)
+            .with_sampling_params(sampling_params),
+    )))
 }
 
 /// Provider `apiKey` (literal or env template) first; without it, the
@@ -667,6 +728,9 @@ mod tests {
             api: Some("openai-completions".into()),
             api_key: Some("k".into()),
             models: vec![],
+            compat: None,
+            prompt_cache: None,
+            sampling_params: None,
         };
         let e = build_driver(&prov, "m", &d, None).unwrap_err().to_string();
         assert!(e.contains("baseUrl"), "{e}");
@@ -676,6 +740,9 @@ mod tests {
             api: Some("anthropic-messages".into()),
             api_key: Some("k".into()),
             models: vec![],
+            compat: None,
+            prompt_cache: None,
+            sampling_params: None,
         };
         let e = build_driver(&anthro, "m", &d, None)
             .unwrap_err()
@@ -720,6 +787,9 @@ mod tests {
             api: Some("openai-completions".into()),
             api_key: Some("$E3S1_MJ_KEY".into()),
             models: vec![],
+            compat: None,
+            prompt_cache: None,
+            sampling_params: None,
         };
         std::env::set_var("E3S1_MJ_KEY", "mj-env-key");
         let drv = build_driver(&prov, "m1", &d, None).unwrap();

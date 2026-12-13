@@ -2,13 +2,19 @@
 //! Covers OpenAI itself, local servers, and compatible endpoints (solheim/qwen-style)
 //! via `base_url`. The conversation arrives in pi format; tools come from the
 //! system message's `toolsAdded` (built by `build_conversation`).
+//! E5S13: the typed `compat` surface is honored here (thinking formats,
+//! mid-convo system collapse, Anthropic-style cache-control markers, session
+//! affinity headers, prompt-cache key/retention) + the upstream
+//! `samplingParams` merge (the temperature source) + the policy-driven retry.
 use crate::model::{AssistantTurn, ModelDriver, StreamDelta, ToolCallSpec};
+use crate::provider::compat::{self, Compat, SessionAffinityFormat};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug)]
 pub struct OpenAiDriver {
@@ -22,7 +28,20 @@ pub struct OpenAiDriver {
     /// E5S2: thinking metadata (catalog) + the active thinking level
     /// (shared slot — the driver is an `Arc`, swapped per model).
     pub meta: super::ThinkingMeta,
-    pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    pub thinking: Arc<RwLock<Option<String>>>,
+    /// E5S13: the resolved compat surface (catalog + models.json).
+    compat: Compat,
+    /// E5S13: the upstream `samplingParams` (models.json) — merged into
+    /// every request body (upstream `buildParams`, last — the temperature
+    /// source of the E4S2 stream fields).
+    sampling_params: Option<Value>,
+    /// E5S13: the retry policy (settings `retry.*`).
+    retry: super::RetryPolicy,
+    /// E5S13: `(cache active, long retention)` — `cacheWarming` settings +
+    /// `PI_CACHE_RETENTION`.
+    cache: (bool, bool),
+    /// E5S13: the session id (session affinity + prompt-cache key).
+    session_id: Arc<RwLock<Option<String>>>,
 }
 
 impl OpenAiDriver {
@@ -34,7 +53,12 @@ impl OpenAiDriver {
             azure: None,
             client: reqwest::Client::new(),
             meta: super::ThinkingMeta::default(),
-            thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            thinking: Arc::new(RwLock::new(None)),
+            compat: Compat::default(),
+            sampling_params: None,
+            retry: super::RetryPolicy::default(),
+            cache: (true, false),
+            session_id: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -42,8 +66,38 @@ impl OpenAiDriver {
     /// (called from `build_provider`; tests use it directly).
     pub fn with_thinking(mut self, meta: super::ThinkingMeta, level: Option<String>) -> Self {
         self.meta = meta;
-        self.thinking = std::sync::Arc::new(std::sync::RwLock::new(level));
+        self.thinking = Arc::new(RwLock::new(level));
         self
+    }
+
+    /// E5S13: the resolved compat surface (called from `build_provider`).
+    pub fn with_compat(mut self, compat: Compat) -> Self {
+        self.compat = compat;
+        self
+    }
+
+    /// E5S13: the upstream `samplingParams` (models.json).
+    pub fn with_sampling_params(mut self, params: Option<Value>) -> Self {
+        self.sampling_params = params;
+        self
+    }
+
+    /// E5S13: the retry policy (settings `retry.*`).
+    pub fn with_retry(mut self, retry: super::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// E5S13: `(cache active, long retention)` from `cacheWarming` +
+    /// `PI_CACHE_RETENTION`.
+    pub fn with_cache(mut self, active: bool, long: bool) -> Self {
+        self.cache = (active, long);
+        self
+    }
+
+    /// E5S13: the session id (session affinity headers + prompt-cache key).
+    pub fn set_session_id(&self, session_id: Option<&str>) {
+        *self.session_id.write().unwrap() = session_id.map(str::to_string);
     }
 
     /// The driver's base URL (E5S6 slice b: read by the in-crate dispatch
@@ -74,7 +128,12 @@ impl OpenAiDriver {
             azure: Some((deployment, api_version)),
             client: reqwest::Client::new(),
             meta: super::ThinkingMeta::default(),
-            thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            thinking: Arc::new(RwLock::new(None)),
+            compat: Compat::default(),
+            sampling_params: None,
+            retry: super::RetryPolicy::default(),
+            cache: (true, false),
+            session_id: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -199,23 +258,158 @@ impl OpenAiDriver {
             .collect()
     }
 
+    /// E5S13: the effective session-affinity configuration (upstream
+    /// auto-detection: sent for OpenRouter endpoints with the openrouter
+    /// format, off/openai otherwise). `None` = no affinity headers.
+    fn affinity_format(&self) -> Option<(SessionAffinityFormat, Option<String>)> {
+        let openrouter = self.base_url.contains("openrouter");
+        let send = self
+            .compat
+            .send_session_affinity_headers
+            .unwrap_or(openrouter);
+        if !send {
+            return None;
+        }
+        let fmt = self
+            .compat
+            .session_affinity_format
+            .unwrap_or(if openrouter {
+                SessionAffinityFormat::Openrouter
+            } else {
+                SessionAffinityFormat::Openai
+            });
+        Some((fmt, self.session_id.read().unwrap().clone()))
+    }
+
+    /// E5S13: upstream `applyAnthropicCacheControl` on the completions wire
+    /// (`cacheControlFormat: "anthropic"`): `cache_control` markers on the
+    /// leading system message, the last tool definition and the last
+    /// conversation message's text content.
+    fn apply_anthropic_cache_control(messages: &mut [Value], tools: &mut [Value], cc: &Value) {
+        if let Some(m) = messages.iter_mut().find(|m| {
+            matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("system") | Some("developer")
+            )
+        }) {
+            Self::add_cc_to_text_content(m, cc);
+        }
+        if let Some(last) = tools.last_mut() {
+            last["cache_control"] = cc.clone();
+        }
+        for m in messages.iter_mut().rev() {
+            if matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("user") | Some("assistant") | Some("tool")
+            ) && Self::add_cc_to_text_content(m, cc)
+            {
+                break;
+            }
+        }
+    }
+
+    /// Upstream `addCacheControlToTextContent`: a non-empty string content
+    /// becomes a single text block carrying the marker; an array content
+    /// gets the marker on its last text part.
+    fn add_cc_to_text_content(m: &mut Value, cc: &Value) -> bool {
+        match m.get("content") {
+            Some(Value::String(s)) if !s.is_empty() => {
+                let text = s.clone();
+                m["content"] = json!([{"type":"text","text":text,"cache_control":cc}]);
+                true
+            }
+            Some(Value::Array(_)) => {
+                let idx = m["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rposition(|p| p.get("type").and_then(Value::as_str) == Some("text"));
+                match idx {
+                    Some(i) => {
+                        m["content"][i]["cache_control"] = cc.clone();
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     async fn complete_impl<'a>(
         &'a self,
         convo: &'a [Value],
         mut on_delta: Box<dyn FnMut(StreamDelta) + Send + 'a>,
     ) -> Result<AssistantTurn> {
-        let tools = Self::tools_from(convo);
-        let mut body = json!({"model":self.model,"stream":true,"stream_options":{"include_usage":true},"messages":Self::map_messages(convo)});
-        // E5S2: thinking-level wire parameter (reasoning_effort; typed
-        // no-op for non-reasoning models / level off).
+        // E5S13: mid-convo system messages — the flag false (default)
+        // collapses later system messages into the leading one (upstream
+        // `collapseSystemMessages`).
+        let collapsed;
+        let convo: &[Value] = if self.compat.mid_convo_system_messages() {
+            convo
+        } else {
+            collapsed = compat::collapse_system_messages(convo);
+            &collapsed
+        };
+        let mut tools = Self::tools_from(convo);
+        let mut messages = Self::map_messages(convo);
+        // E5S13: the cache state (cacheWarming + PI_CACHE_RETENTION).
+        let cache_active = self.cache.0;
+        let long = self.cache.1 && self.compat.long_cache_retention_or(false);
+        let session = self.session_id.read().unwrap().clone();
+        // E5S13: cacheControlFormat "anthropic" markers on the wire.
+        if cache_active
+            && self.compat.cache_control_format == Some(compat::CacheControlFormat::Anthropic)
+        {
+            let mut cc = json!({"type": "ephemeral"});
+            if long {
+                cc["ttl"] = json!("1h");
+            }
+            Self::apply_anthropic_cache_control(&mut messages, &mut tools, &cc);
+        }
+        let mut body = json!({"model":self.model,"stream":true,"stream_options":{"include_usage":true},"messages":messages});
+        // E5S2 + E5S13: thinking-level wire parameter (the `thinkingFormat`
+        // compat variants; typed no-op for non-reasoning models / level off).
         let level = self.thinking.read().unwrap().clone();
-        if let Some(fields) = super::openai_thinking_fields(&self.meta, level.as_deref()) {
+        if let Some(fields) =
+            super::openai_thinking_fields(&self.meta, level.as_deref(), &self.compat)
+        {
             for (k, v) in fields {
                 body[k] = v;
             }
         }
         if !tools.is_empty() {
             body["tools"] = json!(tools);
+        }
+        // E5S13: prompt-cache key / retention (upstream `buildParams`).
+        if cache_active {
+            let mode = self
+                .compat
+                .prompt_cache_key_mode
+                .unwrap_or(compat::PromptCacheKeyMode::Auto);
+            let supports_key = match mode {
+                compat::PromptCacheKeyMode::Disabled => false,
+                compat::PromptCacheKeyMode::Enabled => true,
+                compat::PromptCacheKeyMode::Auto => {
+                    self.base_url.contains("api.openai.com") || long
+                }
+            };
+            if supports_key {
+                if let Some(key) = compat::clamp_prompt_cache_key(session.as_deref()) {
+                    body["prompt_cache_key"] = json!(key);
+                }
+            }
+            if long {
+                body["prompt_cache_retention"] = json!("24h");
+            }
+        }
+        // E5S13: the upstream `samplingParams` merge — last, so the model's
+        // sampling parameters override named request fields (upstream
+        // `Object.assign(params, samplingParams)`); the temperature source.
+        if let Some(params) = self.sampling_params.as_ref().and_then(Value::as_object) {
+            for (k, v) in params {
+                body[k] = v.clone();
+            }
         }
         let (url, use_azure_key) = match &self.azure {
             Some((dep, ver)) => (
@@ -232,15 +426,25 @@ impl OpenAiDriver {
                 false,
             ),
         };
-        let resp = super::send_with_retry(|| {
-            let mut req = self.client.post(&url).json(&body);
-            if use_azure_key {
-                req = req.header("api-key", &self.api_key);
-            } else {
-                req = req.bearer_auth(&self.api_key);
-            }
-            req
-        })
+        // E5S13: session-affinity headers from the session id.
+        let affinity = self.affinity_format();
+        let resp = super::send_with_retry_with(
+            || {
+                let mut req = self.client.post(&url).json(&body);
+                if use_azure_key {
+                    req = req.header("api-key", &self.api_key);
+                } else {
+                    req = req.bearer_auth(&self.api_key);
+                }
+                if let Some((fmt, Some(session_id))) = &affinity {
+                    for (name, value) in compat::affinity_headers(*fmt, session_id) {
+                        req = req.header(name, value);
+                    }
+                }
+                req
+            },
+            &self.retry,
+        )
         .await
         .map_err(|f| anyhow::anyhow!("{}", f.message("openai")))?;
         let mut text = String::new();
@@ -531,7 +735,13 @@ mod tests {
         let resp = format!("HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let base = mock::start_mock(resp, tx).await;
-        let d = OpenAiDriver::new(base, "k".into(), "m".into());
+        // The error mapping is what's under test — the retry is pinned off
+        // so the test stays fast (the policy itself has its own tests).
+        let d =
+            OpenAiDriver::new(base, "k".into(), "m".into()).with_retry(super::super::RetryPolicy {
+                enabled: false,
+                ..Default::default()
+            });
         let err = d
             .complete(
                 &mock::test_convo(),
@@ -602,6 +812,319 @@ mod tests {
             !lower.contains("authorization"),
             "azure must not send bearer: {recorded}"
         );
+    }
+
+    // ── E5S13: compat flag fixtures (the mock proxy records the request) ──
+
+    /// A minimal echo SSE stream.
+    const ECHO: &str = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"echo\"}}]}\n\ndata: [DONE]\n\n";
+
+    /// Split a recorded request into (lowercased header lines, body JSON).
+    fn split_request(recorded: &str) -> (Vec<String>, Value) {
+        let (head, body) = recorded.split_once("\n---\n").unwrap();
+        let mut lines = head.lines();
+        lines.next(); // the request line
+        let headers: Vec<String> = lines.map(|l| l.trim().to_lowercase()).collect();
+        let body: Value = serde_json::from_str(body).unwrap();
+        (headers, body)
+    }
+
+    fn reasoning_meta() -> super::super::ThinkingMeta {
+        super::super::ThinkingMeta {
+            reasoning: true,
+            level_map: Some(json!({"off": "none", "low": "low", "high": "high"})),
+            max_tokens: None,
+        }
+    }
+
+    /// `thinkingFormat: zai` — `thinking: {type, clear_thinking}` + the
+    /// mapped effort (upstream buildParams zai branch).
+    #[tokio::test]
+    async fn e5s13_thinking_format_zai() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat = serde_json::from_value(json!({"thinkingFormat": "zai"})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_thinking(reasoning_meta(), Some("high".into()))
+            .with_compat(compat);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "clear_thinking": false})
+        );
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        assert!(body.get("reasoning_effort").is_some());
+    }
+
+    /// `thinkingFormat: qwen` — top-level `enable_thinking` + effort.
+    #[tokio::test]
+    async fn e5s13_thinking_format_qwen() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat = serde_json::from_value(json!({"thinkingFormat": "qwen"})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_thinking(reasoning_meta(), Some("high".into()))
+            .with_compat(compat);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["enable_thinking"], json!(true));
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        assert!(body.get("reasoning").is_none());
+    }
+
+    /// `thinkingFormat: deepseek` — `thinking: {type: enabled}` + effort.
+    #[tokio::test]
+    async fn e5s13_thinking_format_deepseek() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat = serde_json::from_value(json!({"thinkingFormat": "deepseek"})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_thinking(reasoning_meta(), Some("high".into()))
+            .with_compat(compat);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["thinking"], json!({"type": "enabled"}));
+        assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    /// `thinkingFormat: openrouter` — nested `reasoning: {effort}`.
+    #[tokio::test]
+    async fn e5s13_thinking_format_openrouter() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"thinkingFormat": "openrouter"})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_thinking(reasoning_meta(), Some("high".into()))
+            .with_compat(compat);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    /// Mid-convo system messages: the flag false (default) collapses the
+    /// later system message into the leading one; true keeps both.
+    #[tokio::test]
+    async fn e5s13_mid_convo_system_collapse() {
+        let convo = vec![
+            json!({"role":"system","content":"HEAD"}),
+            json!({"role":"user","content":"u1"}),
+            json!({"role":"system","content":"MID"}),
+        ];
+        // default (flag false): one folded system message.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "m".into());
+        d.complete(&convo, Box::new(|_| {})).await.unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        let sys: Vec<&Value> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .collect();
+        assert_eq!(sys.len(), 1, "collapsed to the leading system message");
+        assert_eq!(sys[0]["content"], json!("HEAD\n\nMID"));
+        // flag true: both stay in place.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"supportsMidConvoSystemMessages": true})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.complete(&convo, Box::new(|_| {})).await.unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        let sys: Vec<&Value> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .collect();
+        assert_eq!(sys.len(), 2);
+        assert_eq!(sys[1]["content"], json!("MID"));
+    }
+
+    /// `cacheControlFormat: "anthropic"` — cache_control markers on the
+    /// system message, the last tool and the last conversation message;
+    /// `cacheWarming: "off"` strips them.
+    #[tokio::test]
+    async fn e5s13_cache_control_anthropic_format() {
+        let compat: Compat =
+            serde_json::from_value(json!({"cacheControlFormat": "anthropic"})).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_compat(compat.clone())
+            .with_cache(true, false);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        let cc = json!({"type": "ephemeral"});
+        // system: string content became a marked block.
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], cc);
+        // last tool carries the marker.
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.last().unwrap()["cache_control"], cc);
+        // last conversation message (toolResult -> role tool) carries it.
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["content"][0]["cache_control"], cc);
+        // cacheWarming off: no markers anywhere.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_compat(compat)
+            .with_cache(false, false);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert!(!body.to_string().contains("cache_control"));
+    }
+
+    /// Long retention adds the `1h` ttl to the markers.
+    #[tokio::test]
+    async fn e5s13_cache_control_long_retention_ttl() {
+        let compat: Compat = serde_json::from_value(
+            json!({"cacheControlFormat": "anthropic", "supportsLongCacheRetention": true}),
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_compat(compat)
+            .with_cache(true, true);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    /// Session-affinity headers from the session id (openai + openrouter
+    /// formats; the flag off sends none).
+    #[tokio::test]
+    async fn e5s13_session_affinity_headers() {
+        // default auto-detection on a non-openrouter base: openai format.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"sendSessionAffinityHeaders": true})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.set_session_id(Some("sess-42"));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (headers, _) = split_request(&rx.recv().await.unwrap());
+        assert!(
+            headers.contains(&"session_id: sess-42".to_string()),
+            "{headers:?}"
+        );
+        assert!(headers.contains(&"x-client-request-id: sess-42".to_string()));
+        assert!(headers.contains(&"x-session-affinity: sess-42".to_string()));
+        // openrouter format: x-session-id only.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat = serde_json::from_value(
+            json!({"sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openrouter"}),
+        )
+        .unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.set_session_id(Some("sess-42"));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (headers, _) = split_request(&rx.recv().await.unwrap());
+        assert!(
+            headers.contains(&"x-session-id: sess-42".to_string()),
+            "{headers:?}"
+        );
+        assert!(!headers.iter().any(|h| h.starts_with("session_id:")));
+        // no session id set: no affinity headers.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"sendSessionAffinityHeaders": true})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (headers, _) = split_request(&rx.recv().await.unwrap());
+        assert!(!headers.iter().any(|h| h.contains("session")));
+    }
+
+    /// prompt-cache key/retention: `enabled` sends the clamped session id,
+    /// `disabled` never, long retention adds `prompt_cache_retention`.
+    #[tokio::test]
+    async fn e5s13_prompt_cache_key_modes() {
+        // enabled + session id -> the key.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"promptCacheKeyMode": "enabled"})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.set_session_id(Some("sess-7"));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["prompt_cache_key"], json!("sess-7"));
+        // disabled -> never.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"promptCacheKeyMode": "disabled"})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.set_session_id(Some("sess-7"));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert!(body.get("prompt_cache_key").is_none());
+        // long retention -> prompt_cache_retention "24h" (auto mode sends
+        // the key with long retention when supported).
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"supportsLongCacheRetention": true})).unwrap();
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_compat(compat)
+            .with_cache(true, true);
+        d.set_session_id(Some("sess-7"));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["prompt_cache_retention"], json!("24h"));
+        assert_eq!(body["prompt_cache_key"], json!("sess-7"));
+    }
+
+    /// The E4S2 stream field: the model's `samplingParams` (temperature)
+    /// merges into the request body (upstream Object.assign, last).
+    #[tokio::test]
+    async fn e5s13_sampling_params_temperature() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_sampling_params(Some(json!({"temperature": 0.7, "top_p": 0.9})));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["temperature"], json!(0.7));
+        assert_eq!(body["top_p"], json!(0.9));
     }
 
     /// E5S2: `reasoning_content` deltas stream to the thinking block, not

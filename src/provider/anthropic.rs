@@ -3,12 +3,14 @@
 //! `toolResult` maps to user-role `tool_result` blocks; consecutive same-role
 //! messages are merged (the API requires strict alternation).
 use crate::model::{AssistantTurn, ModelDriver, StreamDelta, ToolCallSpec};
+use crate::provider::compat::{self, Compat};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -21,7 +23,15 @@ pub struct AnthropicDriver {
     client: reqwest::Client,
     /// E5S2: thinking metadata (catalog) + the active thinking level.
     pub meta: super::ThinkingMeta,
-    pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    pub thinking: Arc<RwLock<Option<String>>>,
+    /// E5S13: the resolved compat surface (catalog + models.json).
+    compat: Compat,
+    /// E5S13: the retry policy (settings `retry.*`).
+    retry: super::RetryPolicy,
+    /// E5S13: `(cache active, long retention)` — `cacheWarming` + `PI_CACHE_RETENTION`.
+    cache: (bool, bool),
+    /// E5S13: the session id (session-affinity headers).
+    session_id: Arc<RwLock<Option<String>>>,
 }
 
 impl AnthropicDriver {
@@ -32,15 +42,43 @@ impl AnthropicDriver {
             model,
             client: reqwest::Client::new(),
             meta: super::ThinkingMeta::default(),
-            thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            thinking: Arc::new(RwLock::new(None)),
+            compat: Compat::default(),
+            retry: super::RetryPolicy::default(),
+            cache: (true, false),
+            session_id: Arc::new(RwLock::new(None)),
         }
     }
 
     /// E5S2: attach the catalog thinking metadata + the current level.
     pub fn with_thinking(mut self, meta: super::ThinkingMeta, level: Option<String>) -> Self {
         self.meta = meta;
-        self.thinking = std::sync::Arc::new(std::sync::RwLock::new(level));
+        self.thinking = Arc::new(RwLock::new(level));
         self
+    }
+
+    /// E5S13: the resolved compat surface (called from `build_provider`).
+    pub fn with_compat(mut self, compat: Compat) -> Self {
+        self.compat = compat;
+        self
+    }
+
+    /// E5S13: the retry policy (settings `retry.*`).
+    pub fn with_retry(mut self, retry: super::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// E5S13: `(cache active, long retention)` from `cacheWarming` +
+    /// `PI_CACHE_RETENTION`.
+    pub fn with_cache(mut self, active: bool, long: bool) -> Self {
+        self.cache = (active, long);
+        self
+    }
+
+    /// E5S13: the session id (session-affinity headers).
+    pub fn set_session_id(&self, session_id: Option<&str>) {
+        *self.session_id.write().unwrap() = session_id.map(str::to_string);
     }
 
     /// The driver's base URL (E5S6 slice b: read by the in-crate dispatch
@@ -69,7 +107,12 @@ impl AnthropicDriver {
 
     /// Maps the pi-format conversation to Anthropic messages with strict
     /// user/assistant alternation (consecutive same-role entries are merged).
-    fn map_messages(convo: &[Value]) -> Vec<Value> {
+    /// E5S13: with `mid_convo` (the `supportsMidConvoSystemMessages` flag),
+    /// system messages after the first stay as system-role messages inside
+    /// the conversation; without it they fold into the top-level `system`
+    /// (the caller collapses them — `collapse_system_messages`).
+    fn map_messages(convo: &[Value], mid_convo: bool) -> Vec<Value> {
+        let mut seen_system = false;
         let mut out: Vec<Value> = Vec::new();
         for m in convo {
             let (role, content) = match m.get("role").and_then(Value::as_str) {
@@ -120,6 +163,23 @@ impl AnthropicDriver {
                         "is_error": m.get("isError").and_then(Value::as_bool).unwrap_or(false),
                     }]),
                 ),
+                Some("system") => {
+                    // The first system message feeds the top-level `system`
+                    // field; later ones stay in-conversation only when the
+                    // model accepts them (E5S13 compat flag).
+                    if !seen_system {
+                        seen_system = true;
+                        continue;
+                    }
+                    if mid_convo {
+                        (
+                            "system",
+                            json!([{"type":"text","text":Self::text_of(m.get("content"))}]),
+                        )
+                    } else {
+                        continue;
+                    }
+                }
                 _ => continue,
             };
             let msg = json!({"role": role, "content": content});
@@ -139,12 +199,27 @@ impl AnthropicDriver {
         out
     }
 
-    fn system_from(convo: &[Value]) -> Option<String> {
-        convo
+    /// E5S13: the top-level `system` text. With the mid-convo flag false
+    /// (default) every system message's text folds in (upstream
+    /// `getCurrentSystemMessage`, joined with "\n\n"); with the flag true
+    /// only the first system message leads (later ones ride the
+    /// conversation as system-role messages).
+    fn system_from(convo: &[Value], mid_convo: bool) -> Option<String> {
+        if mid_convo {
+            return convo
+                .iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                .and_then(|m| m.get("content").and_then(Value::as_str))
+                .map(str::to_string);
+        }
+        let texts: Vec<String> = convo
             .iter()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("system"))
-            .and_then(|m| m.get("content").and_then(Value::as_str))
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+            .filter_map(|m| m.get("content").and_then(Value::as_str))
+            .filter(|t| !t.is_empty())
             .map(str::to_string)
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
     }
 
     fn tools_from(convo: &[Value]) -> Vec<Value> {
@@ -171,50 +246,141 @@ impl AnthropicDriver {
         convo: &'a [Value],
         mut on_delta: Box<dyn FnMut(StreamDelta) + Send + 'a>,
     ) -> Result<AssistantTurn> {
+        // E5S13: mid-convo system messages — the flag false (default) folds
+        // later system messages into the top-level `system`; true keeps them
+        // as system-role messages inside the conversation.
+        let mid_convo = self.compat.mid_convo_system_messages();
+        let collapsed;
+        let convo: &[Value] = if mid_convo {
+            convo
+        } else {
+            collapsed = compat::collapse_system_messages(convo);
+            &collapsed
+        };
+        let mut messages = Self::map_messages(convo, mid_convo);
         let mut body = json!({
             "model": self.model,
             "max_tokens": DEFAULT_MAX_TOKENS,
             "stream": true,
-            "messages": Self::map_messages(convo),
+            "messages": Value::Null, // messages ride in below (cache markers first)
         });
-        // E5S2: extended thinking — upstream `adjustMaxTokensForThinking` +
-        // the budget-based `thinking` block (adaptive `forceAdaptiveThinking`
-        // is a per-model compat flag = E5S13 territory).
+        // E5S2 + E5S13: extended thinking — budget-based by default; the
+        // `forceAdaptiveThinking` compat flag selects the upstream adaptive
+        // format (`thinking.type: adaptive` + `output_config.effort`, no
+        // budget, no max_tokens adjustment).
         let level = self.thinking.read().unwrap().clone();
         if let Some(l) = level.as_deref() {
             if self.meta.reasoning {
-                let budget = super::thinking_budget(l);
-                let model_max = self
-                    .meta
-                    .max_tokens
-                    .unwrap_or(u64::from(DEFAULT_MAX_TOKENS));
-                let max_t = u64::from(DEFAULT_MAX_TOKENS)
-                    .saturating_add(budget)
-                    .min(model_max);
-                let budget = if max_t <= budget {
-                    std::cmp::min(budget, max_t.saturating_sub(super::MIN_ANSWER_TOKENS))
+                if self.compat.force_adaptive_thinking.unwrap_or(false) {
+                    let effort = super::map_thinking_level_to_effort(&self.meta, l);
+                    body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+                    body["output_config"] = json!({"effort": effort});
                 } else {
-                    budget
-                };
-                body["max_tokens"] = json!(max_t);
-                body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                    let budget = super::thinking_budget(l);
+                    let model_max = self
+                        .meta
+                        .max_tokens
+                        .unwrap_or(u64::from(DEFAULT_MAX_TOKENS));
+                    let max_t = u64::from(DEFAULT_MAX_TOKENS)
+                        .saturating_add(budget)
+                        .min(model_max);
+                    let budget = if max_t <= budget {
+                        std::cmp::min(budget, max_t.saturating_sub(super::MIN_ANSWER_TOKENS))
+                    } else {
+                        budget
+                    };
+                    body["max_tokens"] = json!(max_t);
+                    body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                }
             }
         }
-        if let Some(sys) = Self::system_from(convo) {
+        if let Some(sys) = Self::system_from(convo, mid_convo) {
             body["system"] = json!(sys);
         }
-        let tools = Self::tools_from(convo);
+        let mut tools = Self::tools_from(convo);
+        // E5S13: prompt-cache cache_control markers (upstream
+        // `getCacheControl`: ephemeral; long retention adds `ttl: "1h"` —
+        // the anthropic wire defaults `supportsLongCacheRetention` to true).
+        let cache_active = self.cache.0;
+        let long = self.cache.1 && self.compat.long_cache_retention_or(true);
+        if cache_active {
+            let mut cc = json!({"type": "ephemeral"});
+            if long {
+                cc["ttl"] = json!("1h");
+            }
+            if let Some(sys) = body["system"].as_str() {
+                let sys = sys.to_string();
+                body["system"] = json!([{"type": "text", "text": sys, "cache_control": cc}]);
+            }
+            if self.compat.supports_cache_control_on_tools.unwrap_or(true) {
+                if let Some(last) = tools.last_mut() {
+                    last["cache_control"] = cc.clone();
+                }
+            }
+            // The last user/system message: the marker on its last content
+            // block (upstream `convertMessages` tail).
+            if let Some(last) = messages.last_mut() {
+                let role_ok = matches!(
+                    last.get("role").and_then(Value::as_str),
+                    Some("user") | Some("system")
+                );
+                let block_ok = last
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|b| b.last())
+                    .and_then(|b| b.get("type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| matches!(t, "text" | "image" | "tool_result"));
+                if role_ok && block_ok {
+                    last["content"].as_array_mut().unwrap().last_mut().unwrap()["cache_control"] =
+                        cc.clone();
+                }
+            }
+        }
+        body["messages"] = json!(messages);
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let resp = super::send_with_retry(|| {
-            self.client
-                .post(&url)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .json(&body)
-        })
+        // E5S13: session-affinity headers — sent when caching is enabled
+        // (upstream: x-session-affinity from the session id; the openrouter
+        // format sends x-session-id instead).
+        let affinity: Vec<(&'static str, String)> = {
+            let openrouter = self.base_url.contains("openrouter");
+            let send = self
+                .compat
+                .send_session_affinity_headers
+                .unwrap_or(openrouter);
+            if send && cache_active {
+                match self.session_id.read().unwrap().clone() {
+                    Some(sid)
+                        if self.compat.session_affinity_format
+                            == Some(compat::SessionAffinityFormat::Openrouter) =>
+                    {
+                        vec![("x-session-id", sid)]
+                    }
+                    Some(sid) => vec![("x-session-affinity", sid)],
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        let resp = super::send_with_retry_with(
+            || {
+                let mut req = self
+                    .client
+                    .post(&url)
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .json(&body);
+                for (name, value) in &affinity {
+                    req = req.header(*name, value);
+                }
+                req
+            },
+            &self.retry,
+        )
         .await
         .map_err(|f| anyhow::anyhow!("{}", f.message("anthropic")))?;
         // per content-block index: ("text", text) | ("tool", id, name, partial_json)
@@ -455,7 +621,7 @@ mod tests {
             {"type":"text","text":"describe"},
             {"type":"image","mimeType":"image/jpeg","data":"aW1hZ2U="}
         ]})];
-        let msgs = AnthropicDriver::map_messages(&convo);
+        let msgs = AnthropicDriver::map_messages(&convo, false);
         let user = &msgs[0];
         assert_eq!(user["role"], "user");
         let blocks = user["content"].as_array().unwrap();
@@ -522,7 +688,14 @@ mod tests {
         );
         assert_eq!(body["model"], "claude-test");
         assert_eq!(body["stream"], true);
-        assert_eq!(body["system"], "SYS PROMPT");
+        // E5S13: the anthropic wire carries prompt-cache cache_control
+        // markers by default (upstream `getCacheControl` — caching is on
+        // unless `cacheWarming: "off"`): the system text becomes a block
+        // carrying the marker.
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "SYS PROMPT", "cache_control": {"type": "ephemeral"}}])
+        );
         let msgs = body["messages"].as_array().unwrap();
         // user, assistant(tool_use), toolResult->user(tool_result) — alternation kept
         assert_eq!(msgs[0]["role"], "user");
@@ -536,6 +709,17 @@ mod tests {
         assert_eq!(msgs[2]["content"][0]["tool_use_id"], "tc_9");
         assert_eq!(body["tools"][0]["name"], "bash");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        // E5S13: the marker also rides the last tool definition and the
+        // last conversation message's last content block.
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        let last_blocks = body["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(
+            last_blocks.last().unwrap()["cache_control"],
+            json!({"type": "ephemeral"})
+        );
     }
 
     #[tokio::test]
@@ -592,6 +776,194 @@ mod tests {
             .to_string();
         assert!(err.contains("400"), "{err}");
         assert!(err.contains("bad model"), "{err}");
+    }
+
+    // ── E5S13: compat flag fixtures (the mock proxy records the request) ──
+
+    /// Split a recorded request into (header lines, body JSON).
+    fn split_request(recorded: &str) -> (Vec<String>, Value) {
+        let (head, body) = recorded.split_once("\n---\n").unwrap();
+        let mut lines = head.lines();
+        lines.next();
+        let headers: Vec<String> = lines.map(|l| l.trim().to_lowercase()).collect();
+        let body: Value = serde_json::from_str(body).unwrap();
+        (headers, body)
+    }
+
+    /// System-message folding: the flag false (default) folds every system
+    /// message into the top-level `system`; true keeps later system
+    /// messages in-conversation.
+    #[tokio::test]
+    async fn e5s13_system_fold() {
+        let convo = vec![
+            json!({"role":"system","content":"HEAD"}),
+            json!({"role":"user","content":"u1"}),
+            json!({"role":"system","content":"MID"}),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let d = AnthropicDriver::new(base, "k".into(), "m".into());
+        d.complete(&convo, Box::new(|_| {})).await.unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        // default: the top-level system carries the folded texts, no
+        // system-role message in the conversation.
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "HEAD\n\nMID", "cache_control": {"type": "ephemeral"}}])
+        );
+        assert!(!body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "system"));
+        // flag true: the later system message rides the conversation.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"supportsMidConvoSystemMessages": true})).unwrap();
+        let d = AnthropicDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.complete(&convo, Box::new(|_| {})).await.unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "HEAD", "cache_control": {"type": "ephemeral"}}])
+        );
+        let sys: Vec<&Value> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .collect();
+        assert_eq!(sys.len(), 1);
+        assert_eq!(sys[0]["content"][0]["text"], json!("MID"));
+    }
+
+    /// `forceAdaptiveThinking`: the adaptive thinking block + effort, no
+    /// budget-based max_tokens adjustment.
+    #[tokio::test]
+    async fn e5s13_adaptive_thinking() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"forceAdaptiveThinking": true})).unwrap();
+        let meta = super::super::ThinkingMeta {
+            reasoning: true,
+            level_map: Some(json!({"high": "high", "off": null})),
+            max_tokens: Some(128_000),
+        };
+        let d = AnthropicDriver::new(base, "k".into(), "m".into())
+            .with_thinking(meta, Some("high".into()))
+            .with_compat(compat);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
+        assert_eq!(body["output_config"], json!({"effort": "high"}));
+        // no budget_tokens anywhere, and max_tokens stays the default.
+        assert!(body["thinking"].get("budget_tokens").is_none());
+        assert_eq!(body["max_tokens"], json!(4096));
+    }
+
+    /// Session-affinity headers: sent when caching is active; the openrouter
+    /// format sends x-session-id; `cacheWarming: off` strips them.
+    #[tokio::test]
+    async fn e5s13_session_affinity() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"sendSessionAffinityHeaders": true})).unwrap();
+        let d = AnthropicDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.set_session_id(Some("sess-9"));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (headers, _) = split_request(&rx.recv().await.unwrap());
+        assert!(
+            headers.contains(&"x-session-affinity: sess-9".to_string()),
+            "{headers:?}"
+        );
+        // openrouter format: x-session-id.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let compat: Compat = serde_json::from_value(
+            json!({"sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openrouter"}),
+        )
+        .unwrap();
+        let d = AnthropicDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.set_session_id(Some("sess-9"));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (headers, _) = split_request(&rx.recv().await.unwrap());
+        assert!(
+            headers.contains(&"x-session-id: sess-9".to_string()),
+            "{headers:?}"
+        );
+        // cacheWarming off (cache inactive): no affinity headers.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"sendSessionAffinityHeaders": true})).unwrap();
+        let d = AnthropicDriver::new(base, "k".into(), "m".into())
+            .with_compat(compat)
+            .with_cache(false, false);
+        d.set_session_id(Some("sess-9"));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (headers, _) = split_request(&rx.recv().await.unwrap());
+        assert!(!headers.iter().any(|h| h.contains("session")));
+    }
+
+    /// Long retention (PI_CACHE_RETENTION=long + supportsLongCacheRetention)
+    /// adds the `1h` ttl to the cache_control markers.
+    #[tokio::test]
+    async fn e5s13_long_retention_ttl() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let d = AnthropicDriver::new(base, "k".into(), "m".into()).with_cache(true, true);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    /// `supportsCacheControlOnTools: false` (Fireworks-style): the markers
+    /// stay off the tool definitions.
+    #[tokio::test]
+    async fn e5s13_cache_control_on_tools_flag() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"supportsCacheControlOnTools": false})).unwrap();
+        let d = AnthropicDriver::new(base, "k".into(), "m".into()).with_compat(compat);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert!(body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("cache_control").is_none()));
+        // the system marker stays.
+        assert!(body["system"][0]["cache_control"].is_object());
     }
 
     /// E5S2: a signed thinking block streams as ThinkingDelta(s) +

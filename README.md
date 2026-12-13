@@ -284,7 +284,7 @@ projects only, pi-rust now also reads the two config files:
   (E5S21 — set upstream fields like `steeringMode` are seen, not
   silently dropped).
 
-**Settings fields consumed (E5S21):** beyond `defaultProvider` /
+**Settings fields consumed (E5S21 + E5S13):** beyond `defaultProvider` /
 `defaultModel` / `defaultThinkingLevel` / `theme` / `defaultTools` /
 `defaultProjectTrust`, pi-rust now consumes: `sessionDir` (session files
 land directly under it — the upstream flat layout; the TUI `/resume`
@@ -292,8 +292,10 @@ picker and `--list-sessions` look there too; the `--session-dir` flag
 arrives with E5S12 and shares the same path), `compaction`
 (`enabled`/`reserveTokens`/`keepRecentTokens` — the auto-compaction
 knobs; an explicit `enabled: false` disables it), `shellPath` (the shell
-the bash tool spawns, `~` expanded) and `hideThinkingBlock` (the TUI
-starts with thinking blocks collapsed). The pi process sets the upstream
+the bash tool spawns, `~` expanded), `hideThinkingBlock` (the TUI
+starts with thinking blocks collapsed), `retry` (the upstream `retry.*`
+policy — E5S13, see [Provider wire fidelity](#provider-wire-fidelity-e5s13-compat-retry-cache))
+and `cacheWarming` (`off`/`streaming`/`idle` — E5S13, same section). The pi process sets the upstream
 markers for child processes (`PI_CODING_AGENT=true`, `AI_AGENT=pi`), and
 the bash tool injects the per-session env into its shell child
 (`PI_SESSION_ID`/`PI_SESSION_FILE`/`PI_PROVIDER`/`PI_MODEL`/
@@ -751,6 +753,69 @@ ANTHROPIC_API_KEY=... cargo run -- --provider anthropic --model claude-sonnet-4-
 
 The bridge protocol, sidecar, and scenario mode are unaffected (providers are
 core-side only).
+
+### Provider wire fidelity (E5S13): compat, retry, cache
+
+The upstream provider compatibility machinery, per upstream
+`models-configuration.md` §Compatibility and `settings.md`.
+
+**`compat` (models.json — provider and model level):** the typed
+per-model flag surface; model values override provider values per field,
+provider values override the bundled catalog's per-model defaults.
+Honored by the drivers:
+
+| Flag | Wire effect |
+|---|---|
+| `thinkingFormat` (`openai`/`openrouter`/`deepseek`/`together`/`baseten`/`zai`/`qwen`/`chat-template`/`qwen-chat-template`/`string-thinking`/`ant-ling`) | the OpenAI-completions thinking wire variant (with `chatTemplateKwargs`/`chatTemplateArgs` `$var` entries — `thinking.enabled`/`thinking.effort`/`thinking.budget` — for the chat-template formats) |
+| `supportsMidConvoSystemMessages` (default `false`) | later system messages fold into the leading system message when false; true keeps them in-conversation (the OpenAI/Anthropic/Mistral/Responses wires) |
+| `cacheControlFormat: "anthropic"` | Anthropic-style `cache_control` markers on the completions wire (system, last tool, last conversation message); the Anthropic wire carries the markers by default |
+| `supportsCacheControlOnTools` (Anthropic, default `true`) | `cache_control` on tool definitions (`false` — Fireworks-style — omits them) |
+| `sendSessionAffinityHeaders` + `sessionAffinityFormat` (`openai`/`openai-nosession`/`openrouter`) | session-affinity headers from the session id (`session_id` + `x-client-request-id` + `x-session-affinity`, or `x-session-id`); auto-detected for OpenRouter endpoints |
+| `promptCacheKeyMode` (`auto`/`enabled`/`disabled`) + `supportsLongCacheRetention` | the `prompt_cache_key` request field (the clamped session id) and `prompt_cache_retention: "24h"` / Anthropic `cache_control.ttl: "1h"` |
+| `forceAdaptiveThinking` (Anthropic) | adaptive thinking (`thinking.type: adaptive` + `output_config.effort`) instead of budget-based |
+
+Typed no-ops (the v0 wire has no counterpart): `supportsStrictMode` /
+`supportsStrictTools` (upstream applies `strict` only to JSON-schema
+constrained tools; v0 declares none), `supportsOpenAIGrammarTools`
+(grammar-constrained tools do not exist in v0), `supportsFinishReason`
+(response-side — the v0 drivers already infer stop/tool-use at stream
+end), `supportsTemperature` (no Anthropic temperature producer in v0).
+The remaining upstream compat fields (`supportsStore`, `maxTokensField`,
+`zaiToolStream`, …) parse as data and stay with E5S7.
+
+**`retry` (settings.json):** the upstream `retry.*` policy — it replaces
+the single WP-904 retry: `enabled` (default `true`), `maxRetries`
+(default `3`), `baseDelayMs` (default `2000`; the per-attempt delay is
+`baseDelayMs * 2^(attempt-1)`), `maxAgentDelayMs` (default `60000`),
+`provider.maxRetryDelayMs` (default `60000`, `0` = no cap — caps the
+server-requested `Retry-After` delay). The retryable classes follow
+upstream: 408/409/429/5xx and transport failures retry; quota/billing
+exhaustion (`insufficient_quota`, "quota exceeded", …) fails fast.
+`retry.provider.timeoutMs` and `retry.provider.maxRetries` parse but are
+not wired in v0 (the core drivers have no provider-SDK retry layer and no
+idle timeout).
+
+**`cacheWarming` (settings.json) + `promptCache` (models.json):**
+`cacheWarming` (`off`/`streaming`/`idle`, default `idle`) — `off` strips
+the cache machinery from the request (no cache-control markers, no
+prompt-cache key/retention, no Anthropic affinity headers); the other
+modes keep the caches warm on the run's requests. `promptCache`
+(`{"short": <s>, "long": <s>}` — best-effort cache lifetimes in seconds
+per retention tier) is models.json/catalog data for warming eligibility.
+The upstream background idle-refresh scheduler (`cache-warming.ts`) is
+not ported in v0. `PI_CACHE_RETENTION=long` selects the long retention
+tier on the wire.
+
+**Cache stats:** the drivers report the provider's cache usage; the
+usage event (`--print-usage`, the TUI status bar's `R/W`/`CH%`, the
+session file usage entries) carries `cacheRead`/`cacheWrite`.
+
+**Stream request fields (the E4S2 known limitation, closed):**
+`temperature` rides the model's `samplingParams` (models.json — merged
+into every OpenAI-compatible request body, upstream semantics); the
+session id rides the session-affinity headers and `prompt_cache_key`;
+`toolChoice` has no v0 producer (upstream's is SDK-level
+`SimpleStreamOptions`) and stays a documented gap.
 
 ### Output contract
 
