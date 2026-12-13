@@ -335,8 +335,10 @@ fn escape_mask(buf: &[u8]) -> Vec<bool> {
 }
 
 /// The longest suffix of `pending` that could still grow into a URL/path
-/// token (held back until the next write decides). Trailing escape bytes
-/// are skipped first; the run never crosses an escape boundary. Any
+/// token (held back until the next write decides). A trailing INCOMPLETE
+/// escape sequence is held back from its ESC first (bug round 2 #1 —
+/// see [`trailing_escape_incomplete`]); otherwise trailing escape bytes
+/// are skipped and the run never crosses an escape boundary. Any
 /// trailing run of token characters that starts with `h` (a possible
 /// `http(s)://` scheme) or with `/` at a token boundary (a possible
 /// absolute path) is held — it ends when a non-token byte arrives or at
@@ -351,6 +353,29 @@ fn holdback(pending: &[u8], mask: &[bool], last_before: Option<u8>) -> usize {
     while i > 0 && mask[i - 1] {
         i -= 1;
     }
+    // Bug round 2 #1: a trailing INCOMPLETE escape must not be released.
+    // crossterm's write_command_ansi forwards every fmt::Write fragment
+    // as a separate io write (its Adapter, command.rs), and `write!`
+    // with args emits one write_str per literal/arg fragment —
+    // MoveTo(22,1) arrives as 5 writes ("\x1b[", "22", ";", "1", "H"),
+    // every SGR ends with a bare "m". Releasing the fragments
+    // individually left last_byte the escape's last plain fragment
+    // ('H'/'m' — token chars), so a following '/'-token failed
+    // boundary_before and was neither held nor linked (the
+    // mask[cut-1]→None rule only fires when a WHOLE escape lands in
+    // one write — never via ratatui-crossterm). Held from its ESC, the
+    // sequence accumulates whole and the release lands on the masked
+    // tail → last_byte None as designed. The token run BEFORE the
+    // incomplete escape rides along: the escape terminates the run, and
+    // wrap() links a run only when its terminator is inside the
+    // released buffer.
+    if i < n && trailing_escape_incomplete(pending, i) {
+        let mut start = i;
+        while start > 0 && token_char(pending[start - 1]) && !mask[start - 1] {
+            start -= 1;
+        }
+        return n - start;
+    }
     // Walk back over token characters (never crossing an escape byte).
     let mut start = i;
     while start > 0 && token_char(pending[start - 1]) && !mask[start - 1] {
@@ -359,21 +384,67 @@ fn holdback(pending: &[u8], mask: &[bool], last_before: Option<u8>) -> usize {
     if start == i {
         return 0; // the trailing run is not token material — nothing to hold
     }
-    // The boundary context for a `/` run: the last non-escape byte before it.
-    let mut k = start;
-    while k > 0 && mask[k - 1] {
-        k -= 1;
-    }
-    let before = if k == 0 {
+    // The boundary context for a `/` run: the byte before it — an escape
+    // immediately before resets the context (a MoveTo/SGR jumps the
+    // cursor — the run starts fresh), not the pre-escape byte; with the
+    // run at the buffer start, the context is the last released byte.
+    let before = if start == 0 {
         last_before
+    } else if mask[start - 1] {
+        None
     } else {
-        Some(pending[k - 1])
+        Some(pending[start - 1])
     };
     let first = pending[start];
     if first == b'h' || (first == b'/' && boundary_before(before)) {
         return n - start;
     }
     0
+}
+
+/// Does `pending` end inside an INCOMPLETE escape sequence? `s` is the
+/// start of the trailing masked region (the caller skipped the trailing
+/// masked bytes, so `pending[s..]` is that region). escape_mask masks an
+/// unterminated sequence to the buffer end, so the region is incomplete
+/// exactly when its LAST sequence never reached a terminator. Adjacent
+/// escapes form one region; the last sequence starts at the last ESC in
+/// it that is not an ST terminator (ESC `\` inside OSC/DCS/APC/PM).
+fn trailing_escape_incomplete(pending: &[u8], s: usize) -> bool {
+    let n = pending.len();
+    let mut last = s;
+    for p in s..n {
+        if pending[p] == 0x1b && pending.get(p + 1) != Some(&b'\\') {
+            last = p;
+        }
+    }
+    // The termination rules mirror escape_mask.
+    match pending.get(last + 1) {
+        // CSI: terminated by a final byte (0x40..=0x7E); the scan
+        // starts at last+2 — from last+1 the '[' itself would match.
+        Some(b'[') => {
+            let mut j = last + 2;
+            while j < n && !(0x40..=0x7E).contains(&pending[j]) {
+                j += 1;
+            }
+            j >= n
+        }
+        // OSC/DCS/APC/PM: terminated by BEL or ST (ESC `\`).
+        Some(b']') | Some(b'P') | Some(b'X') | Some(b'^') | Some(b'_') => {
+            let mut j = last + 2;
+            while j < n {
+                if pending[j] == 0x07 || (pending[j] == 0x1b && pending.get(j + 1) == Some(&b'\\'))
+                {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        // ESC + one byte — always complete. (A lone trailing ESC is
+        // never masked, so `None` cannot be reached here.)
+        Some(_) => false,
+        None => false,
+    }
 }
 
 /// Wraps `http(s)://` URLs and absolute paths in the ratatui frame stream
@@ -479,7 +550,10 @@ impl<W: Write> Write for LinkWriter<W> {
         // held back, last_byte keeps the context they established. (The old
         // context came from the raw write buffer — after every MoveTo it
         // was 'H', a token char, so '/'-tokens were neither held nor
-        // linked.)
+        // linked.) Bug round 2 #1: this only works when the escape lands in
+        // ONE write — crossterm delivers it fragment-by-fragment, so a
+        // trailing INCOMPLETE escape is held back from its ESC (see
+        // `holdback`) and the fragments never reach the release path.
         if cut > 0 {
             self.last_byte = if mask[cut - 1] {
                 None
@@ -680,23 +754,56 @@ mod tests {
     fn link_writer_links_paths_in_the_frame_shape() {
         // Bug round 1 #4b: last_byte came from the raw write buffer —
         // after every MoveTo it was 'H' (a token char) → boundary_before
-        // failed → '/'-tokens were neither held nor linked. The context
-        // now comes from the released bytes: an escape tail → None.
+        // failed → '/'-tokens were neither held nor linked. Bug round 2
+        // #1: the round-1 fix (last_byte from the RELEASED bytes) only
+        // works when a WHOLE escape lands in one write — crossterm's
+        // write_command_ansi forwards every fmt fragment as a separate
+        // io write, so MoveTo arrives as "\x1b[", "22", ";", "1", "H"
+        // and every SGR ends with a bare "m": the fragments were released
+        // individually, last_byte became 'H'/'m', and transcript paths
+        // stayed unlinked. This test replays the REAL crossterm
+        // serialization through LinkWriter at exactly that granularity
+        // (every write_str fragment = one write — the Adapter in
+        // crossterm's command.rs), so it cannot pass on a granularity
+        // the app never produces.
+        struct Feeder<'a>(&'a mut LinkWriter<Vec<u8>>);
+        impl std::fmt::Write for Feeder<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0.write_all(s.as_bytes()).map_err(|_| std::fmt::Error)
+            }
+        }
+        use crossterm::cursor::MoveTo;
+        use crossterm::style::{Color, Print, SetForegroundColor};
+        use crossterm::Command as _;
+
         let mut w = LinkWriter::new(Vec::new(), true);
-        w.write_all(b"\x1b[2;13H").unwrap();
-        w.write_all(b"/home/u/f.rs").unwrap();
-        w.write_all(b"\x1b[3;1H").unwrap();
+        {
+            let mut f = Feeder(&mut w);
+            // The ratatui-crossterm frame shape: one MoveTo + one Print
+            // per cell, SGR escapes around the runs.
+            MoveTo(0, 21).write_ansi(&mut f).unwrap(); // "\x1b[22;1H" — 5 writes
+            SetForegroundColor(Color::Reset).write_ansi(&mut f).unwrap(); // ends with a bare "m" write
+            for c in "/etc/hosts".chars() {
+                Print(c).write_ansi(&mut f).unwrap(); // cell-by-cell
+            }
+            MoveTo(0, 22).write_ansi(&mut f).unwrap();
+            for c in "x /model stay".chars() {
+                Print(c).write_ansi(&mut f).unwrap();
+            }
+        }
         w.flush().unwrap();
         let out = String::from_utf8(w.inner).unwrap();
-        assert!(out.contains("file:///home/u/f.rs\x1b\\"), "{out:?}");
-        assert!(out.contains("\x1b[2;13H") && out.contains("\x1b[3;1H"));
-
+        assert!(
+            out.contains("\x1b]8;;file:///etc/hosts\x1b\\"),
+            "transcript path unlinked at the real crossterm granularity: {out:?}"
+        );
+        // The escapes pass through untouched.
+        assert!(
+            out.contains("\x1b[22;1H") && out.contains("\x1b[23;1H"),
+            "{out:?}"
+        );
         // Prose slashes still don't link: a single-segment "/model" has
         // no second '/' — the path shape requires one.
-        let mut w = LinkWriter::new(Vec::new(), true);
-        w.write_all(b"\x1b[1;1H/model stay").unwrap();
-        w.flush().unwrap();
-        let out = String::from_utf8(w.inner).unwrap();
         assert!(!out.contains("file:///model"), "{out:?}");
     }
 }

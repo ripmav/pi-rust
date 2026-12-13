@@ -16,6 +16,10 @@
 //! The harness decodes the escape stream into a character grid (the
 //! existing `tests/tui.rs` pattern — ratatui positions text with cursor
 //! jumps) AND keeps the raw bytes for the escape-sequence assertions.
+//!
+//! Linux-only: the story's acceptance criterion is a documented manual
+//! smoke on Windows/macOS (the PTY scenarios hang on the macOS runners),
+//! so the tests skip there — only the Linux run is the acceptance test.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -275,8 +279,20 @@ if reaped == 0:
         send(b"\x04")
     except OSError:
         pass
-    time.sleep(0.5)
-    _, status = os.waitpid(pid, 0)
+    # Bounded reap — a child that never exits (the macOS PTY runs hung
+    # here) must fail this test, not hang the CI job to its timeout.
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        reaped, status = os.waitpid(pid, os.WNOHANG)
+        if reaped:
+            break
+        time.sleep(0.1)
+    if not reaped:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+        _, status = os.waitpid(pid, 0)
 try:
     os.close(fd)
 except OSError:
@@ -342,8 +358,10 @@ fn write_png(path: &Path) {
 /// Scroll-wheel scrolling, selection + OSC 52 copy, OSC 8, truecolor.
 #[test]
 fn tui_advanced_mouse_osc52_osc8_truecolor() {
-    if cfg!(windows) {
-        eprintln!("skipping: PTY harness unavailable on Windows (WP-1008)");
+    // E5S10 AC4: PTY acceptance is Linux-only — Windows/macOS keep the
+    // documented manual smoke per the story.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipping: PTY acceptance is Linux-only (E5S10) — Windows/macOS run the documented manual smoke");
         return;
     }
     let (workdir, agent) = fresh("mouse");
@@ -362,8 +380,10 @@ fn tui_advanced_mouse_osc52_osc8_truecolor() {
 /// Tab file completion + the external-editor round-trip.
 #[test]
 fn tui_advanced_editor_and_completion() {
-    if cfg!(windows) {
-        eprintln!("skipping: PTY harness unavailable on Windows (WP-1008)");
+    // E5S10 AC4: PTY acceptance is Linux-only — Windows/macOS keep the
+    // documented manual smoke per the story.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipping: PTY acceptance is Linux-only (E5S10) — Windows/macOS run the documented manual smoke");
         return;
     }
     let (workdir, agent) = fresh("editor");
@@ -399,8 +419,10 @@ fn tui_advanced_editor_and_completion() {
 /// config (the re-bound app.exit proves it took effect).
 #[test]
 fn tui_advanced_settings_reload() {
-    if cfg!(windows) {
-        eprintln!("skipping: PTY harness unavailable on Windows (WP-1008)");
+    // E5S10 AC4: PTY acceptance is Linux-only — Windows/macOS keep the
+    // documented manual smoke per the story.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipping: PTY acceptance is Linux-only (E5S10) — Windows/macOS run the documented manual smoke");
         return;
     }
     let (workdir, agent) = fresh("settings");
@@ -418,8 +440,10 @@ fn tui_advanced_settings_reload() {
 /// The kitty image protocol: the transmission sequences on the stream.
 #[test]
 fn tui_advanced_image_kitty() {
-    if cfg!(windows) {
-        eprintln!("skipping: PTY harness unavailable on Windows (WP-1008)");
+    // E5S10 AC4: PTY acceptance is Linux-only — Windows/macOS keep the
+    // documented manual smoke per the story.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipping: PTY acceptance is Linux-only (E5S10) — Windows/macOS run the documented manual smoke");
         return;
     }
     let (workdir, agent) = fresh("imgkitty");
@@ -440,8 +464,10 @@ fn tui_advanced_image_kitty() {
 /// The iterm2 image protocol: the inline-file sequence on the stream.
 #[test]
 fn tui_advanced_image_iterm2() {
-    if cfg!(windows) {
-        eprintln!("skipping: PTY harness unavailable on Windows (WP-1008)");
+    // E5S10 AC4: PTY acceptance is Linux-only — Windows/macOS keep the
+    // documented manual smoke per the story.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipping: PTY acceptance is Linux-only (E5S10) — Windows/macOS run the documented manual smoke");
         return;
     }
     let (workdir, agent) = fresh("imgiterm");
@@ -463,8 +489,10 @@ fn tui_advanced_image_iterm2() {
 /// no crash.
 #[test]
 fn tui_advanced_image_fallback() {
-    if cfg!(windows) {
-        eprintln!("skipping: PTY harness unavailable on Windows (WP-1008)");
+    // E5S10 AC4: PTY acceptance is Linux-only — Windows/macOS keep the
+    // documented manual smoke per the story.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipping: PTY acceptance is Linux-only (E5S10) — Windows/macOS run the documented manual smoke");
         return;
     }
     let (workdir, agent) = fresh("imgnone");

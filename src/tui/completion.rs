@@ -68,7 +68,10 @@ fn expand_home(token: &str) -> String {
 /// starts with the token's last segment, sorted, directories carrying a
 /// trailing `/`. Dotfiles only match a dot-prefixed prefix. Every candidate
 /// carries the typed directory prefix ("src/tui/m" → "src/tui/mod.rs",
-/// "~/Do" → "~/Documents/"), so applying one completes the full path.
+/// "~/Do" → "~/Documents/"), so applying one completes the full path —
+/// except a token whose directory part is empty ("/" or "/x" lists the
+/// cwd): it carries no prefix, so it completes cwd-relative, not
+/// root-absolute.
 pub fn candidates(token: &str, cwd: &str) -> Vec<String> {
     let expanded = expand_home(token);
     let (dir_part, base) = match expanded.rfind('/') {
@@ -106,10 +109,18 @@ pub fn candidates(token: &str, cwd: &str) -> Vec<String> {
     out.sort();
     // The typed directory prefix rides along with every candidate —
     // apply() replaces the WHOLE token, so a basename-only candidate
-    // would drop the prefix ("cat src/tui/m" → "cat mod.rs").
-    let prefix = match token.rfind('/') {
-        Some(i) => &token[..=i],
-        None => "",
+    // would drop the prefix ("cat src/tui/m" → "cat mod.rs"). But a
+    // token whose dir_part is empty ("/" or "/x") lists the CWD via the
+    // fallback above — carrying the "/" prefix there completed
+    // root-absolute paths ("cat /" + Tab → "cat /apple.txt", bug round
+    // 2 #2), so the prefix rides only when a typed directory resolved.
+    let prefix = if dir_part.is_empty() {
+        ""
+    } else {
+        match token.rfind('/') {
+            Some(i) => &token[..=i],
+            None => "",
+        }
     };
     out.into_iter()
         .map(|(name, is_dir)| {
@@ -218,6 +229,26 @@ mod tests {
         // A bare token has no prefix to carry.
         std::fs::write(dir.join("beta.txt"), "").unwrap();
         assert_eq!(candidates("be", &cwd), vec!["beta.txt"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn candidates_bare_slash_completes_cwd_relative() {
+        // Bug round 2 #2: the prefix fix attached the token's "/" to
+        // every candidate — token "/" lists the cwd (empty dir_part
+        // fallback) but completed "/apple.txt" (absolute-from-root)
+        // instead of the cwd-relative "apple.txt".
+        let dir =
+            std::env::temp_dir().join(format!("pi-rust-completion-slash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("apple.txt"), "").unwrap();
+        std::fs::write(dir.join("beta.txt"), "").unwrap();
+        let cwd = dir.to_string_lossy();
+        assert_eq!(candidates("/", &cwd), vec!["apple.txt", "beta.txt", "sub/"]);
+        // A leading-slash token without a second separator shares the
+        // empty dir_part — same cwd-relative completion.
+        assert_eq!(candidates("/b", &cwd), vec!["beta.txt"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
