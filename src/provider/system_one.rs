@@ -6,13 +6,18 @@
 //! provider, the `vercel-ai-gateway` and the `opencode` gateways at their
 //! per-model base URLs.
 //!
-//! v0 driver contract (the core has no classifier question API — E5S11):
-//! the pi conversation is sent as the model's `state` (`{messages: [...]}`)
-//! and NO questions are asked, so the model evaluates the conversation and
-//! the turn carries its usage (and any answers the mock/API returns,
-//! rendered to text). The wire has no tool-call surface — a tool-call run
-//! is structurally impossible on this protocol; the mock e2e pins the
-//! request shape and the run-level behavior instead.
+//! Two call shapes share the wire:
+//! - the CHAT driver ([`SystemOneDriver`], E5S6 slice c): the pi conversation
+//!   is sent as the model's `state` (`{messages: [...]}`) and NO questions are
+//!   asked, so the model evaluates the conversation and the turn carries its
+//!   usage (and any answers the mock/API returns, rendered to text). The wire
+//!   has no tool-call surface — a tool-call run is structurally impossible on
+//!   this protocol; the mock e2e pins the request shape and the run-level
+//!   behavior instead.
+//! - the CLASSIFIER question API (E5S11, [`classify_post`]): the codemode
+//!   host (`src/codemode/execute.rs`) builds the upstream wire request
+//!   (`{state, questions}` with the bool → `noul` mapping) and POSTs it —
+//!   the `models.classify()` seam.
 use crate::model::{AssistantTurn, ModelDriver, StreamDelta, ToolCallSpec, Usage};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -89,7 +94,6 @@ impl SystemOneDriver {
         convo: &'a [Value],
         mut on_delta: Box<dyn FnMut(StreamDelta) + Send + 'a>,
     ) -> Result<AssistantTurn> {
-        let url = format!("{}/systemone", self.base_url.trim_end_matches('/'));
         // Upstream `SystemOneWireRequest`: state + questions (the bool →
         // `noul` mapping is part of wireRequest; v0 asks none).
         let body = json!({
@@ -97,27 +101,14 @@ impl SystemOneDriver {
             "state": {"messages": convo},
             "questions": {},
         });
-        let resp = super::send_with_retry_with(
-            || {
-                self.client
-                    .post(&url)
-                    .bearer_auth(&self.api_key)
-                    .json(&body)
-            },
+        let v = classify_post(
+            &self.client,
+            &self.base_url,
+            &self.api_key,
+            &body,
             &self.retry,
         )
-        .await
-        .map_err(|f| anyhow::anyhow!("{}", f.message("typesafe")))?;
-        let text_body = resp.text().await.context("system-one response body")?;
-        let v: Value = serde_json::from_str(&text_body)
-            .map_err(|e| anyhow::anyhow!("system-one response is not JSON: {e}"))?;
-        // A 2xx body carrying an `error` field is a provider failure:
-        // settle with a typed error, not an empty silent turn.
-        if let Some(e) = v.get("error") {
-            if !e.is_null() {
-                bail!("typesafe systemone error: {e}");
-            }
-        }
+        .await?;
         let answers = v.get("answers").cloned().unwrap_or(json!({}));
         let text = Self::answers_to_text(&answers);
         let mut usage = Usage::default();
@@ -145,6 +136,38 @@ impl SystemOneDriver {
             thinking_signature: None,
         })
     }
+}
+
+/// E5S11: POST one System One classification request — the full wire body
+/// (`{model, state, questions}`, the codemode host builds it; upstream
+/// `system-one-shared.ts` `wireRequest` + the typesafe transport payload
+/// `{model, ...request}`), bearer auth, the E5S13 retry policy. Returns the
+/// parsed `{answers, usage}` body. Typed errors: transport failures, a
+/// non-JSON body, and a 2xx body carrying an `error` field (a provider
+/// failure — never a silent empty result).
+pub async fn classify_post(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    body: &Value,
+    retry: &super::RetryPolicy,
+) -> Result<Value> {
+    let url = format!("{}/systemone", base_url.trim_end_matches('/'));
+    let resp =
+        super::send_with_retry_with(|| client.post(&url).bearer_auth(api_key).json(body), retry)
+            .await
+            .map_err(|f| anyhow::anyhow!("{}", f.message("typesafe")))?;
+    let text_body = resp.text().await.context("system-one response body")?;
+    let v: Value = serde_json::from_str(&text_body)
+        .map_err(|e| anyhow::anyhow!("system-one response is not JSON: {e}"))?;
+    // A 2xx body carrying an `error` field is a provider failure:
+    // settle with a typed error, not an empty silent turn.
+    if let Some(e) = v.get("error") {
+        if !e.is_null() {
+            bail!("typesafe systemone error: {e}");
+        }
+    }
+    Ok(v)
 }
 
 impl ModelDriver for SystemOneDriver {
@@ -279,5 +302,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(turn.usage.input, 1);
+    }
+
+    /// E5S11: `classify_post` — the codemode classifier seam on the same
+    /// wire: the host-built body (`{model, state, questions}`) rides
+    /// unchanged, the `{answers, usage}` body parses, bearer auth + the
+    /// /systemone path are pinned.
+    #[tokio::test]
+    async fn classify_post_sends_the_wire_request_and_parses_the_body() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let body = r#"{"answers":{"approved":{"type":"noul","noul":0.97}},"usage":{"input_tokens":20,"output_tokens":3}}"#;
+        let base = mock::start_mock(json_response(body), tx).await;
+        let request = json!({
+            "model": "jev-latest",
+            "state": {"message": "The change works, thanks."},
+            "questions": {"approved": {"type": "noul", "instructions": "Approve?", "criteria": {"true": "Approval", "false": "No approval"}}},
+        });
+        let v = classify_post(
+            &reqwest::Client::new(),
+            &base,
+            "e2e-key",
+            &request,
+            &crate::provider::RetryPolicy::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["answers"]["approved"]["noul"], json!(0.97));
+        assert_eq!(v["usage"]["input_tokens"], json!(20));
+        let rec = rx.recv().await.unwrap();
+        let first = rec.lines().next().unwrap_or_default().to_string();
+        assert!(first.contains("POST /systemone"), "{first}");
+        assert!(
+            rec.to_lowercase().contains("authorization: bearer e2e-key"),
+            "{rec}"
+        );
+        let sent: Value = serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        assert_eq!(sent, request);
+    }
+
+    /// E5S11: a 2xx body with an `error` field is a typed error on the
+    /// classifier seam too (never a silent empty result).
+    #[tokio::test]
+    async fn classify_post_error_field_is_typed() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(json_response(r#"{"error":"boom"}"#), tx).await;
+        let err = classify_post(
+            &reqwest::Client::new(),
+            &base,
+            "k",
+            &json!({"model": "m", "state": {}, "questions": {}}),
+            &crate::provider::RetryPolicy::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("systemone error"), "{err}");
+        assert!(err.contains("boom"), "{err}");
     }
 }

@@ -6,6 +6,7 @@ pub mod anthropic;
 pub mod bedrock;
 pub mod compat;
 pub mod google;
+pub mod images;
 pub mod llama;
 pub mod mistral;
 pub mod openai;

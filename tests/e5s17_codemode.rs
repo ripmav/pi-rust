@@ -11,7 +11,9 @@
 //!   core extension blocks it and the block surfaces as the upstream error in
 //!   the script;
 //! - `store()`/`load()` round-trip through `codemode-store` session entries;
-//! - `models.classify()`/`generateImages()` reject with the typed E5S11 error;
+//! - `models.classify()`/`generateImages()` validation rejects a bad model
+//!   argument with the upstream message shape (the live wires are the
+//!   E5S11 suite's);
 //! - the sidecar no longer registers the codemode built-in (source level).
 
 use serde_json::{json, Value};
@@ -529,25 +531,28 @@ fn e5s17_store_load_roundtrip_via_session_entries() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 4: models.classify()/generateImages() → the typed E5S11 error
+// E5S11 moved the classify/generateImages seams from the typed E5S11 error to
+// live calls (tests/e5s11_classifier_images.rs) — what stays here is the
+// validation gate: a bad model argument rejects with the upstream message
+// shape (never a provider call).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn e5s17_models_classify_and_generate_images_are_e5s11() {
+fn e5s17_models_classify_and_generate_images_validate_the_model_argument() {
     let tmp = tmp_dir("e5s11");
     let core_ext = packed_ext("hello", &tmp);
     let fake_node = mk_fake_node(&tmp);
     let code = r#"
         let c = "no-error";
-        try { await models.classify({}); } catch (e) { c = "classify-E5S11=" + /E5S11/.test(e.message); }
+        try { await models.classify({}); } catch (e) { c = "classify-reject=" + /expects a classifier model as its first argument/.test(e.message) + "," + /getAvailableOfType\("classifier"\)/.test(e.message); }
         let g = "no-error";
-        try { await models.generateImages({}); } catch (e) { g = "images-E5S11=" + /E5S11/.test(e.message); }
+        try { await models.generateImages({}); } catch (e) { g = "images-reject=" + /expects an image model as its first argument/.test(e.message) + "," + /getAvailableOfType\("image"\)/.test(e.message); }
         return c + " " + g;
     "#;
     let m = run_codemode(&tmp, &core_ext, &fake_node, code);
     let text = result_text(&m);
-    assert!(text.contains("classify-E5S11=true"), "{text}");
-    assert!(text.contains("images-E5S11=true"), "{text}");
+    assert!(text.contains("classify-reject=true,true"), "{text}");
+    assert!(text.contains("images-reject=true,true"), "{text}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -58,7 +58,7 @@ The store is for small state such as IDs, cursors, or summaries. One value may h
 
 ## Models
 
-`models` reaches the model catalog:
+`models` reaches the model catalog and the classifier/image models (E5S11):
 
 ```ts
 type ModelType = "chat" | "image" | "classifier";
@@ -82,10 +82,103 @@ declare const models: {
   getAvailableOfType(type: ModelType, provider?: string): Promise<ModelInfo[]>;
   /** One catalog entry, or undefined. */
   getModelOfType(type: ModelType, provider: string, id: string): Promise<ModelInfo | undefined>;
+  /** Answer `context.questions` about `context.state`; answers are in `result.answers` by question ID. */
+  classify(model: ModelInfo, context: ClassifierContext): Promise<ClassifierResult>;
+  /** Generate images from `context.input` text and image blocks; show `result.output` blocks with image(). Can take minutes. */
+  generateImages(model: ModelInfo, context: ImagesContext): Promise<ImagesResult>;
 };
 ```
 
-`models.classify()` and `models.generateImages()` reject with a typed error naming E5S11 — the classifier and image-generation runtimes are tracked as E5S11 and have no stub here. Until then, use the catalog methods to list what is available.
+`classify()` and `generateImages()` use only the `provider` and `id` of `model`, so `{ provider, id }` works as well — the model resolves from the catalog (the frozen snapshot merged with `models.json`/plugin extras); a script-supplied `baseUrl` never receives the credentials. They do not throw on provider errors: check `stopReason` and `errorMessage`. Their usage is returned in the result (`usage`); pi-rust v0 does not add it to the `codemode` tool result (upstream does — session-cost accounting is not ported).
+
+### Classify
+
+```ts
+interface ClassifierContext {
+  /** The data to classify. */
+  state: Record<string, unknown>;
+  /** Images judged together with `state`. Not available in pi-rust v0 (see Limits). */
+  images?: { type: "image"; data: string; mimeType: string }[];
+  /** Questions by ID. One call answers all of them. */
+  questions: Record<string, ClassifierQuestion>;
+}
+
+type ClassifierQuestion =
+  /** Pick one label. `criteria` maps each label to what it means. */
+  | { type: "choice"; instructions: string; criteria: Record<string, string> }
+  /** Score on an ordered scale. `criteria` describes each level, lowest first. */
+  | { type: "score"; instructions: string; criteria: string[] }
+  /** Yes or no. */
+  | { type: "bool"; instructions: string; criteria: { true: string; false: string } };
+
+interface ClassifierResult {
+  provider: string;
+  model: string;
+  /** Answers by question ID. */
+  answers: Record<string, ClassifierAnswer>;
+  usage?: { input: number; output: number; totalTokens: number; cost: { total: number } };
+  stopReason: "stop" | "error";
+  errorMessage?: string;
+}
+
+type ClassifierAnswer =
+  | { type: "choice"; choice: string; probabilities: Record<string, number>; confidence: number }
+  /** `score` is the expected level index, from 0 to `criteria.length - 1`. */
+  | { type: "score"; score: number; confidence: number }
+  /** Probability of `true`. */
+  | { type: "bool"; probability: number };
+```
+
+```js
+const jev = await models.getModelOfType("classifier", "typesafe", "jev-latest");
+const result = await models.classify(jev, {
+  state: { message: "The change works, thanks." },
+  questions: {
+    approved: {
+      type: "bool",
+      instructions: "Does the user approve of the result?",
+      criteria: { true: "Approval", false: "No approval" },
+    },
+  },
+});
+return result.answers;
+```
+
+The wire is the TypeSafe System One protocol (`POST {baseUrl}/systemone`, `{model, state, questions}` — public `bool` questions map to the wire-level `noul` type): the `typesafe` provider plus the `openrouter`, `vercel-ai-gateway`, `opencode` and `github-copilot` System One classifier models of the frozen catalog. The endpoint is the model's catalog `baseUrl`, overridable with the `{PROVIDER}_BASE_URL` env var (the same seam as the chat drivers); the credential resolves from `auth.json`/env like every provider.
+
+### Generate images
+
+```ts
+interface ImagesContext {
+  /** The prompt as text blocks, plus image blocks to edit or use as references. */
+  input: (TextBlock | ImageBlock)[];
+}
+
+interface ImagesResult {
+  provider: string;
+  model: string;
+  /** Generated images, and text blocks for models that also return text. */
+  output: (TextBlock | ImageBlock)[];
+  usage?: { input: number; output: number; totalTokens: number; cost: { total: number } };
+  stopReason: "stop" | "error";
+  errorMessage?: string;
+}
+
+type TextBlock = { type: "text"; text: string };
+/** `data` is base64. */
+type ImageBlock = { type: "image"; data: string; mimeType: string };
+```
+
+```js
+const painter = await models.getModelOfType("image", "openrouter", "google/gemini-2.5-flash-image");
+const result = await models.generateImages(painter, {
+  input: [{ type: "text", text: "A red fox in the snow, watercolor" }],
+});
+if (result.stopReason !== "stop") return result.errorMessage;
+for (const block of result.output) if (block.type === "image") image(block);
+```
+
+The wire is OpenRouter's image generation over chat completions (`POST {baseUrl}/chat/completions` with `stream: false` and the `modalities` from the model's output): the `openrouter` provider's image models (the frozen catalog's only image API). Generated images are not saved to disk by `generateImages()` itself — `image()` saves what the script shows.
 
 ## Limits
 
@@ -94,3 +187,7 @@ declare const models: {
 - There are no timers: a script that waits on a promise that can never settle (no tool call pending) fails once its `timeout_ms` trips (or hangs until the run is interrupted, when no deadline is set).
 - Scripts cannot start other `codemode` scripts (codemode is filtered from the callable set).
 - Each script runs on its own driver thread; there is no worker pool or cross-session worker limit (upstream's `PI_CODEMODE_MAX_WORKERS` has no pi-rust counterpart).
+- `models.classify()` covers the TypeSafe System One wire (`typesafe-system-one`): the `typesafe` provider plus the `openrouter`/`vercel-ai-gateway`/`opencode`/`github-copilot` System One classifiers of the frozen catalog. The catalog's other classifier APIs (`cloudflare-workers-ai-system-one`, `openai-decisions`) settle with an error result — no pi-rust driver yet. `openai/gpt-6-luna` is exposed as a chat model: the frozen catalog lists the id under two api groups and the registry's per-`provider/id` dedupe keeps the chat entry.
+- `models.classify()` image input (`context.images`) rejects with a typed error: the per-service image forms (`compat.imageInput` — TypeSafe `assets`, Clef data-URL lists, OpenRouter state parts) are not ported.
+- `models.classify()`/`generateImages()` calls run one at a time per script (upstream runs at most four at once); the call usage is returned in the result but is not added to the `codemode` tool result's session-cost accounting.
+- `getAvailableOfType()` lists the catalog entries of a type without checking provider credentials (the upstream credential check is not ported).
