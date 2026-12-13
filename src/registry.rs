@@ -259,7 +259,7 @@ mod tests {
     /// were 81/74; the frozen 2026-11-16 snapshot carries 74/72 classifier/
     /// image entries, and 6 ids ride two api groups — `openai/gpt-6-luna`
     /// (classifier + chat: the chat twin wins the merge, so the registry
-    /// exposes it as chat) and 4 `openrouter` ids (chat + image: the image
+    /// exposes it as chat) and 5 `openrouter` ids (chat + image: the image
     /// group is last, so they keep the image role).
     #[test]
     fn classifier_and_image_roles_match_the_snapshot() {

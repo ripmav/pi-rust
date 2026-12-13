@@ -505,8 +505,14 @@ fn describe_value(v: &Value) -> String {
         if obj.is_empty() {
             return "{}".into();
         }
-        let keys: Vec<&str> = obj.keys().take(6).map(|k| k.as_str()).collect();
-        return format!("{{ {} }}", keys.join(", "));
+        let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        let (shown, rest) = keys.split_at(keys.len().min(6));
+        // Upstream `describeValue`: past six keys the rest ride as ", ...".
+        return format!(
+            "{{ {}{} }}",
+            shown.join(", "),
+            if rest.is_empty() { "" } else { ", ..." }
+        );
     }
     if v.is_string() {
         "a string".into()
@@ -579,16 +585,28 @@ const CLASSIFIER_CONTEXT_SHAPE: &str = "{ state: { ... }, images?: [{ type: \"im
 /// The upstream `ImagesContext` shape (the validation error's hint).
 const IMAGES_CONTEXT_SHAPE: &str = "{ input: [{ type: \"text\", text: <prompt> }, ...optional { type: \"image\", data: <base64>, mimeType } references] }";
 
+/// Upstream `withArticle`: the "a"/"an" before a model type.
+fn with_article(word: &str) -> &'static str {
+    if matches!(
+        word.as_bytes().first(),
+        Some(b'a') | Some(b'e') | Some(b'i') | Some(b'o') | Some(b'u')
+    ) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
 /// Upstream `runModelCall` resolution: the script's model by `provider`+`id`
 /// only, typed to the expected role. `Err` is the reject message (a
 /// validation mistake — the script's argument, never a provider failure).
 fn resolve_model_call<'a>(
-    ctx: &'a Core,
+    registry: &'a crate::registry::ModelRegistry,
     args: &[Value],
     name: &str,
     mtype: &str,
 ) -> Result<&'a crate::registry::Model, String> {
-    let article = if mtype == "image" { "an" } else { "a" };
+    let article = with_article(mtype);
     let list_hint =
         format!("List the {mtype} models you can use with models.getAvailableOfType(\"{mtype}\").");
     let given = args.first();
@@ -600,20 +618,23 @@ fn resolve_model_call<'a>(
         _ => (None, None),
     };
     let (Some(provider), Some(id)) = (provider, id) else {
-        // undefined arrives as null: spread arguments cross the sandbox as a
-        // JSON array (upstream `runModelCall`).
+        // Upstream `describeValue`: a missing argument reads "undefined",
+        // an explicit null reads "null" (a spread `undefined` crosses the
+        // sandbox as a JSON array and arrives as null — upstream too).
         let undefined_hint = if given.is_none_or(|v| v.is_null()) {
             " models.getModelOfType() returns undefined for an unknown provider or id."
         } else {
             ""
         };
+        let described = match given {
+            None => "undefined".to_string(),
+            Some(v) => describe_value(v),
+        };
         return Err(format!(
-            "{name}() expects {article} {mtype} model as its first argument, got {}.{} {list_hint}",
-            describe_value(given.unwrap_or(&Value::Null)),
-            undefined_hint
+            "{name}() expects {article} {mtype} model as its first argument, got {described}.{undefined_hint} {list_hint}"
         ));
     };
-    let resolved = match ctx.registry().resolve(provider, id) {
+    let resolved = match registry.resolve(provider, id) {
         Some(m) => m,
         None => {
             return Err(format!(
@@ -623,8 +644,11 @@ fn resolve_model_call<'a>(
     };
     let actual = resolved.model_type.as_deref().unwrap_or("chat");
     if actual != mtype {
+        // Upstream `runModelCall`: the article rides on BOTH types.
         return Err(format!(
-            "\"{provider}/{id}\" is {actual} model, not {mtype} model. {list_hint}"
+            "\"{provider}/{id}\" is {} {actual} model, not {} {mtype} model. {list_hint}",
+            with_article(actual),
+            article
         ));
     }
     Ok(resolved)
@@ -804,7 +828,7 @@ fn parse_system_one_answers(
 /// `typesafe-system-one` transport). Validation mistakes reject; provider/
 /// wire failures settle as the error result.
 async fn classify_call(ctx: &Core, args: &[Value]) -> (bool, Option<String>) {
-    let model = match resolve_model_call(ctx, args, "models.classify", "classifier") {
+    let model = match resolve_model_call(ctx.registry(), args, "models.classify", "classifier") {
         Ok(m) => m,
         Err(e) => return (false, Some(e)),
     };
@@ -984,9 +1008,14 @@ fn check_classifier_context(context: Option<&Value>) -> Result<&Value, String> {
                 }
             }
             _ => {
+                // Upstream `JSON.stringify(type)`: a missing type reads
+                // "undefined" (the JS undefined interpolates as such).
+                let got = question
+                    .get("type")
+                    .map(json_value_text)
+                    .unwrap_or_else(|| "undefined".into());
                 return Err(fail(format!(
-                    "{at}.type must be \"choice\", \"score\", or \"bool\", got {}",
-                    json_value_text(question.get("type").unwrap_or(&Value::Null))
+                    "{at}.type must be \"choice\", \"score\", or \"bool\", got {got}"
                 )));
             }
         }
@@ -1010,24 +1039,33 @@ fn check_images_context(context: Option<&Value>) -> Result<&Value, String> {
         )));
     };
     let input = context.get("input").and_then(Value::as_array);
-    let input_ok = input.is_some_and(|input| {
-        !input.is_empty()
-            && input
-                .iter()
-                .all(|block| match block.get("type").and_then(Value::as_str) {
-                    Some("text") => block.get("text").is_some_and(Value::is_string),
-                    Some("image") => {
-                        block.get("data").is_some_and(Value::is_string)
-                            && block.get("mimeType").is_some_and(Value::is_string)
-                    }
-                    _ => false,
-                })
-    });
-    if !input_ok {
+    // Upstream: the generic message only for the missing/empty/non-array
+    // case (a missing input reads "undefined" — `describeValue(undefined)`);
+    // a bad block is named per index (`context.input[1] must be ...`).
+    let Some(input) = input.filter(|input| !input.is_empty()) else {
         return Err(fail(format!(
             "context.input must be a non-empty array of blocks, got {}",
-            describe_value(context.get("input").unwrap_or(&Value::Null))
+            context
+                .get("input")
+                .map(describe_value)
+                .unwrap_or_else(|| "undefined".into())
         )));
+    };
+    for (index, block) in input.iter().enumerate() {
+        let ok = match block.get("type").and_then(Value::as_str) {
+            Some("text") => block.get("text").is_some_and(Value::is_string),
+            Some("image") => {
+                block.get("data").is_some_and(Value::is_string)
+                    && block.get("mimeType").is_some_and(Value::is_string)
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(fail(format!(
+                "context.input[{index}] must be a text or image block, got {}",
+                describe_value(block)
+            )));
+        }
     }
     Ok(context)
 }
@@ -1037,7 +1075,7 @@ fn check_images_context(context: Option<&Value>) -> Result<&Value, String> {
 /// `openrouter-images` API). The script receives the result's `output` blocks
 /// (text + base64 image); show them with `image()`.
 async fn images_call(ctx: &Core, args: &[Value]) -> (bool, Option<String>) {
-    let model = match resolve_model_call(ctx, args, "models.generateImages", "image") {
+    let model = match resolve_model_call(ctx.registry(), args, "models.generateImages", "image") {
         Ok(m) => m,
         Err(e) => return (false, Some(e)),
     };
@@ -2046,6 +2084,18 @@ mod tests {
             e.contains("must be \"choice\", \"score\", or \"bool\""),
             "{e}"
         );
+        // Bug round 1: a question missing `type` reads "undefined" (upstream
+        // `JSON.stringify(undefined)`), not "null".
+        let mut no_type = ok.clone();
+        no_type["questions"]["approved"]
+            .as_object_mut()
+            .unwrap()
+            .remove("type");
+        let e = check_classifier_context(Some(&no_type)).unwrap_err();
+        assert!(
+            e.contains(".type must be \"choice\", \"score\", or \"bool\", got undefined"),
+            "{e}"
+        );
         // A malformed image block.
         let mut bad_img = ok.clone();
         bad_img["images"] = json!([{"type": "image", "data": "x"}]);
@@ -2072,21 +2122,96 @@ mod tests {
         let empty = json!({"input": []});
         let e = check_images_context(Some(&empty)).unwrap_err();
         assert!(
-            e.contains("context.input must be a non-empty array of blocks"),
+            e.contains("context.input must be a non-empty array of blocks, got an empty array"),
             "{e}"
         );
-        // The `{ prompt }` mistake upstream names.
+        // The `{ prompt }` mistake upstream names — a missing input reads
+        // "undefined" (upstream `describeValue(undefined)`), not "null".
         let prompt = json!({"prompt": "a fox"});
         let e = check_images_context(Some(&prompt)).unwrap_err();
         assert!(
-            e.contains("context.input must be a non-empty array of blocks"),
+            e.contains("context.input must be a non-empty array of blocks, got undefined"),
             "{e}"
         );
+        // Bug round 1: a bad block is named per index (upstream
+        // `context.input[1] must be a text or image block`), never hidden
+        // in the generic array message.
         let bad_block = json!({"input": [{"type": "video", "src": "x"}]});
         let e = check_images_context(Some(&bad_block)).unwrap_err();
         assert!(
-            e.contains("context.input must be a non-empty array of blocks"),
+            e.contains("context.input[0] must be a text or image block"),
             "{e}"
         );
+        let mixed = json!({"input": [
+            {"type": "text", "text": "a fox"},
+            {"type": "video", "src": "x"},
+        ]});
+        let e = check_images_context(Some(&mixed)).unwrap_err();
+        assert!(
+            e.contains("context.input[1] must be a text or image block"),
+            "{e}"
+        );
+    }
+
+    /// E5S11 bug round 1 — the wrong-role reject carries the upstream
+    /// article on BOTH types (upstream `runModelCall`'s `withArticle`), and
+    /// the first-argument message distinguishes the missing argument
+    /// ("undefined") from an explicit null ("null", what a spread
+    /// `undefined` collapses to).
+    #[test]
+    fn resolve_model_call_message_shapes() {
+        let registry = crate::registry::ModelRegistry::bundled();
+        // gpt-6-luna resolves as chat in the frozen catalog (its classifier
+        // entry is shadowed by the chat twin in the dedupe).
+        let e = resolve_model_call(
+            registry,
+            &[json!({"provider": "openai", "id": "gpt-6-luna"})],
+            "models.classify",
+            "classifier",
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("\"openai/gpt-6-luna\" is a chat model, not a classifier model."),
+            "{e}"
+        );
+        // The image type takes "an" on both sides.
+        let e = resolve_model_call(
+            registry,
+            &[json!({"provider": "openrouter", "id": "google/gemini-2.5-flash-image"})],
+            "models.classify",
+            "classifier",
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("\"openrouter/google/gemini-2.5-flash-image\" is an image model, not a classifier model."),
+            "{e}"
+        );
+        // Missing argument → "undefined" + the getModelOfType hint; an
+        // explicit null → "null" (same hint — upstream checks both).
+        let e = resolve_model_call(registry, &[], "models.classify", "classifier").unwrap_err();
+        assert!(
+            e.contains("models.classify() expects a classifier model as its first argument, got undefined."),
+            "{e}"
+        );
+        assert!(
+            e.contains("models.getModelOfType() returns undefined for an unknown provider or id."),
+            "{e}"
+        );
+        let e = resolve_model_call(registry, &[Value::Null], "models.classify", "classifier")
+            .unwrap_err();
+        assert!(
+            e.contains("first argument, got null. models.getModelOfType() returns undefined"),
+            "{e}"
+        );
+    }
+
+    /// E5S11 bug round 1 — `describe_value` carries the upstream
+    /// `describeValue` ", ..." marker past six object keys.
+    #[test]
+    fn describe_value_truncates_past_six_keys() {
+        let six = json!({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6});
+        assert_eq!(describe_value(&six), "{ a, b, c, d, e, f }");
+        let seven = json!({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7});
+        assert_eq!(describe_value(&seven), "{ a, b, c, d, e, f, ... }");
     }
 }

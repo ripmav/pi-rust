@@ -26,7 +26,7 @@ suite (`docs/tests/e5s17_codemode.md` T-09/T-31/T-32).
   credential) and a local mock proxy; the `{PROVIDER}_BASE_URL` override is
   the same e2e seam the chat drivers' tests use (`tests/rpc.rs`).
 - The catalog dedupe fact behind T-04/T-07: 6 model ids ride two api groups
-  in the frozen snapshot (`openai/gpt-6-luna` classifier+chat, 4 openrouter
+  in the frozen snapshot (`openai/gpt-6-luna` classifier+chat, 5 openrouter
   ids chat+image). The registry keeps ONE entry per `provider/id` (build.rs,
   last group wins) — so the classifier count is 73, not the file-level 74,
   and `gpt-6-luna` is a chat model in pi-rust (documented in docs/codemode.md
