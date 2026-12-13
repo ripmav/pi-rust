@@ -239,6 +239,11 @@ pub struct Core {
     /// keepRecentTokens) — consumed by `compaction_settings` (a scenario
     /// `compact` override still wins over it).
     pub compaction_settings: Option<crate::config::CompactionSettings>,
+    /// E5S13 bug round 1: the resolved retry + cache-warming wire state
+    /// (the MERGED settings — agent dir + trusted project — via
+    /// `provider::wire_policy`), resolved once at startup and carried into
+    /// every driver build (startup + the runtime model swaps).
+    pub wire_policy: crate::provider::WirePolicy,
     /// E5S21: the settings `shellPath` (already `~`-expanded) for the bash
     /// tool.
     pub shell_path: Option<String>,
@@ -681,7 +686,13 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
         }
     };
     if let Some(owner) = ctx.models_json.owner(provider, model_id) {
-        match crate::models_json::build_driver(owner, model_id, &ctx.agent_dir, None) {
+        match crate::models_json::build_driver(
+            owner,
+            model_id,
+            &ctx.agent_dir,
+            None,
+            &ctx.wire_policy,
+        ) {
             Ok(drv) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
@@ -691,7 +702,12 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
             Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
         }
     } else if provider == crate::oauth::KIMI_CODING {
-        match crate::provider::build_provider(provider, Some(model_id), &ctx.agent_dir) {
+        match crate::provider::build_provider(
+            provider,
+            Some(model_id),
+            &ctx.agent_dir,
+            &ctx.wire_policy,
+        ) {
             Ok(Some(drv)) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
@@ -726,7 +742,12 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
     } else if ctx.registry().resolve(provider, model_id).is_none() {
         Err(format!("unknown model {provider}/{model_id}"))
     } else {
-        match crate::provider::build_provider(provider, Some(model_id), &ctx.agent_dir) {
+        match crate::provider::build_provider(
+            provider,
+            Some(model_id),
+            &ctx.agent_dir,
+            &ctx.wire_policy,
+        ) {
             Ok(Some(drv)) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
@@ -4986,6 +5007,7 @@ pub(crate) mod wp1216_session_reset_tests {
             tools_sync_tx,
             compact_override: None,
             compaction_settings: None,
+            wire_policy: (crate::provider::RetryPolicy::default(), true),
             shell_path: None,
             codemode_settings: None,
             active_tools: Mutex::new(None),

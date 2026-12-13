@@ -794,6 +794,11 @@ exhaustion (`insufficient_quota`, "quota exceeded", …) fails fast.
 `retry.provider.timeoutMs` and `retry.provider.maxRetries` parse but are
 not wired in v0 (the core drivers have no provider-SDK retry layer and no
 idle timeout).
+Both `retry` and `cacheWarming` resolve once at startup from the MERGED
+settings — the agent-dir `settings.json` plus the trusted project's
+`<cwd>/.pi/settings.json` (the WP-1103 merge, project values win per
+field) — and ride every driver build, startup and runtime model swaps
+alike.
 
 **`cacheWarming` (settings.json) + `promptCache` (models.json):**
 `cacheWarming` (`off`/`streaming`/`idle`, default `idle`) — `off` strips

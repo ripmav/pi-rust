@@ -191,6 +191,11 @@ pub fn openai_thinking_fields(
     if !meta.reasoning {
         return None;
     }
+    // E5S13 bug round 1: "off" rides the driver slot as `Some("off")` on
+    // every path (`--thinking off`, `defaultThinkingLevel`, RPC/TUI set +
+    // cycle) — treat it as `None` so the off wire shape (the `None` arms
+    // below) goes out, never an enabled/adaptive thinking field.
+    let level = level.filter(|l| *l != "off");
     let effort_ok = compat.supports_reasoning_effort.unwrap_or(true);
     // The mapped effort string for the level (map wins, else identity).
     let mapped_effort = |l: &str| meta.level(l).unwrap_or_else(|| l.to_string());
@@ -610,37 +615,33 @@ pub fn is_builtin_provider(name: &str) -> bool {
         || not_supported_v0(name).is_some()
 }
 
-/// E5S13: the retry + cache-warming wire state for the provider build, read
-/// straight from `settings.json` (the unknown-key diagnostic lives in
-/// `crate::config::load` — reading the two keys here keeps the build from
-/// re-emitting it on every model swap). Missing/malformed file = the
-/// upstream defaults (retry on, caching on).
-pub(crate) fn wire_settings(agent_dir: &std::path::Path) -> (RetryPolicy, bool) {
-    let default_policy = RetryPolicy::default();
-    let Ok(raw) = std::fs::read_to_string(agent_dir.join("settings.json")) else {
-        return (default_policy, true);
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-        return (default_policy, true);
-    };
-    let retry = doc
-        .get("retry")
-        .and_then(|v| serde_json::from_value::<crate::config::RetrySettings>(v.clone()).ok())
-        .map(|s| RetryPolicy::from_settings(&s))
-        .unwrap_or(default_policy);
-    let cache_warming = doc
-        .get("cacheWarming")
-        .and_then(Value::as_str)
-        .unwrap_or("idle");
-    (retry, cache_warming != "off")
+/// E5S13: the retry + cache-warming wire state for the provider builds —
+/// `(retry policy, cache active)`.
+pub type WirePolicy = (RetryPolicy, bool);
+
+/// E5S13 bug round 1: resolve the wire state ONCE from the MERGED settings
+/// (agent-dir `settings.json` + the trusted project `.pi/settings.json`
+/// merge — WP-1103) and carry it into every driver build (startup +
+/// runtime model swaps). Reading the agent-dir file directly at build time
+/// (the old `wire_settings`) silently ignored the project-level values the
+/// merge produces. Absent `retry`/`cacheWarming` = the upstream defaults
+/// (retry on, caching on).
+pub(crate) fn wire_policy(cfg: &crate::config::AgentConfig) -> WirePolicy {
+    let retry = cfg
+        .retry
+        .as_ref()
+        .map(RetryPolicy::from_settings)
+        .unwrap_or_default();
+    (retry, cfg.cache_warming.as_deref() != Some("off"))
 }
 
 pub fn build_provider(
     name: &str,
     model: Option<&str>,
     agent_dir: &std::path::Path,
+    wire: &WirePolicy,
 ) -> Result<Option<ProviderDriver>> {
-    build_provider_keyed(name, model, agent_dir, None)
+    build_provider_keyed(name, model, agent_dir, None, wire)
 }
 
 /// Runs a future on a dedicated worker thread with a current-thread runtime
@@ -674,6 +675,7 @@ pub fn build_provider_keyed(
     model: Option<&str>,
     agent_dir: &std::path::Path,
     api_key_override: Option<&str>,
+    wire: &WirePolicy,
 ) -> Result<Option<ProviderDriver>> {
     // E5S12: the key seam behind `--api-key` (see `build_provider_keyed`).
     let key_for = |provider: &str| -> Result<String> {
@@ -682,9 +684,10 @@ pub fn build_provider_keyed(
             None => crate::auth::resolve_api_key(provider, agent_dir),
         }
     };
-    // E5S13: the wire state from settings (retry policy + cache state); the
-    // compat surface resolves per model (catalog + models.json).
-    let (retry, cache_active) = wire_settings(agent_dir);
+    // E5S13: the wire state from the merged settings (resolved once at
+    // startup — `wire_policy`); the compat surface resolves per model
+    // (catalog + models.json).
+    let (retry, cache_active) = wire.clone();
     let cache_long = std::env::var("PI_CACHE_RETENTION")
         .map(|v| v == "long")
         .unwrap_or(false);
@@ -893,7 +896,7 @@ pub fn build_provider_keyed(
 					.with_cache(cache_active, cache_long),
 			))))
 		}
-		p if is_gateway_provider(p) => build_gateway_provider(p, model, agent_dir, api_key_override),
+		p if is_gateway_provider(p) => build_gateway_provider(p, model, agent_dir, api_key_override, wire),
 		"openai-codex" => {
 			// E5S6 slice c: the codex-backend (openai-codex-responses shape
 			// against chatgpt.com/backend-api). Auth seam: the stored
@@ -1245,6 +1248,12 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// E5S13 bug round 1: the default wire state for the build tests (the
+    /// temp agent dirs carry no settings.json).
+    fn wire() -> super::WirePolicy {
+        (super::RetryPolicy::default(), true)
+    }
+
     /// HTTP mock: serves queued (status, retry-after, body) per request and
     /// counts the requests. One request per connection (the test clients do
     /// not pool).
@@ -1526,29 +1535,49 @@ mod tests {
         .unwrap();
         // workers-ai: account required.
         std::env::remove_var("CLOUDFLARE_ACCOUNT_ID");
-        let err = build_provider("cloudflare-workers-ai", Some("@cf/llama"), &agent_dir)
-            .unwrap_err()
-            .to_string();
+        let err = build_provider(
+            "cloudflare-workers-ai",
+            Some("@cf/llama"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("CLOUDFLARE_ACCOUNT_ID"), "{err}");
         // gateway: account AND gateway id required.
         std::env::set_var("CLOUDFLARE_ACCOUNT_ID", "acct1");
         std::env::remove_var("CLOUDFLARE_GATEWAY_ID");
-        let err = build_provider("cloudflare-ai-gateway", Some("openai/gpt-4o"), &agent_dir)
-            .unwrap_err()
-            .to_string();
+        let err = build_provider(
+            "cloudflare-ai-gateway",
+            Some("openai/gpt-4o"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("CLOUDFLARE_GATEWAY_ID"), "{err}");
         std::env::set_var("CLOUDFLARE_GATEWAY_ID", "gw1");
         // both build (driver internals verified by mock tests).
-        match build_provider("cloudflare-workers-ai", Some("@cf/llama"), &agent_dir)
-            .unwrap()
-            .unwrap()
+        match build_provider(
+            "cloudflare-workers-ai",
+            Some("@cf/llama"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap()
+        .unwrap()
         {
             ProviderDriver::OpenAi(_) => {}
             _ => panic!("expected OpenAi (workers-ai)"),
         }
-        match build_provider("cloudflare-ai-gateway", Some("openai/gpt-4o"), &agent_dir)
-            .unwrap()
-            .unwrap()
+        match build_provider(
+            "cloudflare-ai-gateway",
+            Some("openai/gpt-4o"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap()
+        .unwrap()
         {
             ProviderDriver::OpenAi(_) => {}
             _ => panic!("expected OpenAi (gateway)"),
@@ -1571,7 +1600,7 @@ mod tests {
         .unwrap();
         // google: env base override + auth.json key.
         std::env::set_var("GOOGLE_BASE_URL", "http://127.0.0.1:1");
-        match build_provider("google", Some("gemini-2.0-flash"), &agent_dir)
+        match build_provider("google", Some("gemini-2.0-flash"), &agent_dir, &wire())
             .unwrap()
             .unwrap()
         {
@@ -1581,16 +1610,26 @@ mod tests {
         // vertex: project/location env required (typed error without them).
         std::env::remove_var("GOOGLE_CLOUD_PROJECT");
         std::env::remove_var("GOOGLE_CLOUD_LOCATION");
-        let err = build_provider("google-vertex", Some("gemini-2.0-flash-001"), &agent_dir)
-            .unwrap_err()
-            .to_string();
+        let err = build_provider(
+            "google-vertex",
+            Some("gemini-2.0-flash-001"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("GOOGLE_CLOUD_PROJECT"), "{err}");
         std::env::set_var("GOOGLE_CLOUD_PROJECT", "proj-x");
         std::env::set_var("GOOGLE_CLOUD_LOCATION", "us-central1");
         std::env::remove_var("GOOGLE_VERTEX_BASE_URL");
-        match build_provider("google-vertex", Some("gemini-2.0-flash-001"), &agent_dir)
-            .unwrap()
-            .unwrap()
+        match build_provider(
+            "google-vertex",
+            Some("gemini-2.0-flash-001"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap()
+        .unwrap()
         {
             ProviderDriver::Google(_) => {}
             _ => panic!("expected Google (vertex)"),
@@ -1610,21 +1649,21 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::env::remove_var("OPENAI_API_KEY");
         std::env::remove_var("ANTHROPIC_API_KEY");
-        let err = build_provider("openai", Some("m"), &agent_dir)
+        let err = build_provider("openai", Some("m"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(err.contains("OPENAI_API_KEY"), "{err}");
-        let err = build_provider("anthropic", Some("m"), &agent_dir)
+        let err = build_provider("anthropic", Some("m"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
-        let err = build_provider("openai", None, &agent_dir)
+        let err = build_provider("openai", None, &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(err.contains("--model"), "{err}");
-        assert!(build_provider("bogus", Some("m"), &agent_dir).is_err());
+        assert!(build_provider("bogus", Some("m"), &agent_dir, &wire()).is_err());
         std::env::set_var("OPENAI_API_KEY", "test-key");
-        match build_provider("openai", Some("m"), &agent_dir)
+        match build_provider("openai", Some("m"), &agent_dir, &wire())
             .unwrap()
             .unwrap()
         {
@@ -1632,7 +1671,7 @@ mod tests {
             _ => panic!("expected OpenAi"),
         }
         std::env::set_var("ANTHROPIC_API_KEY", "test-key");
-        match build_provider("anthropic", Some("m"), &agent_dir)
+        match build_provider("anthropic", Some("m"), &agent_dir, &wire())
             .unwrap()
             .unwrap()
         {
@@ -1837,6 +1876,7 @@ fn build_gateway_provider(
     model: Option<&str>,
     agent_dir: &std::path::Path,
     api_key_override: Option<&str>,
+    wire: &WirePolicy,
 ) -> Result<Option<ProviderDriver>> {
     // E5S12: the `--api-key` seam (same rule as `build_provider_keyed`).
     let key_for = |provider: &str| -> Result<String> {
@@ -1858,8 +1898,9 @@ fn build_gateway_provider(
     let base = std::env::var(env_name).unwrap_or_else(|_| gateway_base(provider, entry));
     let meta = ThinkingMeta::for_model(provider, model);
     let model = model.to_string();
-    // E5S13: the wire state from settings + the resolved compat surface.
-    let (retry, cache_active) = wire_settings(agent_dir);
+    // E5S13: the wire state from the merged settings + the resolved compat
+    // surface.
+    let (retry, cache_active) = wire.clone();
     let cache_long = std::env::var("PI_CACHE_RETENTION")
         .map(|v| v == "long")
         .unwrap_or(false);
@@ -1927,6 +1968,11 @@ mod family_tests {
     use crate::provider::anthropic::AnthropicDriver;
     use crate::provider::google::GoogleDriver;
     use crate::provider::openai::OpenAiDriver;
+
+    /// E5S13 bug round 1: the default wire state for the build tests.
+    fn wire() -> super::WirePolicy {
+        (super::RetryPolicy::default(), true)
+    }
 
     #[test]
     fn compat_table_matches_upstream_defaults() {
@@ -2033,7 +2079,7 @@ mod family_tests {
         .unwrap();
         for m in cat["mistral-conversations"].as_object().unwrap().values() {
             let id = m["id"].as_str().unwrap();
-            let d = match build_provider("mistral", Some(id), &agent_dir)
+            let d = match build_provider("mistral", Some(id), &agent_dir, &wire())
                 .unwrap_or_else(|e| panic!("mistral/{id}: {e}"))
             {
                 Some(ProviderDriver::Mistral(d)) => d,
@@ -2052,7 +2098,7 @@ mod family_tests {
         .unwrap();
         for m in cat["typesafe-system-one"].as_object().unwrap().values() {
             let id = m["id"].as_str().unwrap();
-            let d = match build_provider("typesafe", Some(id), &agent_dir)
+            let d = match build_provider("typesafe", Some(id), &agent_dir, &wire())
                 .unwrap_or_else(|e| panic!("typesafe/{id}: {e}"))
             {
                 Some(ProviderDriver::SystemOne(d)) => d,
@@ -2069,7 +2115,7 @@ mod family_tests {
         // typed rejection naming the missing credential. (Env-var seam:
         // auth.json shadows env, so no auth.json entry for the provider.)
         std::env::set_var("OPENAI_API_KEY", "sk-not-a-chatgpt-token");
-        let err = build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir)
+        let err = build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(err.contains("chatgpt_account_id"), "{err}");
@@ -2081,7 +2127,7 @@ mod family_tests {
             b64url(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-e5s6c"}}"#);
         let token = format!("{}.{}.sig", b64url(b"{}"), payload);
         std::env::set_var("OPENAI_API_KEY", &token);
-        let d = match build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir)
+        let d = match build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir, &wire())
             .unwrap_or_else(|e| panic!("openai-codex: {e}"))
         {
             Some(ProviderDriver::Responses(d)) => d,
@@ -2118,7 +2164,7 @@ mod family_tests {
             )
             .unwrap();
             std::env::set_var(env_name.as_str(), &base);
-            let drv = build_provider(p, Some("any-model"), &agent_dir)
+            let drv = build_provider(p, Some("any-model"), &agent_dir, &wire())
                 .unwrap_or_else(|e| panic!("{p}: {e}"))
                 .expect("driver built");
             let turn = drv
@@ -2193,7 +2239,7 @@ mod family_tests {
                 serde_json::json!({p: {"type": "api_key", "key": format!("key-{p}")}}).to_string(),
             )
             .unwrap();
-            let drv = build_provider(p, Some(model), &agent_dir)
+            let drv = build_provider(p, Some(model), &agent_dir, &wire())
                 .unwrap_or_else(|e| panic!("{p}: {e}"))
                 .expect("{p}: driver built");
             let ProviderDriver::OpenAi(d) = drv else {
@@ -2225,7 +2271,7 @@ mod family_tests {
         let agent_dir =
             std::env::temp_dir().join(format!("pi-rust-e5s6a-key-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&agent_dir).unwrap();
-        let err = build_provider("moonshotai", Some("kimi-k2.6"), &agent_dir)
+        let err = build_provider("moonshotai", Some("kimi-k2.6"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(
@@ -2274,7 +2320,7 @@ mod family_tests {
                     let expect_base = m["baseUrl"].as_str().unwrap_or("");
                     match api.as_str() {
                         "openai-completions" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::OpenAi(d)) => d,
@@ -2283,7 +2329,7 @@ mod family_tests {
                             assert_eq!(d.base_url(), expect_base, "{p}/{id}");
                         }
                         "anthropic-messages" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::Anthropic(d)) => d,
@@ -2292,7 +2338,7 @@ mod family_tests {
                             assert_eq!(d.base_url(), expect_base, "{p}/{id}");
                         }
                         "google-generative-ai" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::Google(d)) => d,
@@ -2303,7 +2349,7 @@ mod family_tests {
                         // E5S6 slice c: the OpenAI Responses wire (the
                         // slice-b typed remainders of opencode/opencode-go).
                         "openai-responses" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::Responses(d)) => d,
@@ -2315,7 +2361,7 @@ mod family_tests {
                         // wire (typesafe provider + the gateway classifier
                         // models).
                         "typesafe-system-one" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::SystemOne(d)) => d,
@@ -2327,7 +2373,7 @@ mod family_tests {
                         // value — no catalog model of the 43-set reaches
                         // it after slice c (kept for the contract).
                         _ => {
-                            let err = build_provider(p, Some(id), &agent_dir)
+                            let err = build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_err()
                                 .to_string();
                             assert!(err.contains(api), "{p}/{id}: names the wire: {err}");
@@ -2370,7 +2416,7 @@ mod family_tests {
             for m in models.as_object().unwrap().values() {
                 let id = m["id"].as_str().unwrap();
                 assert_eq!(m["api"], "anthropic-messages", "{p}/{id}");
-                let drv = build_provider(p, Some(id), &agent_dir)
+                let drv = build_provider(p, Some(id), &agent_dir, &wire())
                     .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                     .expect("driver built");
                 let d = match drv {
@@ -2396,7 +2442,7 @@ mod family_tests {
             std::env::temp_dir().join(format!("pi-rust-e5s6b-key-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::env::remove_var("MINIMAX_API_KEY");
-        let err = build_provider("minimax", Some("MiniMax-M2.7"), &agent_dir)
+        let err = build_provider("minimax", Some("MiniMax-M2.7"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(
@@ -2450,6 +2496,47 @@ mod family_tests {
         let m3 = meta(false, Some(tlm), None);
         assert!(openai_thinking_fields(&m3, Some("high"), &Compat::default()).is_none());
         assert!(openai_thinking_fields(&m3, None, &Compat::default()).is_none());
+    }
+
+    /// E5S13 bug round 1: `Some("off")` — the level every "off" path puts
+    /// on the driver slot (`--thinking off`, `defaultThinkingLevel`, RPC/TUI
+    /// set + cycle) — must produce the OFF wire shape for every
+    /// `thinkingFormat` branch: identical to `None`, never an
+    /// enabled/adaptive thinking field.
+    #[test]
+    fn e5s13_bug_round1_off_level_is_off_for_every_format() {
+        let m = meta(true, Some(json!({"off": "none", "high": "high"})), None);
+        for fmt in [
+            "openai",
+            "openrouter",
+            "deepseek",
+            "together",
+            "baseten",
+            "zai",
+            "qwen",
+            "chat-template",
+            "qwen-chat-template",
+            "string-thinking",
+            "ant-ling",
+        ] {
+            let compat: Compat = serde_json::from_value(json!({"thinkingFormat": fmt})).unwrap();
+            let off = openai_thinking_fields(&m, Some("off"), &compat);
+            let none = openai_thinking_fields(&m, None, &compat);
+            assert_eq!(off, none, "format {fmt}: Some(\"off\") must equal None");
+        }
+        // The zai shape the review reproduced: disabled, no effort field.
+        let compat: Compat = serde_json::from_value(json!({"thinkingFormat": "zai"})).unwrap();
+        let f = openai_thinking_fields(&m, Some("off"), &compat).unwrap();
+        assert_eq!(
+            f,
+            vec![(
+                "thinking".into(),
+                json!({"type": "disabled", "clear_thinking": false})
+            )]
+        );
+        // Sanity: a real level still enables (the filter is "off"-only).
+        let f = openai_thinking_fields(&m, Some("high"), &compat).unwrap();
+        assert_eq!(f[0].1["type"], json!("enabled"));
     }
 
     #[test]

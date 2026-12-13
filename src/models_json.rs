@@ -381,6 +381,7 @@ pub fn build_driver(
     model_id: &str,
     agent_dir: &Path,
     api_key_override: Option<&str>,
+    wire: &crate::provider::WirePolicy,
 ) -> Result<ProviderDriver> {
     if prov.api.as_deref() != Some("openai-completions") {
         bail!(
@@ -398,10 +399,11 @@ pub fn build_driver(
         Some(k) => k.to_string(),
         None => resolve_key(prov, agent_dir)?,
     };
-    // E5S13: the wire state from settings + the resolved compat surface
+    // E5S13: the wire state from the merged settings (resolved once at
+    // startup — `wire_policy`) + the resolved compat surface
     // (catalog base — none for a custom provider — under the models.json
     // provider/model `compat`) + the `samplingParams` of the entry.
-    let (retry, cache_active) = crate::provider::wire_settings(agent_dir);
+    let (retry, cache_active) = wire.clone();
     let cache_long = std::env::var("PI_CACHE_RETENTION")
         .map(|v| v == "long")
         .unwrap_or(false);
@@ -520,6 +522,12 @@ pub fn resolve_template(value: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E5S13 bug round 1: the default wire state for the build tests (the
+    /// temp agent dirs carry no settings.json).
+    fn wire() -> crate::provider::WirePolicy {
+        (crate::provider::RetryPolicy::default(), true)
+    }
 
     fn tmpdir() -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -732,7 +740,9 @@ mod tests {
             prompt_cache: None,
             sampling_params: None,
         };
-        let e = build_driver(&prov, "m", &d, None).unwrap_err().to_string();
+        let e = build_driver(&prov, "m", &d, None, &wire())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("baseUrl"), "{e}");
         let anthro = Provider {
             id: "p".into(),
@@ -744,7 +754,7 @@ mod tests {
             prompt_cache: None,
             sampling_params: None,
         };
-        let e = build_driver(&anthro, "m", &d, None)
+        let e = build_driver(&anthro, "m", &d, None, &wire())
             .unwrap_err()
             .to_string();
         assert!(e.contains("not core-native yet"), "{e}");
@@ -753,7 +763,9 @@ mod tests {
             api_key: Some("!cmd-key".into()),
             ..prov.clone()
         };
-        let e = build_driver(&cmd, "m", &d, None).unwrap_err().to_string();
+        let e = build_driver(&cmd, "m", &d, None, &wire())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("not supported"), "{e}");
         // No apiKey → the core credential store (auth.json) applies.
         std::fs::write(
@@ -767,7 +779,7 @@ mod tests {
             ..prov.clone()
         };
         assert!(matches!(
-            build_driver(&stored, "m", &d, None),
+            build_driver(&stored, "m", &d, None, &wire()),
             Ok(ProviderDriver::OpenAi(_))
         ));
     }
@@ -792,7 +804,7 @@ mod tests {
             sampling_params: None,
         };
         std::env::set_var("E3S1_MJ_KEY", "mj-env-key");
-        let drv = build_driver(&prov, "m1", &d, None).unwrap();
+        let drv = build_driver(&prov, "m1", &d, None, &wire()).unwrap();
         let turn = drv
             .complete(
                 &[serde_json::json!({"role": "user", "content": "hi"})],

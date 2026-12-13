@@ -268,7 +268,9 @@ impl AnthropicDriver {
         // `forceAdaptiveThinking` compat flag selects the upstream adaptive
         // format (`thinking.type: adaptive` + `output_config.effort`, no
         // budget, no max_tokens adjustment).
-        let level = self.thinking.read().unwrap().clone();
+        // E5S13 bug round 1: `Some("off")` is the off level on every path
+        // (CLI/RPC/TUI) — no thinking block at all (adaptive or budget).
+        let level = self.thinking.read().unwrap().clone().filter(|l| l != "off");
         if let Some(l) = level.as_deref() {
             if self.meta.reasoning {
                 if self.compat.force_adaptive_thinking.unwrap_or(false) {
@@ -868,6 +870,50 @@ mod tests {
         assert_eq!(body["output_config"], json!({"effort": "high"}));
         // no budget_tokens anywhere, and max_tokens stays the default.
         assert!(body["thinking"].get("budget_tokens").is_none());
+        assert_eq!(body["max_tokens"], json!(4096));
+    }
+
+    /// E5S13 bug round 1: `Some("off")` — the level every "off" path puts
+    /// on the driver slot (CLI `--thinking off`, `defaultThinkingLevel`,
+    /// RPC/TUI set + cycle) — sends NO thinking block on either Anthropic
+    /// branch: the adaptive one (no `thinking`/`output_config`) and the
+    /// budget one (no `thinking`, unadjusted `max_tokens`).
+    #[tokio::test]
+    async fn e5s13_bug_round1_off_level_sends_no_thinking_block() {
+        let meta = super::super::ThinkingMeta {
+            reasoning: true,
+            level_map: Some(json!({"high": "high", "off": null})),
+            max_tokens: Some(128_000),
+        };
+        // Adaptive branch (forceAdaptiveThinking): pre-fix, Some("off")
+        // sent `thinking: adaptive` + `output_config.effort: high`.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let compat: Compat =
+            serde_json::from_value(json!({"forceAdaptiveThinking": true})).unwrap();
+        let d = AnthropicDriver::new(base, "k".into(), "m".into())
+            .with_thinking(meta.clone(), Some("off".into()))
+            .with_compat(compat);
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
+        assert_eq!(body["max_tokens"], json!(4096));
+        // Budget branch: pre-fix (E5S2, same root cause), Some("off") sent
+        // `thinking: enabled` + a 16384 budget + the max_tokens bump.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            mock::start_mock(mock::sse_response("event: message_stop\ndata: {}\n\n"), tx).await;
+        let d = AnthropicDriver::new(base, "k".into(), "m".into())
+            .with_thinking(meta, Some("off".into()));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert!(body.get("thinking").is_none(), "{body}");
         assert_eq!(body["max_tokens"], json!(4096));
     }
 

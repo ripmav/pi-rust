@@ -20,8 +20,22 @@ Issue: E5S13 (`docs/epics.md` — provider wire fidelity; branch
 | T-10 | Unit: the retry policy (AC2)                                    | `src/provider/mod.rs` `mod tests` — `status_mock` endpoints                                                | N-then-success; exhaustion after exactly maxRetries; the exponential backoff curve (timed); Retry-After honored; the quota/billing class fails fast; `enabled: false` single attempt; the defaults + `delay_ms` curve + `from_settings` | `provider::tests::e5s13_*` + `e5s13_retry_policy_defaults_and_delay_curve` (8 tests) |
 | T-11 | Regression: the WP-904 retry tests re-pinned to the policy      | `src/provider/mod.rs` — 401 fails fast (no retry) + the redaction tests unchanged; the count assertions re-pinned per policy | 401 → key guidance, 1 request; no key/URL-creds leak; the old "one retry" assertions replaced by T-10's policy-driven counts | `provider::tests::wp904_*` (2 kept)                 |
 | T-12 | Regression: the errored-turn RPC tests pin the retry settings   | `tests/rpc.rs` — the agent dir gets `{"retry": {"maxRetries": 1, "baseDelayMs": 10}}`                       | the errored turn still settles + the swap gate clears (the tests' intent unchanged; the retry budget is now explicit instead of the WP-904 single retry) | `e5s5_rpc_new_session_works_after_errored_turn`, `e5s5_rpc_new_session_after_errored_turn` (`tests/rpc.rs`) |
+| T-13 | Bug round 1: `--thinking off` / `defaultThinkingLevel: "off"` sends the OFF wire shape on the new `thinkingFormat` branches | models.json zai-format reasoning model; run 1 `--thinking off`, run 2 settings `{"defaultThinkingLevel": "off"}` (no flag) | both requests: `thinking {type: disabled, clear_thinking: false}`, no `reasoning_effort` (pre-fix: `enabled` + effort — the slot's `Some("off")` enabled thinking) | `e5s13_bug_round1_thinking_off_sends_off_wire`     |
+| T-14 | Bug round 1: `--thinking off` on the Anthropic wire — no thinking block on either branch | catalog `claude-fable-5` (adaptive compat) + `claude-haiku-4-5` (budget), `ANTHROPIC_BASE_URL` → the mock, `--thinking off` | no `thinking` / `output_config` in either request body (pre-fix: adaptive + effort high / `enabled` + 16384 budget)                      | `e5s13_bug_round1_anthropic_thinking_off_no_thinking_block` |
+| T-15 | Bug round 1: project-level `retry`/`cacheWarming` honored (WP-1103 merge) | trusted project (`--approve`, cwd) `.pi/settings.json {"retry":{"maxRetries":0},"cacheWarming":"off"}`; mock: 500, then 200 | run 1: exactly 1 request, non-zero exit (pre-fix: 4 = default budget 3 + 1 — the project values were ignored); run 2: no `cache_control` / `prompt_cache_key` | `e5s13_bug_round1_project_settings_honored`        |
+| T-16 | Bug round 1 unit: `Some("off")` == `None` for every `thinkingFormat` branch | `src/provider/mod.rs` `mod tests` — all 11 formats + the explicit zai shape                               | `openai_thinking_fields(meta, Some("off"), compat)` equals the `None` result for every format; zai = `disabled`, no effort; `Some("high")` still enables | `provider::tests::e5s13_bug_round1_off_level_is_off_for_every_format` |
+| T-17 | Bug round 1 unit: `Some("off")` → no Anthropic thinking block  | `src/provider/anthropic.rs` `mod tests` — adaptive compat + the budget driver, level `Some("off")`        | no `thinking` / `output_config`, default `max_tokens` (pre-fix: adaptive + effort / `enabled` + budget — the budget branch is the E5S2-era twin of the same root cause) | `anthropic::tests::e5s13_bug_round1_off_level_sends_no_thinking_block` |
 
 Notes:
+
+- Bug round 1 (this fix round): the "off" level rides the driver slot as
+  `Some("off")` on every path (`--thinking off`, `defaultThinkingLevel`,
+  RPC/TUI set + cycle) — the field builders now filter it to `None` (the
+  off wire shape), and the retry/cache-warming wire state is resolved once
+  from the MERGED settings (`provider::wire_policy`, carried in
+  `Core::wire_policy`) instead of re-reading the agent-dir `settings.json`
+  at every driver build — the project-level values (WP-1103) are honored.
+
 
 - The typed no-ops (AC1's "or its typed no-op documented" branch): strict
   tools (`supportsStrictMode`/`supportsStrictTools` — upstream applies

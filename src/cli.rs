@@ -1158,6 +1158,11 @@ pub async fn run() -> Result<i32> {
     if api_key_flag.is_some() && model_id.is_none() {
         bail!("--api-key requires a model selected via --provider/--model or --models (the fake driver has no api key)");
     }
+    // E5S13 bug round 1: the retry + cache-warming wire state, resolved
+    // ONCE from the merged settings (agent dir + trusted project) — every
+    // driver build (startup here, runtime swaps via `Core::wire_policy`)
+    // carries it instead of re-reading the agent-dir file.
+    let wire = crate::provider::wire_policy(&agent_config);
     let provider: Option<ProviderDriver> =
         if let Some(owner) = models_json.owner(&provider_name, model_id.as_deref().unwrap_or("")) {
             Some(crate::models_json::build_driver(
@@ -1165,6 +1170,7 @@ pub async fn run() -> Result<i32> {
                 model_id.as_deref().unwrap(),
                 &agent_dir,
                 api_key_flag.as_deref(),
+                &wire,
             )?)
         } else if let Some(pl) = plugins.provider(&provider_name).cloned() {
             if api_key_flag.is_some() {
@@ -1182,6 +1188,7 @@ pub async fn run() -> Result<i32> {
                 model_id.as_deref(),
                 &agent_dir,
                 api_key_flag.as_deref(),
+                &wire,
             )?
         } else {
             None
@@ -1770,6 +1777,8 @@ pub async fn run() -> Result<i32> {
         // E5S21: the settings `compaction` knobs + `shellPath` (already
         // `~`-expanded) for the bash tool.
         compaction_settings: agent_config.compaction.clone(),
+        // E5S13 bug round 1: the resolved wire state (merged settings).
+        wire_policy: wire.clone(),
         shell_path: crate::config::expand_tilde(agent_config.shell_path.as_deref()),
         codemode_settings: agent_config.codemode.clone(),
         active_tools: Mutex::new(None),
