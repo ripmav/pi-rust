@@ -200,6 +200,18 @@ elif SCENARIO == "editor":
     settle(0.2)
     send(b"\x07")  # ctrl+g: $EDITOR rewrites the temp file (2 lines)
     steps.append(wait_for(b"edited line two", timeout=8.0))
+    # --- the editor round-trip releases + re-grabs mouse capture ---
+    # (bug round 1 #5: without them the terminal keeps sending mouse
+    # reports to the editor's stdin as escape-sequence garbage, and the
+    # buffered events drain into the TUI afterwards as a stray selection).
+    # The disable must precede the re-enable, and the re-entered frame
+    # (which ratatui writes word-by-word with MoveTo jumps) must land
+    # after it — pinned on the last word of the edited content.
+    rawb = bytes(raw)
+    i_dis = rawb.find(b"\x1b[?1006l")
+    i_en = rawb.find(b"\x1b[?1006h", i_dis + 1) if i_dis >= 0 else -1
+    i_txt = rawb.find(b"two", i_en) if i_en > i_dis else -1
+    steps.append(i_dis >= 0 and i_en > i_dis and i_txt >= 0)
     send(b"\x03")
     settle(0.3)
 
@@ -251,14 +263,24 @@ elif SCENARIO == "image":
     else:
         steps.append(b"\x1b_Ga=T" not in rawb and b"\x1b]1337;File" not in rawb)
 
-send(b"\x04")  # ctrl+d exit (the settings scenario quit via ctrl+q)
-
-time.sleep(0.5)
+# ctrl+d backup exit (the settings scenario quit via ctrl+q — the child
+# may already be gone there). On macOS a write to a dead PTY raises
+# OSError (EIO) and waitpid on an already-reaped child fails, so reap
+# first and only send while the child lives; the exit-in-between race is
+# tolerated too. The scenario's own exit is validated by the exit-code
+# check below, so tolerating a dead child does not weaken the test.
+reaped, status = os.waitpid(pid, os.WNOHANG)
+if reaped == 0:
+    try:
+        send(b"\x04")
+    except OSError:
+        pass
+    time.sleep(0.5)
+    _, status = os.waitpid(pid, 0)
 try:
     os.close(fd)
 except OSError:
     pass
-_, status = os.waitpid(pid, 0)
 code = os.waitstatus_to_exitcode(status)
 sys.stderr.write(screen_text())
 sys.stderr.write("\n===EXIT %d OK=%d STEPS %s\n" % (code, int(ok), "".join(map(str, steps))))
@@ -458,4 +480,59 @@ fn tui_advanced_image_fallback() {
     );
     let _ = std::fs::remove_dir_all(workdir.parent().unwrap());
     assert_eq!(code, 0, "image fallback scenario failed. Screen:\n{screen}");
+}
+
+/// Bug round 1 #6: `image` events are TUI-only (emit_tui) — the headless
+/// NDJSON stdout contract must not carry the multi-MB base64 payload.
+/// The TUI side is pinned by the `image` scenarios above (they receive the
+/// event via the sub channel and render the note/protocol sequences).
+#[test]
+fn headless_image_events_stay_off_ndjson_stdout() {
+    let tmp = std::env::temp_dir().join(format!(
+        "pi-rust-e5s10-headless-image-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let agent = tmp.join("agent");
+    let home = tmp.join("home");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let png = tmp.join("fixture.png");
+    write_png(&png);
+    let out = Command::new(repo().join("target").join("debug").join("pi-rust"))
+        .args([
+            "--provider",
+            "fake",
+            "--agent-dir",
+            agent.to_str().unwrap(),
+            "--image",
+            png.to_str().unwrap(),
+            "--prompt",
+            "hi",
+        ])
+        .current_dir(&tmp)
+        .env("HOME", &home)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .expect("spawning pi-rust (headless image run)");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        out.status.success(),
+        "headless image run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Sanity: the run really happened (the user_input line is on the
+    // contract channel).
+    assert!(
+        stdout.contains("\"kind\":\"user_input\""),
+        "the run produced NDJSON: {stdout}"
+    );
+    assert!(
+        !stdout.contains("\"kind\":\"image\""),
+        "the headless NDJSON must not carry image events (base64 payload)"
+    );
 }

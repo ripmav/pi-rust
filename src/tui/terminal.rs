@@ -818,10 +818,17 @@ fn run_external_editor(
         app.last_error = Some(format!("editor: {e}"));
         return;
     }
-    // Release the terminal: the editor owns the screen + stdin.
+    // Release the terminal: the editor owns the screen + stdin. Mouse
+    // capture goes off too — while the editor runs it would keep receiving
+    // mouse reports as escape-sequence garbage on the EDITOR's stdin
+    // (bug round 1 #5).
     let _ = term.show_cursor();
     let _ = std::io::Write::flush(term.backend_mut());
-    let _ = execute!(term.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        term.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
     let _ = terminal::disable_raw_mode();
     reader_pause.store(true, Ordering::SeqCst);
     let status = std::process::Command::new(&argv[0])
@@ -835,12 +842,14 @@ fn run_external_editor(
     };
     let _ = std::fs::remove_file(&file);
     // Re-enter the TUI: the alt screen keeps the last frame (the ratatui
-    // diff stays valid), raw mode + bracketed paste come back.
+    // diff stays valid), raw mode + bracketed paste + mouse capture come
+    // back (the release path disabled it).
     let _ = terminal::enable_raw_mode();
     let _ = execute!(
         term.backend_mut(),
         EnterAlternateScreen,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableMouseCapture
     );
     match edited {
         Some(edited) => {
@@ -868,13 +877,23 @@ fn run_external_editor(
 
 /// Write the editor's temp file private (0600 — it holds the user's
 /// prompt text; upstream writes the mkdtemp file with mode 0o600).
+/// `create_new` (O_CREAT|O_EXCL) refuses a pre-planted symlink at the
+/// predictable pid name instead of following it (the old fs::write would
+/// truncate through the link — a local attacker who predicts the pid
+/// could overwrite any user-writable file with the prompt text), and the
+/// 0600 mode lands BEFORE the content, so the prompt never has a
+/// world-readable (umask 0644) window.
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
     Ok(())
 }
 
@@ -1030,4 +1049,36 @@ fn transcript_from_msgs(msgs: &[Value]) -> Vec<super::Msg> {
 mod tests {
     // The prompt loop is PTY-tested end to end (tests/tui.rs); the in-crate
     // coverage for the picker input semantics lives in tui/picker.rs.
+
+    /// Bug round 1 #2: the editor temp file was written with fs::write
+    /// (follows a pre-planted symlink at the predictable pid name) and
+    /// chmod'ed only afterwards (a 0644 read window for the prompt).
+    #[cfg(unix)]
+    #[test]
+    fn editor_temp_file_refuses_symlinks_and_is_private_from_birth() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "pi-rust-e5s10-write-private-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A planted symlink: the open must fail, the target untouched.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "original").unwrap();
+        let path = dir.join("pi-rust-editor-test.md");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let err = super::write_private(&path, "prompt text").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        // A fresh file: 0600 from birth (no world-readable window).
+        std::fs::remove_file(&path).unwrap();
+        super::write_private(&path, "secret prompt").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret prompt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

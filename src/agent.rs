@@ -930,6 +930,8 @@ pub(crate) async fn execute_tool_call(
     // (the TUI renders it inline on kitty/iterm2 terminals; the
     // tool_execution summary line stays the fallback for everything
     // else). The data rides the details field the read tool fills.
+    // emit_tui (not emit): the multi-MB base64 must stay off the headless
+    // NDJSON stdout — the core output contract (bug round 1 #6).
     if details.get("type").and_then(Value::as_str) == Some("image") {
         if let Some(data) = details.get("data").and_then(Value::as_str) {
             let mime = details
@@ -943,7 +945,7 @@ pub(crate) async fn execute_tool_call(
                 .unwrap_or("Read image file")
                 .to_string();
             ctx.log
-                .emit(json!({"kind":"image","mime":mime,"data":data,"note":note}));
+                .emit_tui(json!({"kind":"image","mime":mime,"data":data,"note":note}));
         }
     }
     Ok(finalize_tool_result(
@@ -1675,9 +1677,11 @@ pub async fn agent_task(ctx: Arc<Core>, mut items: mpsc::UnboundedReceiver<Item>
                 // E5S10: the `--image` attachments reach the TUI as
                 // `image` events (kitty/iterm2 terminals render them
                 // inline; every other terminal keeps the note-line
-                // fallback). RPC/print mode ignores the kind.
+                // fallback). RPC/print mode ignores the kind. emit_tui
+                // (not emit): the base64 payload must stay off the
+                // headless NDJSON stdout (bug round 1 #6).
                 for (mime, data) in &u.images {
-                    ctx.log.emit(json!({
+                    ctx.log.emit_tui(json!({
                         "kind":"image",
                         "mime":mime,
                         "data":data,

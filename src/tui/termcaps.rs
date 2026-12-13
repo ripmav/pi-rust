@@ -294,8 +294,13 @@ fn escape_mask(buf: &[u8]) -> Vec<bool> {
         if buf[i] == 0x1b && i + 1 < buf.len() {
             let mut j = i + 1;
             match buf[i + 1] {
-                // CSI: until a final byte (0x40..=0x7E).
+                // CSI: until a final byte (0x40..=0x7E). The scan starts
+                // at i+2 — from i+1 it would self-match the '[' itself
+                // (0x5B is in the final-byte range) and mask only ESC+'[',
+                // leaking the parameter bytes ("2;13H") as token material
+                // (bug round 1 #4a).
                 b'[' => {
+                    j += 1;
                     while j < buf.len() && !(0x40..=0x7E).contains(&buf[j]) {
                         j += 1;
                     }
@@ -467,13 +472,22 @@ impl<W: Write> Write for LinkWriter<W> {
         let (ready, rest) = self.pending.split_at(cut);
         let wrapped = self.wrap(ready, &mask[..cut], self.last_byte, false);
         self.inner.write_all(&wrapped)?;
-        self.pending = rest.to_vec();
-        // The boundary context for the next write is the last non-escape
-        // raw stream byte (the OSC 8 wrapper bytes are invisible to token
-        // scanning).
-        if let Some(&b) = buf.iter().rev().find(|&&b| b != 0x1b) {
-            self.last_byte = Some(b);
+        // The boundary context for the next write comes from the RELEASED
+        // bytes (bug round 1 #4b): a released escape tail leaves no context
+        // (a MoveTo/SGR jumps the cursor — the next byte starts a fresh
+        // run, so a leading '/' counts as a boundary); while bytes stay
+        // held back, last_byte keeps the context they established. (The old
+        // context came from the raw write buffer — after every MoveTo it
+        // was 'H', a token char, so '/'-tokens were neither held nor
+        // linked.)
+        if cut > 0 {
+            self.last_byte = if mask[cut - 1] {
+                None
+            } else {
+                Some(ready[cut - 1])
+            };
         }
+        self.pending = rest.to_vec();
         Ok(buf.len())
     }
 
@@ -644,5 +658,45 @@ mod tests {
         w.flush().unwrap();
         let out = String::from_utf8(w.inner).unwrap();
         assert_eq!(out, kitty);
+    }
+
+    #[test]
+    fn escape_mask_covers_whole_csi_sequences() {
+        // Bug round 1 #4a: the final-byte scan started at the '[' itself
+        // (0x5B is in 0x40..=0x7E) → self-match → only ESC+'[' got masked
+        // and the parameter bytes leaked as token material.
+        assert!(escape_mask(b"\x1b[2;13H").iter().all(|&m| m));
+        let mask = escape_mask(b"ab\x1b[?25lcd");
+        assert_eq!(&mask[..2], &[false, false]);
+        assert!(mask[2..8].iter().all(|&m| m)); // ESC [ ? 2 5 l
+        assert_eq!(&mask[8..], &[false, false]);
+        // An unterminated CSI at the buffer end masks to the end.
+        let mask = escape_mask(b"x\x1b[1");
+        assert!(!mask[0]);
+        assert!(mask[1..].iter().all(|&m| m));
+    }
+
+    #[test]
+    fn link_writer_links_paths_in_the_frame_shape() {
+        // Bug round 1 #4b: last_byte came from the raw write buffer —
+        // after every MoveTo it was 'H' (a token char) → boundary_before
+        // failed → '/'-tokens were neither held nor linked. The context
+        // now comes from the released bytes: an escape tail → None.
+        let mut w = LinkWriter::new(Vec::new(), true);
+        w.write_all(b"\x1b[2;13H").unwrap();
+        w.write_all(b"/home/u/f.rs").unwrap();
+        w.write_all(b"\x1b[3;1H").unwrap();
+        w.flush().unwrap();
+        let out = String::from_utf8(w.inner).unwrap();
+        assert!(out.contains("file:///home/u/f.rs\x1b\\"), "{out:?}");
+        assert!(out.contains("\x1b[2;13H") && out.contains("\x1b[3;1H"));
+
+        // Prose slashes still don't link: a single-segment "/model" has
+        // no second '/' — the path shape requires one.
+        let mut w = LinkWriter::new(Vec::new(), true);
+        w.write_all(b"\x1b[1;1H/model stay").unwrap();
+        w.flush().unwrap();
+        let out = String::from_utf8(w.inner).unwrap();
+        assert!(!out.contains("file:///model"), "{out:?}");
     }
 }

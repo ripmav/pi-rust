@@ -41,11 +41,12 @@ pub fn token_at(input: &str, cursor: (usize, usize)) -> Option<(usize, String)> 
         return None;
     }
     let token: String = tail.into_iter().rev().collect();
-    // Path chars are ASCII, so the col offset == the byte offset on the line.
-    Some((
-        line_start + (before.chars().count() - token.chars().count()),
-        token,
-    ))
+    // The token sits at the END of `before` and path chars are ASCII-only,
+    // so the token start is a BYTE offset: before.len() - token.len().
+    // Char counts would undershoot by the multibyte bytes before the token
+    // (the old offset made apply()'s replace_range panic mid-character or
+    // splice the input).
+    Some((line_start + (before.len() - token.len()), token))
 }
 
 /// Resolve a `~`/`~/`-prefixed token against $HOME (the E5S21
@@ -65,7 +66,9 @@ fn expand_home(token: &str) -> String {
 /// The completion candidates for a token: the directory entries of the
 /// token's parent directory (cwd-relative for bare tokens) whose basename
 /// starts with the token's last segment, sorted, directories carrying a
-/// trailing `/`. Dotfiles only match a dot-prefixed prefix.
+/// trailing `/`. Dotfiles only match a dot-prefixed prefix. Every candidate
+/// carries the typed directory prefix ("src/tui/m" → "src/tui/mod.rs",
+/// "~/Do" → "~/Documents/"), so applying one completes the full path.
 pub fn candidates(token: &str, cwd: &str) -> Vec<String> {
     let expanded = expand_home(token);
     let (dir_part, base) = match expanded.rfind('/') {
@@ -101,16 +104,18 @@ pub fn candidates(token: &str, cwd: &str) -> Vec<String> {
         out.push((name, is_dir));
     }
     out.sort();
+    // The typed directory prefix rides along with every candidate —
+    // apply() replaces the WHOLE token, so a basename-only candidate
+    // would drop the prefix ("cat src/tui/m" → "cat mod.rs").
+    let prefix = match token.rfind('/') {
+        Some(i) => &token[..=i],
+        None => "",
+    };
     out.into_iter()
-        .map(
-            |(name, is_dir)| {
-                if is_dir {
-                    format!("{name}/")
-                } else {
-                    name
-                }
-            },
-        )
+        .map(|(name, is_dir)| {
+            let name = if is_dir { format!("{name}/") } else { name };
+            format!("{prefix}{name}")
+        })
         .collect()
 }
 
@@ -163,9 +168,56 @@ mod tests {
             vec!["apple.txt", "apricot.txt", "beta.txt", "sub/"]
         );
         assert_eq!(candidates("zz", &cwd), Vec::<String>::new());
-        // A subdirectory completes inside it.
+        // A subdirectory completes inside it — with the typed prefix.
         std::fs::write(dir.join("sub/x.md"), "").unwrap();
-        assert_eq!(candidates("sub/", &cwd), vec!["x.md"]);
+        assert_eq!(candidates("sub/", &cwd), vec!["sub/x.md"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn token_at_offsets_are_bytes_after_multibyte_text() {
+        // Bug round 1 #1: the token start was computed in CHARS and used
+        // as a BYTE offset — with multibyte text before the token the
+        // offset undershot and apply()'s replace_range panicked (terminal
+        // left in raw mode) or silently corrupted the input.
+        let input = "日本語 ap";
+        assert_eq!(token_at(input, (0, 6)), Some((10, "ap".into())));
+        let mut s = input.to_string();
+        let mut cursor = (0usize, 6usize);
+        apply(&mut s, &mut cursor, 10, "ap", "apple.txt");
+        assert_eq!(s, "日本語 apple.txt");
+        assert_eq!(cursor, (0, 13));
+        // The corruption probe: "café ap" + Tab must not splice into
+        // "caféapple.txtp".
+        let mut s = "café ap".to_string();
+        let mut cursor = (0usize, 7usize);
+        let (start, token) = token_at(&s, (0, 7)).unwrap();
+        assert_eq!((start, token.as_str()), (6, "ap"));
+        apply(&mut s, &mut cursor, start, &token, "apple.txt");
+        assert_eq!(s, "café apple.txt");
+        assert_eq!(cursor, (0, 14));
+    }
+
+    #[test]
+    fn candidates_carry_the_typed_directory_prefix() {
+        // Bug round 1 #3: basenames-only candidates dropped the typed
+        // directory prefix — "cat src/tui/m" + Tab completed to
+        // "cat mod.rs" (and "~/Do" lost the tilde/home context).
+        let dir =
+            std::env::temp_dir().join(format!("pi-rust-completion-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src").join("tui")).unwrap();
+        std::fs::write(dir.join("src").join("tui").join("mod.rs"), "").unwrap();
+        std::fs::write(dir.join("src").join("tui").join("main.rs"), "").unwrap();
+        let cwd = dir.to_string_lossy();
+        assert_eq!(candidates("src/tui/mo", &cwd), vec!["src/tui/mod.rs"]);
+        assert_eq!(
+            candidates("src/tui/", &cwd),
+            vec!["src/tui/main.rs", "src/tui/mod.rs"]
+        );
+        // A bare token has no prefix to carry.
+        std::fs::write(dir.join("beta.txt"), "").unwrap();
+        assert_eq!(candidates("be", &cwd), vec!["beta.txt"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
