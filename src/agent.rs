@@ -926,6 +926,26 @@ pub(crate) async fn execute_tool_call(
             .unwrap_or("the active model"),
     );
     ctx.log.emit(json!({"kind":"tool_execution","name":name,"input":final_input,"blocked":blocked,"result_summary":summarize(&content),"warning":image_warning}));
+    // E5S10: a read-tool image result reaches the TUI as an `image` event
+    // (the TUI renders it inline on kitty/iterm2 terminals; the
+    // tool_execution summary line stays the fallback for everything
+    // else). The data rides the details field the read tool fills.
+    if details.get("type").and_then(Value::as_str) == Some("image") {
+        if let Some(data) = details.get("data").and_then(Value::as_str) {
+            let mime = details
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("image")
+                .to_string();
+            let note = details
+                .get("note")
+                .and_then(Value::as_str)
+                .unwrap_or("Read image file")
+                .to_string();
+            ctx.log
+                .emit(json!({"kind":"image","mime":mime,"data":data,"note":note}));
+        }
+    }
     Ok(finalize_tool_result(
         ctx,
         call_id,
@@ -1652,6 +1672,18 @@ pub async fn agent_task(ctx: Arc<Core>, mut items: mpsc::UnboundedReceiver<Item>
                 ctx.log.emit(
                     json!({"kind":"user_input","index":index,"source":u.source,"text":u.text}),
                 );
+                // E5S10: the `--image` attachments reach the TUI as
+                // `image` events (kitty/iterm2 terminals render them
+                // inline; every other terminal keeps the note-line
+                // fallback). RPC/print mode ignores the kind.
+                for (mime, data) in &u.images {
+                    ctx.log.emit(json!({
+                        "kind":"image",
+                        "mime":mime,
+                        "data":data,
+                        "note":format!("Attached image [{mime}]"),
+                    }));
+                }
                 // E5S5 bug round 2: the flag is already set at prompt
                 // acceptance (RPC/TUI/extension); this re-store is a no-op
                 // for the direct case and load-bearing for a queued

@@ -1250,13 +1250,17 @@ pub async fn run() -> Result<i32> {
     // drivers emit the wire parts; other drivers drop images).
     if !image_paths.is_empty() {
         if fake_mode {
-            anyhow::bail!(
-                "--image requires a provider model (the fake driver has no image support)"
+            // E5S10: the fake driver is the test double — the attachment
+            // never reaches a model, but the TUI still renders it inline
+            // (kitty/iterm2) where the terminal supports it; the model
+            // side stays a no-op (extract_text skips image blocks).
+            crate::corelog::line(
+                "[core] warning: --image with the fake driver — the image is not sent to any model (the TUI displays the attachment inline)",
             );
-        }
-        let model_str = model_id.as_deref().unwrap_or_default();
-        // WP-1401: the bundled catalog first, then core-native models.json.
-        let m = match crate::registry::ModelRegistry::bundled().resolve(&provider_name, model_str)
+        } else {
+            let model_str = model_id.as_deref().unwrap_or_default();
+            // WP-1401: the bundled catalog first, then core-native models.json.
+            let m = match crate::registry::ModelRegistry::bundled().resolve(&provider_name, model_str)
         {
             Some(m) => m.clone(),
             None => models_json
@@ -1268,23 +1272,24 @@ pub async fn run() -> Result<i32> {
                     )
                 })?,
         };
-        if !m.input.iter().any(|i| i == "image") {
-            anyhow::bail!("--image: model {provider_name}/{model_str} does not accept image input (input: {})", m.input.join(", "));
-        }
-        if provider_name != "openai" && provider_name != "anthropic" {
-            // OpenAI-compatible providers carry the OpenAI wire; anthropic is
-            // native. Other v0 drivers do not emit image parts.
-            let is_openai_wire = provider_name == "openai"
+            if !m.input.iter().any(|i| i == "image") {
+                anyhow::bail!("--image: model {provider_name}/{model_str} does not accept image input (input: {})", m.input.join(", "));
+            }
+            if provider_name != "openai" && provider_name != "anthropic" {
+                // OpenAI-compatible providers carry the OpenAI wire; anthropic is
+                // native. Other v0 drivers do not emit image parts.
+                let is_openai_wire = provider_name == "openai"
                 || crate::provider::compat_family_base(&provider_name).is_some()
                 || provider_name == "azure"
                 || provider_name.starts_with("cloudflare")
                 // E3S4: kimi-coding is OpenAI wire (openai-completions).
                 || provider_name == "kimi-coding"
                 || models_json.owner(&provider_name, model_str).is_some();
-            if !is_openai_wire {
-                anyhow::bail!(
-                    "--image: provider {provider_name} does not support image input in v0"
-                );
+                if !is_openai_wire {
+                    anyhow::bail!(
+                        "--image: provider {provider_name} does not support image input in v0"
+                    );
+                }
             }
         }
     }
@@ -2181,6 +2186,10 @@ pub async fn run() -> Result<i32> {
         .with_commands(ext_cmds, tui_templates)
         .with_skills(skills)
         .with_extra_models(extra_models);
+        // E5S10: the /settings menu edits the v0 settings surface (the
+        // E5S21 set) — the fields snapshot the loaded config; saving
+        // writes the merge back to settings.json.
+        app.settings_fields = crate::tui::settings_menu::fields_from_config(&agent_config);
         if let Some(e) = kb_error {
             app.last_error = Some(format!("keybindings: {e}"));
         }
@@ -2428,6 +2437,20 @@ pub async fn run() -> Result<i32> {
                 let c_share = ctx.clone();
                 let c_bug = ctx.clone();
                 let c_mcp = ctx.mcp.clone();
+                // E5S10: /reload — re-read keybindings, settings, skills,
+                // prompts and themes from the agent dir (upstream
+                // semantics; the closure owns the discovery inputs). A
+                // settings/keybindings load error fails the reload (the
+                // TUI keeps the old state and reports); a theme load error
+                // keeps the old theme and reports alongside.
+                let r_agent_dir = agent_dir.clone();
+                let r_cwd = cwd.clone();
+                let r_trusted = project_trusted;
+                let r_no_skills = no_skills;
+                let r_skill_flag = skills_flag.clone();
+                let r_no_templates = no_prompt_templates;
+                let r_template_paths = template_paths.clone();
+                let r_extra_themes = extra_themes.clone();
                 crate::tui::SessionCmds {
                     new: Box::new(move || crate::agent::session_new_apply(&c_new)),
                     name: Box::new(move |args: &str| -> (String, Option<String>) {
@@ -2520,6 +2543,86 @@ pub async fn run() -> Result<i32> {
                         ))
                     }),
                     mcp_status: Box::new(move || c_mcp.status_lines().join("\n")),
+                    reload: Box::new(move || {
+                        let cfg = crate::config::load(&r_agent_dir)
+                            .map_err(|e| format!("settings: {e}"))?;
+                        // Same lenient rule as the startup merge: an invalid
+                        // project settings file is logged, the unmerged
+                        // config stands.
+                        let cfg = match crate::config::merge_project_settings(
+                            cfg.clone(),
+                            &r_cwd,
+                            r_trusted,
+                        ) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                crate::corelog::line(&format!(
+                                    "[core] project settings rejected: {e}"
+                                ));
+                                cfg
+                            }
+                        };
+                        let kb = crate::tui::keybindings::KeybindingManager::load(&r_agent_dir)
+                            .map_err(|e| format!("keybindings: {e}"))?;
+                        let (theme, theme_error) =
+                            match crate::tui::theme::resolve_theme_setting(cfg.theme.as_deref()) {
+                                Some(name) => {
+                                    let loaded = r_extra_themes
+                                        .get(&name)
+                                        .and_then(|f| std::fs::read_to_string(f).ok())
+                                        .and_then(|c| {
+                                            crate::tui::theme::Theme::from_json(&name, &c).ok()
+                                        })
+                                        .or_else(|| {
+                                            crate::tui::theme::Theme::load(&r_agent_dir, &name).ok()
+                                        });
+                                    match loaded {
+                                        Some(t) => (Some(t), None),
+                                        None => (None, Some(format!("theme not found: {name:?}"))),
+                                    }
+                                }
+                                None => (None, None),
+                            };
+                        let mut warns = Vec::new();
+                        let mut r_skills = if r_no_skills {
+                            Vec::new()
+                        } else {
+                            crate::skills::load(&r_agent_dir, &r_cwd, r_trusted, &mut warns)
+                        };
+                        if !r_skill_flag.is_empty() {
+                            let mut names: std::collections::HashSet<String> =
+                                r_skills.iter().map(|s| s.name.clone()).collect();
+                            for p in resolve_resource_paths(&r_cwd, &r_skill_flag) {
+                                for s in crate::skills::load_explicit(&p, &mut warns) {
+                                    if names.insert(s.name.clone()) {
+                                        r_skills.push(s);
+                                    }
+                                }
+                            }
+                        }
+                        let templates = crate::templates::discover_with(
+                            &r_agent_dir,
+                            &r_cwd,
+                            r_trusted,
+                            r_no_templates,
+                            &r_template_paths,
+                        );
+                        let (skill_count, template_count) = (r_skills.len(), templates.len());
+                        Ok(crate::tui::ReloadOutcome {
+                            kb,
+                            // Removed setting → the upstream default (the
+                            // startup rule: unset hideThinkingBlock = false).
+                            hide_thinking: Some(cfg.hide_thinking_block.unwrap_or(false)),
+                            theme,
+                            theme_error,
+                            skills: r_skills,
+                            templates,
+                            summary: format!(
+                                "Reloaded keybindings, settings, skills ({}), prompts ({}), themes",
+                                skill_count, template_count
+                            ),
+                        })
+                    }),
                 }
             },
         )

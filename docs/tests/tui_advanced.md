@@ -1,0 +1,54 @@
+# E5S10 TUI advanced terminal features (WP13)
+
+Test files: `tests/tui_advanced.rs` (+ the `tui::termcaps`, `tui::completion`,
+`tui::settings_menu` and `tui::tests::e5s10_*` unit rows in `src/tui/` —
+their homes; rows T-09..T-16 cross-reference them)
+Issue: E5S10 (`docs/epics.md` — TUI advanced terminal features; branch
+`feat/e5s10-tui-advanced`, PR pending)
+
+| ID   | Scenario                                                                                          | Input / setup                                                                                                          | Expected result                                                                                                                                                | Test name                                          |
+| ---- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------                                                                                              | -------------------------------------------------- |
+| T-01 | Wheel scroll + selection copy + OSC 8 + truecolor (PTY)                                           | PTY harness; `PI_HYPERLINKS=1`; one URL message, then 20 messages; SGR mouse press/drag/release over the last assistant line; wheel up/down | the URL emits `\x1b]8;;https://example.com/page`; `38;2;` truecolor present; the selection emits `\x1b]52;c;<b64>` decoding to `cho: m19` + a "Copied selection" line; wheel up scrolls `echo: m19` off, wheel down brings it back; exit 0 | `tui_advanced_mouse_osc52_osc8_truecolor`          |
+| T-02 | Tab file completion + external editor round-trip (PTY)                                            | PTY harness; fixture dir (`apple.txt`, `apricot.txt`, `beta.txt`) as the cwd; fake `$EDITOR` script writing two lines | `ap` + Tab → `apple.txt`, Tab → `apricot.txt`, Tab → `apple.txt` (cycle); empty-editor Ctrl+G → "Nothing to edit here"; Ctrl+G with text → the edited multi-line content replaces the input; exit 0 | `tui_advanced_editor_and_completion`               |
+| T-03 | `/settings` edit + settings.json write; `/reload` re-reads a changed config (PTY)                 | PTY harness; `/settings` → Down×10 + Enter (hideThinkingBlock); then the config changes under the running TUI (invalid theme + `app.exit` re-bound to `ctrl+q`) | the menu renders, the toggle saves ("Saved hideThinkingBlock = true"), settings.json carries the merge; `/reload` prints "Reloaded keybindings" + the theme error; `ctrl+q` quits (exit 0 — the re-bound key proved the reload) | `tui_advanced_settings_reload`                     |
+| T-04 | kitty image protocol (PTY)                                                                        | PTY harness; `PI_IMAGE_PROTOCOL=kitty`; `--image fixture.png "hi"`                                                      | the "Attached image [image/png]" line renders and the `\x1b_Ga=T,f=100,q=2` transmission is on the stream; exit 0                                               | `tui_advanced_image_kitty`                         |
+| T-05 | iterm2 image protocol (PTY)                                                                       | PTY harness; `PI_IMAGE_PROTOCOL=iterm2`; same attachment                                                              | the `\x1b]1337;File=inline=1;size=` sequence is on the stream; exit 0                                                                                            | `tui_advanced_image_iterm2`                        |
+| T-06 | Non-supporting terminal fallback (PTY)                                                            | PTY harness; `PI_IMAGE_PROTOCOL=none`; same attachment                                                                 | the note line renders, NO image sequence on the stream, no crash; exit 0                                                                                         | `tui_advanced_image_fallback`                      |
+| T-07 | Unit: capability detection + overrides apply on every path                                        | `src/tui/termcaps.rs` `mod tests` — `detect_reads_the_upstream_env_signals`, `overrides_apply_on_every_detection_path` | detection reads the upstream env signals; `PI_HYPERLINKS`/`PI_IMAGE_PROTOCOL` apply after the tmux/screen branches (the regression the PTY suite caught — the dev shell runs under tmux) | `termcaps::tests::*` (2 tests)                     |
+| T-08 | Unit: OSC encoders + LinkWriter                                                                   | `src/tui/termcaps.rs` `mod tests` — `b64_roundtrip_and_size`, `osc_encoders_match_upstream_shapes`, `link_writer_wraps_urls_and_paths`, `link_writer_disabled_is_transparent`, `link_writer_survives_interleaved_escape_sequences` | OSC 52/7501/8 + kitty (chunked m=1/m=0) + iterm2 encoders match the upstream shapes; the frame-stream writer wraps URLs/paths (file://) across cell-by-cell writes with MoveTo escapes interleaved, passes kitty APC payloads through, and is transparent when disabled | `termcaps::tests::*` (5 tests)                     |
+| T-09 | Unit: file completion                                                                            | `src/tui/completion.rs` `mod tests` — `token_at_extracts_the_path_token_under_the_cursor`, `candidates_list_the_directory_with_cycling_order`, `apply_replaces_the_token_and_moves_the_cursor` | the path token under the cursor extracts (mid-token, per line); candidates list the token's directory (sorted, dirs carry `/`, dotfiles gated); apply replaces the token + moves the cursor | `completion::tests::*` (3 tests)                   |
+| T-10 | Unit: settings menu                                                                              | `src/tui/settings_menu.rs` `mod tests` — `field_set_covers_the_v0_surface_in_order`, `bool_toggles_and_text_edits_commit`, `esc_closes_and_navigation_wraps`, `write_setting_merges_nested_keys_and_keeps_unknowns`, `write_setting_malformed_file_errors_with_path` | the v0 field set in order (11 fields, upstream defaults shown when unset); bool toggles + text/number inline edits commit (bad number rejected, buffer survives); Esc closes; the write merges nested keys, keeps unknown keys, errors naming the path on a malformed file | `settings_menu::tests::*` (5 tests)                |
+| T-11 | Unit: wheel scroll + selection copy                                                              | `src/tui/mod.rs` `e5s10_wheel_scroll_and_selection_copy`                                                               | wheel up/down move 3 lines clamped to the render's max; press/drag/release copies the rectangle via OSC 52 and reports "Copied selection"                        | `tui::tests::e5s10_wheel_scroll_and_selection_copy` |
+| T-12 | Unit: Tab completion cycling                                                                     | `src/tui/mod.rs` `e5s10_tab_completion_cycles`                                                                         | `ap` + Tab ×3 through a fixture dir: apple.txt → apricot.txt → apple.txt (the cycle wraps)                                                                     | `tui::tests::e5s10_tab_completion_cycles`          |
+| T-13 | Unit: external editor dispatch                                                                   | `src/tui/mod.rs` `e5s10_external_editor_dispatch`                                                                      | Ctrl+G with text → `TuiAction::ExternalEditor(text)`; empty editor → the "Nothing to edit here" notice                                                            | `tui::tests::e5s10_external_editor_dispatch`       |
+| T-14 | Unit: /settings + /reload dispatch                                                               | `src/tui/mod.rs` `e5s10_settings_menu_and_reload_dispatch`                                                             | `/settings` opens the modal menu (rendered in the transcript area); the bool toggle routes `SaveSetting`; Esc closes; `/reload` routes `TuiAction::Reload`       | `tui::tests::e5s10_settings_menu_and_reload_dispatch` |
+| T-15 | Unit: image event protocol gating                                                                | `src/tui/mod.rs` `e5s10_image_event_protocol_gating`                                                                   | the `image` event emits the kitty/iterm2 transmission per the detected protocol; no protocol → the note line only (the existing fallback), no crash               | `tui::tests::e5s10_image_event_protocol_gating`    |
+| T-16 | Unit: OSC 7501 program status                                                                    | `src/tui/mod.rs` `e5s10_program_status_on_turn`                                                                        | `agent_start` → `state=working`; `agent_end` → `state=done` (`error` with an error field)                                                                      | `tui::tests::e5s10_program_status_on_turn`         |
+
+Notes:
+
+- The PTY harness (`tests/tui_advanced.rs`) decodes the escape stream into
+  a character grid (the `tests/tui.rs` pattern) AND keeps the raw bytes for
+  the escape-sequence assertions (OSC 52 base64 decoded off the stream).
+  One python script, four scenarios via `PI_TEST_SCENARIO`; the child gets
+  a clean terminal shape (no `TMUX`, `TERM=xterm-256color` — the dev/CI
+  shell runs under tmux and the tmux detection branch is the conservative
+  one).
+- Mouse/OSC52/images are emit-only + basic state per the story design
+  notes: the v0 selection is a rectangle drag → the rendered transcript
+  cells inside it → clipboard; the image pixels go out at the emit point
+  (no cell-reserved layout); no pixel-perfect upstream selection/image
+  model.
+- v0 limits (documented in `src/tui/termcaps.rs` + the README): a URL
+  split across frames by the frame-tail resets is not linked (within-frame
+  runs are); Tab completion has no suggestion popup (candidates land in
+  the editor text, the cycle state keeps the list); `/reload` does not
+  reload extensions (they ride the sidecar restart); the pi-rust TUI stays
+  fullscreen-only (upstream has no fullscreen toggle keybinding).
+- The fake-mode `--image` bail (S8) relaxed to a warning: the inline
+  display is terminal-side; the fake driver never receives the image
+  (`extract_text` skips image blocks). The registry-model validation for
+  real providers is unchanged.
+- Regression: the existing TUI suite (`tests/tui.rs` — wp605 Ctrl+C
+  semantics, /menu, /compact slice, thinking block, status bar) and the
+  full workspace suite stay green.

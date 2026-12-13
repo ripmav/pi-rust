@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as TermEvent,
+};
 use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen, SetTitle};
 use ratatui::backend::CrosstermBackend;
@@ -22,6 +25,11 @@ use ratatui::widgets::{Paragraph, Widget};
 use ratatui::Terminal;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+
+/// E5S10: the TUI backend — the crossterm backend over the [`LinkWriter`]
+/// (OSC 8 hyperlink wrapping of the frame stream; transparent when the
+/// terminal has no hyperlink support).
+type TuiBackend = CrosstermBackend<super::termcaps::LinkWriter<std::io::Stdout>>;
 
 /// Run the TUI loop until the app sets `exit`.
 /// - `events`: core event broadcast (EventLog stream).
@@ -76,12 +84,20 @@ where
     // The stop flag bounds the final join: without it the reader only
     // notices the dropped channel on the *next* key event (never comes on
     // quit), so the join would hang the whole shutdown.
+    // E5S10: the pause flag stops the reader while the external editor
+    // owns stdin (two readers on one tty race for the keys).
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<TermEvent>();
     let reader_stop = Arc::new(AtomicBool::new(false));
     let reader_stop_r = reader_stop.clone();
+    let reader_pause = Arc::new(AtomicBool::new(false));
+    let reader_pause_r = reader_pause.clone();
     let reader = std::thread::spawn(move || loop {
         if reader_stop_r.load(Ordering::Relaxed) {
             break;
+        }
+        if reader_pause_r.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
         }
         match event::poll(Duration::from_millis(50)) {
             Ok(true) => {
@@ -96,9 +112,24 @@ where
         }
     });
 
-    let mut backend = CrosstermBackend::new(std::io::stdout());
+    // E5S10: the capability detection gates the OSC 8 wrapping (the image
+    // emit gates on `app.caps` — the same detection, detected once more
+    // for the app at construction).
+    let caps = super::termcaps::detect();
+    let mut backend = TuiBackend::new(super::termcaps::LinkWriter::new(
+        std::io::stdout(),
+        caps.hyperlinks,
+    ));
     terminal::enable_raw_mode().context("enabling raw mode")?;
-    execute!(backend, EnterAlternateScreen, EnableBracketedPaste)?;
+    // E5S10: mouse capture (wheel scroll + selection); terminals without
+    // mouse support simply never send the events (the documented v0
+    // degrade path — upstream enables it for the fullscreen TUI too).
+    execute!(
+        backend,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     let mut term = Terminal::new(backend).context("init terminal")?;
     app.set_size(
         term.size()
@@ -120,6 +151,17 @@ where
             // user resize): re-read it before every draw.
             if let Err(e) = term.autoresize() {
                 eprintln!("[tui] resize: {e}");
+            }
+            // E5S10: drain the app's escape-sequence queue (OSC 7501
+            // program status, OSC 52 clipboard writes, kitty/iterm2 image
+            // transmissions) onto the output stream, then flush so the
+            // sequences land before the next frame's diff.
+            if !app.outgoing.is_empty() {
+                let seqs = std::mem::take(&mut app.outgoing);
+                for s in &seqs {
+                    let _ = std::io::Write::write_all(term.backend_mut(), s.as_bytes());
+                }
+                let _ = std::io::Write::flush(term.backend_mut());
             }
             // WP-604: a dialog whose sidecar-side timeout fired stops being
             // shown; the sidecar already resolved with its default, so no
@@ -537,6 +579,102 @@ where
                                         items,
                                     ));
                                 }
+                                // E5S10: the external editor — release the
+                                // terminal, run $VISUAL/$EDITOR on a temp
+                                // file, the edited content replaces the
+                                // input (upstream `editor.external`).
+                                super::TuiAction::ExternalEditor(text) => {
+                                    run_external_editor(
+                                        &mut term, &reader_pause, &text, app,
+                                    );
+                                }
+                                // E5S10: /reload — re-read keybindings,
+                                // settings, skills, prompts and themes
+                                // (upstream semantics).
+                                super::TuiAction::Reload => match (cmds.reload)() {
+                                    Ok(o) => {
+                                        app.kb = o.kb;
+                                        if let Some(t) = o.theme {
+                                            app.theme = t;
+                                            app.last_error = None;
+                                        }
+                                        if let Some(e) = o.theme_error {
+                                            app.last_error =
+                                                Some(format!("theme: {e}"));
+                                        }
+                                        if let Some(h) = o.hide_thinking {
+                                            app.hide_thinking = h;
+                                        }
+                                        app.skills = o.skills;
+                                        app.templates = o.templates;
+                                        app.refresh_slash();
+                                        app.push_command_output(o.summary);
+                                    }
+                                    Err(e) => {
+                                        crate::corelog::line(&format!("[core] /reload: {e}"));
+                                        app.last_error =
+                                            Some(format!("reload: {e}"));
+                                    }
+                                },
+                                // E5S10: a settings field changed in the
+                                // menu — write the merge into settings.json
+                                // and apply the live effects.
+                                super::TuiAction::SaveSetting { field: _, path, value } => {
+                                    match super::settings_menu::write_setting(
+                                        &agent_dir, &path, value.clone(),
+                                    ) {
+                                        Ok(()) => {
+                                            // Live effects (upstream: the
+                                            // settings watcher applies them).
+                                            if path.len() == 1 {
+                                                match path[0].as_str() {
+                                                    "theme" => {
+                                                        if let Some(name) =
+                                                            super::theme::resolve_theme_setting(
+                                                                value.as_str(),
+                                                            )
+                                                        {
+                                                            match super::theme::Theme::load(
+                                                                &agent_dir, &name,
+                                                            ) {
+                                                                Ok(t) => {
+                                                                    app.theme = t;
+                                                                    app.last_error = None;
+                                                                }
+                                                                Err(e) => {
+                                                                    app.last_error = Some(
+                                                                        format!("theme: {e}"),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    "hideThinkingBlock" => {
+                                                        if let Some(b) = value.as_bool() {
+                                                            app.hide_thinking = b;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            let shown = match &value {
+                                                Value::String(s) => s.clone(),
+                                                other => other.to_string(),
+                                            };
+                                            app.push_command_output(format!(
+                                                "Saved {} = {shown}",
+                                                path.join(".")
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            crate::corelog::line(&format!(
+                                                "[core] settings: {e}"
+                                            ));
+                                            app.last_error =
+                                                Some(format!("settings: {e}"));
+                                        }
+                                    }
+                                }
                             }
                         }
                         dirty = true;
@@ -646,11 +784,98 @@ where
     execute!(
         term.backend_mut(),
         DisableBracketedPaste,
+        DisableMouseCapture,
         LeaveAlternateScreen
     )?;
     let _ = terminal::disable_raw_mode();
     let _ = reader.join();
     result
+}
+
+/// E5S10: the external-editor round trip (upstream `editor.external`,
+/// Ctrl+G): release the terminal (alt screen + raw mode + the stdin
+/// reader), run `$VISUAL`/`$EDITOR` on a temp file holding the editor's
+/// text, and put the edited content back (BOM + one trailing newline
+/// stripped — upstream). The editor failing leaves the text unchanged;
+/// no editor configured is the upstream notice. Multi-line content
+/// round-trips through the file (the PTY test drives a fake `$EDITOR`).
+fn run_external_editor(
+    term: &mut Terminal<TuiBackend>,
+    reader_pause: &Arc<AtomicBool>,
+    text: &str,
+    app: &mut super::TuiApp,
+) {
+    let argv: Vec<String> = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    if argv.is_empty() {
+        app.last_error = Some("No external editor: set $VISUAL or $EDITOR".into());
+        return;
+    }
+    let file = std::env::temp_dir().join(format!("pi-rust-editor-{}.md", std::process::id()));
+    if let Err(e) = write_private(&file, text) {
+        app.last_error = Some(format!("editor: {e}"));
+        return;
+    }
+    // Release the terminal: the editor owns the screen + stdin.
+    let _ = term.show_cursor();
+    let _ = std::io::Write::flush(term.backend_mut());
+    let _ = execute!(term.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal::disable_raw_mode();
+    reader_pause.store(true, Ordering::SeqCst);
+    let status = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .arg(&file)
+        .status();
+    reader_pause.store(false, Ordering::SeqCst);
+    let edited = match status {
+        Ok(s) if s.success() => std::fs::read_to_string(&file).ok(),
+        _ => None,
+    };
+    let _ = std::fs::remove_file(&file);
+    // Re-enter the TUI: the alt screen keeps the last frame (the ratatui
+    // diff stays valid), raw mode + bracketed paste come back.
+    let _ = terminal::enable_raw_mode();
+    let _ = execute!(
+        term.backend_mut(),
+        EnterAlternateScreen,
+        EnableBracketedPaste
+    );
+    match edited {
+        Some(edited) => {
+            // Upstream: strip the BOM + one trailing newline.
+            let edited = edited.strip_prefix('\u{feff}').unwrap_or(&edited);
+            let edited = edited.strip_suffix('\n').unwrap_or(edited);
+            app.input = edited.to_string();
+            app.cursor = (
+                app.input.matches('\n').count(),
+                app.input
+                    .rsplit('\n')
+                    .next()
+                    .map(|l| l.chars().count())
+                    .unwrap_or(0),
+            );
+            app.history_idx = None;
+            app.draft = None;
+            app.scroll = 0;
+        }
+        None => {
+            app.last_error = Some("The editor failed; the text is unchanged".into());
+        }
+    }
+}
+
+/// Write the editor's temp file private (0600 — it holds the user's
+/// prompt text; upstream writes the mkdtemp file with mode 0o600).
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 /// WP-1102 (D6): the blocking pre-TUI project-trust prompt — the upstream
