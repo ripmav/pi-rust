@@ -585,7 +585,7 @@ impl ModelDriver for BedrockDriver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::provider::mock;
 
@@ -664,7 +664,9 @@ mod tests {
     }
 
     /// Build a raw AWS event stream from (event type, JSON payload) pairs.
-    fn event_stream(events: &[(&str, &str)]) -> Vec<u8> {
+    /// E5S7: `pub(crate)` — the models.json per-family e2e tests build the
+    /// bedrock wire with it.
+    pub(crate) fn event_stream(events: &[(&str, &str)]) -> Vec<u8> {
         let mut out = Vec::new();
         for (etype, payload) in events {
             let mut headers = Vec::new();
@@ -792,7 +794,9 @@ mod tests {
     /// Build a full HTTP response with the binary event-stream body. The
     /// test payloads are valid UTF-8 (NULs are legal), so a String transport
     /// is lossless.
-    fn raw_response(body: &[u8]) -> Vec<u8> {
+    /// E5S7: `pub(crate)` — the models.json per-family e2e tests build the
+    /// bedrock wire response with it.
+    pub(crate) fn raw_response(body: &[u8]) -> Vec<u8> {
         // Byte-exact: totals >= 128 contain raw high bytes, so no String
         // transport (from_utf8_lossy would corrupt the framing).
         let mut out = format!(

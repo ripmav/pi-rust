@@ -1450,15 +1450,22 @@ mod tests {
         let big = vec![serde_json::json!({"role": "user", "content": "x".repeat(200)})];
         let e = enforce_input_limits(&limits, &big).unwrap_err().to_string();
         assert!(e.contains("maxRequestBytes"), "{e}");
-        // Image caps (pi-format image blocks).
+        // Image caps (pi-format image blocks) — no request-size cap here
+        // (the convos below serialize over the 100-byte cap above).
+        let img_limits: InputLimits = serde_json::from_value(serde_json::json!({
+            "images": {"maxPerMessage": 1, "maxPerRequest": 2}
+        }))
+        .unwrap();
         let img = |n: usize| {
             let blocks: Vec<serde_json::Value> = (0..n)
                 .map(|i| serde_json::json!({"type": "image", "data": format!("d{i}")}))
                 .collect();
             vec![serde_json::json!({"role": "user", "content": blocks})]
         };
-        enforce_input_limits(&limits, &img(1)).unwrap();
-        let e = enforce_input_limits(&limits, &img(2)).unwrap_err().to_string();
+        enforce_input_limits(&img_limits, &img(1)).unwrap();
+        let e = enforce_input_limits(&img_limits, &img(2))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("maxPerMessage"), "{e}");
         let two_msgs: Vec<serde_json::Value> = vec![
             serde_json::json!({"role": "user", "content": [
@@ -1466,7 +1473,7 @@ mod tests {
             serde_json::json!({"role": "user", "content": [
                 {"type": "image", "data": "b"}]}),
         ];
-        enforce_input_limits(&limits, &two_msgs).unwrap(); // 1 + 1 = 2 ≤ maxPerRequest
+        enforce_input_limits(&img_limits, &two_msgs).unwrap(); // 1 + 1 = 2 ≤ maxPerRequest
         let three: Vec<serde_json::Value> = vec![
             serde_json::json!({"role": "user", "content": [
                 {"type": "image", "data": "a"}]}),
@@ -1474,7 +1481,9 @@ mod tests {
                 {"type": "image", "data": "b"}, {"type": "image", "data": "c"}]}),
         ];
         // The second message has 2 images (> maxPerMessage 1).
-        let e = enforce_input_limits(&limits, &three).unwrap_err().to_string();
+        let e = enforce_input_limits(&img_limits, &three)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("maxPerMessage"), "{e}");
         // The catalog carries inputLimits (frozen snapshot — the registry
         // parses them into the typed surface).
@@ -1546,9 +1555,9 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "anthro/m1",
                 "newprov/m1",
                 "newprov/m2",
-                "anthro/m1",
                 "openai/proxy-only",
                 "opencode/beam-free",
                 "opencode/my-custom-id"
@@ -1841,5 +1850,270 @@ mod tests {
         // The "high" level params won over the base samplingParams.
         assert_eq!(body["temperature"], serde_json::json!(0.9));
         assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
+    }
+
+    fn json_http_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// E5S7 acceptance: e2e per wire API family — a models.json provider
+    /// whose `api` ≠ `openai-completions` builds a driver that streams
+    /// through its wire API (the E5S6/E5S13 driver machinery), end to end
+    /// through `build_driver` + the mock proxy (hermetic — no real
+    /// provider traffic). `sse` = a chunked SSE payload; `bytes` = a raw
+    /// response (the bedrock AWS event stream).
+    async fn e2e_family(
+        api: &str,
+        sse: Option<&str>,
+        bytes: Option<Vec<u8>>,
+        expect_path: &str,
+        expect_text: &str,
+        env: &[(&str, &str)],
+    ) {
+        for (k, v) in env {
+            std::env::set_var(k, v);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = match (sse, bytes) {
+            (Some(s), None) => {
+                crate::provider::mock::start_mock(crate::provider::mock::sse_response(s), tx).await
+            }
+            (None, Some(b)) => crate::provider::mock::start_mock_bytes(b, tx).await,
+            _ => panic!("exactly one response form"),
+        };
+        let prov = Provider {
+            id: "fam".into(),
+            base_url: Some(base),
+            api: Some(api.into()),
+            api_key: Some("fam-key".into()),
+            models: vec![Model {
+                id: "m1".into(),
+                api: api.into(),
+                provider: "fam".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let drv = build_driver(&prov, "m1", &tmpdir(), None, &wire())
+            .unwrap_or_else(|e| panic!("{api}: build_driver: {e}"));
+        let turn = drv
+            .complete(
+                &[serde_json::json!({"role": "user", "content": "hi"})],
+                Box::new(|_: crate::model::StreamDelta| {}),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{api}: stream: {e}"));
+        assert_eq!(turn.text.as_deref(), Some(expect_text), "{api}");
+        let rec = rx.recv().await.expect("mock recorded the request");
+        let first = rec.lines().next().unwrap_or_default().to_string();
+        assert!(first.contains(expect_path), "{api}: {first}");
+        for (k, _) in env {
+            std::env::remove_var(k);
+        }
+    }
+
+    /// E5S7: the openai-completions family (the E3S1 baseline — stays
+    /// green through the new dispatch).
+    #[tokio::test]
+    async fn e5s7_e2e_openai_completions_family() {
+        e2e_family(
+            "openai-completions",
+            Some(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\
+                 data: [DONE]\n",
+            ),
+            None,
+            "/chat/completions",
+            "ok",
+            &[],
+        )
+        .await;
+    }
+
+    /// E5S7: the openai-responses family (`POST {base}/responses`).
+    #[tokio::test]
+    async fn e5s7_e2e_openai_responses_family() {
+        e2e_family(
+            "openai-responses",
+            Some(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n\
+                 data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"ok\"}\n\n\
+                 data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+            ),
+            None,
+            "/responses",
+            "ok",
+            &[],
+        )
+        .await;
+    }
+
+    /// E5S7: the anthropic-messages family (`POST {base}/v1/messages`,
+    /// x-api-key auth).
+    #[tokio::test]
+    async fn e5s7_e2e_anthropic_messages_family() {
+        e2e_family(
+            "anthropic-messages",
+            Some(
+                "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":4}}}\n\n\
+                 event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n\
+                 event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+                 event: content_block_stop\ndata: {\"index\":0}\n\n\
+                 event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            ),
+            None,
+            "/v1/messages",
+            "ok",
+            &[],
+        )
+        .await;
+    }
+
+    /// E5S7: the google-generative-ai family
+    /// (`POST {base}/models/{id}:streamGenerateContent?alt=sse`).
+    #[tokio::test]
+    async fn e5s7_e2e_google_generative_ai_family() {
+        e2e_family(
+            "google-generative-ai",
+            Some(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]}}]}\n\n\
+                 data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2,\"totalTokenCount\":7}}\n\n",
+            ),
+            None,
+            "/models/m1:streamGenerateContent",
+            "ok",
+            &[],
+        )
+        .await;
+    }
+
+    /// E5S7: the mistral-conversations family (`POST {base}/v1/chat/completions`).
+    #[tokio::test]
+    async fn e5s7_e2e_mistral_conversations_family() {
+        e2e_family(
+            "mistral-conversations",
+            Some(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: [DONE]\n\n",
+            ),
+            None,
+            "/v1/chat/completions",
+            "ok",
+            &[],
+        )
+        .await;
+    }
+
+    /// E5S7: the typesafe-system-one family (`POST {base}/systemone`,
+    /// the JSON classifier wire).
+    #[tokio::test]
+    async fn e5s7_e2e_typesafe_system_one_family() {
+        let body = r#"{"answers":{"verdict":{"type":"choice","choice":"yes"}},"usage":{"input_tokens":3,"output_tokens":1}}"#;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base =
+            crate::provider::mock::start_mock(json_http_response(body), tx).await;
+        let prov = Provider {
+            id: "fam".into(),
+            base_url: Some(base),
+            api: Some("typesafe-system-one".into()),
+            api_key: Some("fam-key".into()),
+            models: vec![Model {
+                id: "m1".into(),
+                api: "typesafe-system-one".into(),
+                provider: "fam".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let drv = build_driver(&prov, "m1", &tmpdir(), None, &wire()).unwrap();
+        let turn = drv
+            .complete(
+                &[serde_json::json!({"role": "user", "content": "hi"})],
+                Box::new(|_: crate::model::StreamDelta| {}),
+            )
+            .await
+            .expect("stream");
+        assert_eq!(turn.text.as_deref(), Some("verdict: yes"));
+        let rec = rx.recv().await.unwrap();
+        assert!(rec.lines().next().unwrap_or_default().contains("/systemone"), "{rec}");
+    }
+
+    /// E5S7: the bedrock-converse-stream family — the env-credential seam
+    /// + the provider `baseUrl` endpoint override (the mock), the AWS
+    /// event-stream wire (`POST {base}/model/{id}/converse-stream`).
+    #[tokio::test]
+    async fn e5s7_e2e_bedrock_converse_stream_family() {
+        let events = crate::provider::bedrock::tests::event_stream(&[
+            ("messageStart", r#"{"messageStart":{"role":"assistant"}}"#),
+            (
+                "contentBlockDelta",
+                r#"{"contentBlockDelta":{"delta":{"text":"ok"}}}"#,
+            ),
+            (
+                "messageStop",
+                r#"{"messageStop":{"stopReason":"end_turn"}}"#,
+            ),
+            (
+                "metadata",
+                r#"{"metadata":{"usage":{"inputTokens":4,"outputTokens":2}}}"#,
+            ),
+        ]);
+        e2e_family(
+            "bedrock-converse-stream",
+            None,
+            Some(crate::provider::bedrock::tests::raw_response(&events)),
+            "/model/m1/converse-stream",
+            "ok",
+            &[
+                ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE"),
+                ("AWS_SECRET_ACCESS_KEY", "secret"),
+            ],
+        )
+        .await;
+    }
+
+    /// E5S7: bedrock without the env credentials is a typed error naming
+    /// the missing var (no crash, no silent no-auth).
+    #[test]
+    fn e5s7_bedrock_without_env_credentials_is_typed() {
+        // The credentials are absent in the test env (never set here).
+        let prov = Provider {
+            id: "br".into(),
+            base_url: Some("http://x".into()),
+            api: Some("bedrock-converse-stream".into()),
+            api_key: Some("k".into()),
+            models: vec![Model {
+                id: "m1".into(),
+                api: "bedrock-converse-stream".into(),
+                provider: "br".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let e = build_driver(&prov, "m1", &tmpdir(), None, &wire())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("AWS_ACCESS_KEY_ID") || e.contains("AWS_SECRET_ACCESS_KEY"),
+            "{e}"
+        );
+        // authHeader on the SigV4 wire: typed rejection.
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret");
+        let auth = Provider {
+            auth_header: Some(true),
+            ..prov.clone()
+        };
+        let e = build_driver(&auth, "m1", &tmpdir(), None, &wire())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("SigV4"), "{e}");
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
     }
 }
