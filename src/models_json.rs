@@ -639,10 +639,15 @@ fn apply_model_override(m: &mut Model, ov: &ModelOverride) {
     if let Some(sp) = ov.sampling_params.as_ref() {
         m.sampling_params = Some(merge_objects(m.sampling_params.as_ref(), Some(sp)));
     }
+    // samplingParamsByThinkingLevel: PER-LEVEL merge — upstream
+    // `mergeSamplingParamsByThinkingLevel` does
+    // `merged[level] = {...base?.[level], ...params}` (the plain
+    // `merge_objects` replaced the whole level entry, dropping the
+    // base's keys inside it — E5S7 bug round 1 LOW 5b).
     if let Some(sbl) = ov.sampling_params_by_thinking_level.as_ref() {
-        m.sampling_params_by_thinking_level = Some(merge_objects(
+        m.sampling_params_by_thinking_level = Some(merge_sampling_params_by_level(
             m.sampling_params_by_thinking_level.as_ref(),
-            Some(sbl),
+            sbl,
         ));
     }
     m.compat = Some(crate::provider::compat::Compat::merge(
@@ -730,6 +735,40 @@ fn merge_objects(
         }
         _ => over.clone(),
     }
+}
+
+/// E5S7 bug round 1 (LOW 5b): upstream `mergeSamplingParamsByThinkingLevel`
+/// (provider-composer.ts) — per level: the override's level params merge
+/// over the base's SAME-LEVEL params (`merged[level] = {...base?.[level],
+/// ...params}`). Upstream iterates the fixed level list — an unknown level
+/// key in the override is dropped (parity); every base level survives.
+fn merge_sampling_params_by_level(
+    base: Option<&serde_json::Value>,
+    over: &serde_json::Value,
+) -> serde_json::Value {
+    const LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let Some(om) = over.as_object() else {
+        // The override is not an object — it replaces the base wholesale
+        // (upstream's spread semantics for a non-object).
+        return over.clone();
+    };
+    let mut out = match base {
+        Some(b) if b.is_object() => b.clone(),
+        _ => serde_json::json!({}),
+    };
+    let Some(outm) = out.as_object_mut() else {
+        return over.clone();
+    };
+    for level in LEVELS {
+        if let Some(params) = om.get(*level) {
+            let merged_level = match outm.get(*level) {
+                Some(b) => merge_objects(Some(b), Some(params)),
+                _ => params.clone(),
+            };
+            outm.insert((*level).to_string(), merged_level);
+        }
+    }
+    out
 }
 
 /// E5S7: enforce the model's `inputLimits` (models-configuration.md
@@ -1468,6 +1507,60 @@ mod tests {
         // A model WITHOUT an override is untouched.
         let untouched = registry.resolve("anthropic", "claude-haiku-4-5").unwrap();
         assert_eq!(untouched.cost.input, 1.0);
+    }
+
+    /// E5S7 bug round 1 (LOW 5b) regression: the override's
+    /// `samplingParamsByThinkingLevel` merges PER LEVEL (upstream
+    /// `mergeSamplingParamsByThinkingLevel`: `merged[level] =
+    // {...base?.[level], ...params}`) — the base's keys inside a level
+    /// survive; upstream iterates the fixed level list (an unknown level
+    /// key in the override is dropped — parity).
+    #[test]
+    fn e5s7_model_overrides_sampling_by_level_merge_per_level() {
+        let d = tmpdir();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{
+  "providers": {
+    "lvl2": {
+      "baseUrl": "http://x",
+      "api": "openai-completions",
+      "models": [{
+        "id": "m1",
+        "samplingParamsByThinkingLevel": {
+          "low": {"temperature": 0.1, "top_p": 0.8},
+          "off": {"temperature": 0.2}
+        }
+      }],
+      "modelOverrides": {
+        "m1": {
+          "samplingParamsByThinkingLevel": {
+            "low": {"top_p": 0.5},
+            "high": {"temperature": 0.9},
+            "weird": {"temperature": 1.0}
+          }
+        }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mj = load(&d).unwrap();
+        let mut registry = ModelRegistry::bundled().merged_with(&mj.core_models());
+        mj.apply_model_overrides(&mut registry);
+        let m = registry.resolve("lvl2", "m1").unwrap();
+        let sbl = m.sampling_params_by_thinking_level.as_ref().unwrap();
+        // The shared level merges per key: the base's `temperature` survives,
+        // the override's `top_p` wins.
+        assert_eq!(sbl["low"]["temperature"], serde_json::json!(0.1));
+        assert_eq!(sbl["low"]["top_p"], serde_json::json!(0.5));
+        // A base-only level survives untouched.
+        assert_eq!(sbl["off"]["temperature"], serde_json::json!(0.2));
+        // An override-only level is added.
+        assert_eq!(sbl["high"]["temperature"], serde_json::json!(0.9));
+        // Unknown level keys are dropped (upstream's fixed level list).
+        assert!(sbl.get("weird").is_none());
     }
 
     /// E5S7: `enforce_input_limits` — the request-size + image caps are

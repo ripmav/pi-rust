@@ -160,7 +160,10 @@ pub struct Compat {
 impl Compat {
     /// Per-field override merge: `over` wins where set, `base` fills the
     /// rest (upstream `getCompat`: model values override provider values per
-    /// field).
+    /// field). The nested `chat_template_*` objects merge per key —
+    /// upstream `mergeCompat` does `{...baseValue, ...overrideValue}` for
+    /// them (E5S7 bug round 1 LOW 5: wholesale replacement silently dropped
+    /// the base's keys inside the object).
     pub fn merge(base: Option<&Compat>, over: Option<&Compat>) -> Compat {
         macro_rules! pick {
             ($get:expr) => {
@@ -185,8 +188,14 @@ impl Compat {
             supports_finish_reason: pick!(|c: &Compat| c.supports_finish_reason),
             supports_temperature: pick!(|c: &Compat| c.supports_temperature),
             force_adaptive_thinking: pick!(|c: &Compat| c.force_adaptive_thinking),
-            chat_template_kwargs: pick!(|c: &Compat| c.chat_template_kwargs.clone()),
-            chat_template_args: pick!(|c: &Compat| c.chat_template_args.clone()),
+            chat_template_kwargs: merge_json_object(
+                base.and_then(|c| c.chat_template_kwargs.as_ref()),
+                over.and_then(|c| c.chat_template_kwargs.as_ref()),
+            ),
+            chat_template_args: merge_json_object(
+                base.and_then(|c| c.chat_template_args.as_ref()),
+                over.and_then(|c| c.chat_template_args.as_ref()),
+            ),
         }
     }
 
@@ -207,6 +216,28 @@ impl Compat {
 /// Upstream `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`
 /// (`openai-prompt-cache.ts`): the cache key is the session id, clamped.
 pub const PROMPT_CACHE_KEY_MAX_CHARS: usize = 64;
+
+/// E5S7 bug round 1 (LOW 5): the nested-object merge of `Compat::merge` —
+/// upstream `mergeCompat` spreads the two values per key
+/// (`{...baseValue, ...overrideValue}`) for its nested compat fields.
+/// Both sides objects → per-key union (the override wins shared keys);
+/// otherwise `over` wins where set, else `base` (the per-field rule —
+/// upstream's top-level `{...base, ...override}` spread has the same shape
+/// for non-object values).
+fn merge_json_object(base: Option<&Value>, over: Option<&Value>) -> Option<Value> {
+    match (base, over) {
+        (Some(b), Some(o)) if b.is_object() && o.is_object() => {
+            let mut out = b.as_object().cloned().unwrap_or_default();
+            if let Some(om) = o.as_object() {
+                for (k, v) in om {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Some(Value::Object(out))
+        }
+        _ => over.or(base).cloned(),
+    }
+}
 
 /// Clamp the session id the way upstream `clampOpenAIPromptCacheKey` does
 /// (first 64 chars; `None` stays `None`).
@@ -314,6 +345,41 @@ mod tests {
         let merged = Compat::merge(Some(&layer1), Some(&model));
         assert_eq!(merged.thinking_format, Some(ThinkingFormat::Zai));
         assert_eq!(merged.supports_strict_mode, Some(false));
+    }
+
+    /// E5S7 bug round 1 (LOW 5a) regression: the nested `chat_template_*`
+    /// compat objects merge per key (upstream `mergeCompat`'s
+    /// `{...baseValue, ...overrideValue}` — one level: the named object's
+    /// top-level keys merge; a shared key's value replaces wholesale).
+    /// Before the fix the WHOLE object was replaced when the override set
+    /// it, silently dropping the base's other keys.
+    #[test]
+    fn merge_chat_template_objects_merge_per_key() {
+        let base: Compat = serde_json::from_value(json!({
+            "chatTemplateKwargs": {"enable_thinking": true, "preserve_thinking": false}
+        }))
+        .unwrap();
+        let over: Compat = serde_json::from_value(json!({
+            "chatTemplateKwargs": {"preserve_thinking": true}
+        }))
+        .unwrap();
+        let merged = Compat::merge(Some(&base), Some(&over));
+        let kwargs = merged.chat_template_kwargs.unwrap();
+        // The base's `enable_thinking` survives; the shared key takes the
+        // override's value (upstream spread: one level, wholesale per key).
+        assert_eq!(kwargs["enable_thinking"], json!(true));
+        assert_eq!(kwargs["preserve_thinking"], json!(true));
+        // One side missing → the other rides unchanged.
+        let only_over = Compat::merge(None, Some(&over));
+        assert_eq!(
+            only_over.chat_template_kwargs,
+            Some(json!({"preserve_thinking": true}))
+        );
+        let only_base = Compat::merge(Some(&base), None);
+        assert_eq!(
+            only_base.chat_template_kwargs,
+            Some(json!({"enable_thinking": true, "preserve_thinking": false}))
+        );
     }
 
     /// E5S7 bug round 1 (MED 3) regression: `modelOverrides.compat` is the
