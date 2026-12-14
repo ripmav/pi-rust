@@ -95,5 +95,41 @@ Beim Pin vorhanden, jetzt **entfernt** (Nachfolger ist `p4`).
 - **Relevant:** die Kern-Änderungen in `packages/coding-agent` (116 src-Dateien + 7 neu) — `pi-rust` ist ein Rust-Port genau dieses Kerns. Die CHANGELOG-Punkte (Windows-Shell-Caching, Unicode-Pfade, `ModelRuntime.dispose()`, llama thinking levels) sind die Kandidaten für einen künftigen Abgleich.
 - **Nicht relevant:** die neuen Apps `p2`/`p4` + `chord`/`durable` sind server-basierte Konzepte **außerhalb** des Kerns, den `pi-rust` portiert.
 
+## 5. Sicherheits-relevante Änderungen (Upstream seit Pin)
+
+Abgedeckt: CHANGELOG + alle **129** sicherheits-sensitiven Dateien + die Kern-Diffs. **Keine Hinweise darauf, dass der Upstream eine *neue* Schwachstelle eingeschleppt hat** — das Gesehene sind überwiegend *Fixes*. (Ein vollständiger Audit von 5458 Dateien war nicht leistbar.)
+
+### A. Dependency-Sicherheits-Updates (Node-spezifisch)
+
+| Paket | Wechsel | Advisory |
+|---|---|---|
+| `cross-spawn` | 7.0.6 → **7.1.2** | **GHSA-ghv9-86vm-4v8m** — *Command Injection* beim Spawnen von Batch-Dateien über `cmd.exe` (Windows). MCP-`command` mit eingebetteten Args (`"npx -y foo"`) wird jetzt als *ein* Befehl gequotet und schlägt fehl — Args müssen in `args`. |
+| `undici` | → **8.12.4** | 6 GHSA-Advisories (GHSA-mqg3-3v4r-cm32, -7xg3-fphp-28hg, -5rm8-gv32-r954, -9v6h-8rgp-m69f, -3g9m-rv3r-w5w2, -r4pc-4jcp-7pqc). |
+
+### B. Auth / Credential-Handling (Kern)
+
+- **OAuth-Login-Verlust behoben** (#11692): kein Verlust beim Exit während eines Token-Refreshs nach `/new`/`/resume`/`/fork`/RPC `new_session`. `ModelRuntime.dispose()` wartet auf laufende Credential-Writes.
+- `auth-storage.ts` (+7), `credential-print.ts` (±2); `/login`-Status für fehlgeschlagene `!command`-Keys (#12164).
+- **ssh `BatchMode=yes`** (#8417/#13081): kein Passphrase-Prompt über der TUI beim Startup-Update-Check.
+
+### C. Privilege-Escalation-Prävention (NEU — OSC 7577)
+
+Der neue Program-Resume-Reporter (`program-resume-reporter.ts`, Spec [superlogical.com/rex](https://www.superlogical.com/rex/docs/build/program-resume)):
+
+1. **Pi entfernt `OSC7577_TOKEN` aus der Umgebung jedes gestarteten Prozesses** — ein Kind kann den Resume-Command nicht ersetzen oder (wenn es mit *weniger* Rechten läuft) einen registrieren, der später mit den *vollen* Rechten läuft.
+2. Der Resume-Command **wiederholt die Restriktions-/Ressourcen-Flags** (`--tools`, `--no-extensions`, `-e`, `--skill`, `--system-prompt` …), damit ein Terminal nicht mit mehr Zugriff als vorher resumes.
+3. Reports werden mit `SHA-256(body‖token)` signiert (bewusst kein HMAC, damit Shell-Skripte mit `sha256sum` reporten können) — fremder Terminal-Output (`cat`/Logs/`ssh`) kann keine Commands registrieren.
+
+### D. Input-Validation / Prozess-Isolation
+
+- **MCP-OAuth-Callback-Server**: antwortet **400** statt zu werfen bei nicht-URL-Request-Targets.
+- **git/npm-Ausgabe-Capture** (#11264): git/ssh können in interaktivem Mode nicht mehr prompten; ein Paket das Passwort/Passphrase braucht, scheitert mit Hint.
+- **Project-Trust**: Trust-Prompt reportet `kind=permission` (OSC 7501).
+
+### Relevanz für `pi-rust`
+
+- **A:** Node-spezifisch (cross-spawn/undici) — `pi-rust` (Rust) nutzt beides nicht. Übertragbar ist nur das *Muster*: MCP-`command` mit eingebetteten Args unter Windows absichern.
+- **B/C/D:** nur relevant, wenn `pi-rust` dieselben Flächen hat (OAuth-Refresh-beim-Exit, Program-Resume, MCP-Callback-Validation) — siehe Parity-Gap-Check.
+
 ---
 *Assisted-by: qwen4-35b-a3b (low) via pi*
