@@ -1115,8 +1115,16 @@ pub fn resolve_template(value: &str) -> Result<String> {
                     {
                         let name: String = c[i + 2..end].iter().collect();
                         match std::env::var(&name) {
-                            Ok(v) => out.push_str(&v),
-                            Err(_) => bail!("apiKey references env var {name} which is not set"),
+                            Ok(v) if !v.is_empty() => out.push_str(&v),
+                            // E5S7 bug round 1 (LOW 6): upstream
+                            // `resolveEnvConfigValue` (`env?.[name] ||
+                            // process.env[name] || undefined`) — an EMPTY
+                            // value is falsy → unset → the typed resolve
+                            // error (an empty CI var must not ride an empty
+                            // `Bearer `/header onto the wire).
+                            _ => bail!(
+                                "env var {name} is not set (an empty value counts as unset)"
+                            ),
                         }
                         i = end + 1;
                     }
@@ -1134,8 +1142,11 @@ pub fn resolve_template(value: &str) -> Result<String> {
                 }
                 let name: String = c[i + 1..end].iter().collect();
                 match std::env::var(&name) {
-                    Ok(v) => out.push_str(&v),
-                    Err(_) => bail!("apiKey references env var {name} which is not set"),
+                    Ok(v) if !v.is_empty() => out.push_str(&v),
+                    // E5S7 bug round 1 (LOW 6): empty = unset (upstream
+                    // `resolveEnvConfigValue`) — typed error, never an
+                    // empty value on the wire.
+                    _ => bail!("env var {name} is not set (an empty value counts as unset)"),
                 }
                 i = end;
             }
@@ -1730,6 +1741,20 @@ mod tests {
             .to_string();
         assert!(e.contains("E3S1_TMPL_UNSET"), "{e}");
         assert!(!e.contains("$E3S1_TMPL_UNSET"), "no material: {e}");
+        // E5S7 bug round 1 (LOW 6) regression: an EMPTY env var counts as
+        // unset (upstream `resolveEnvConfigValue`: `"" || ... || undefined`)
+        // — a typed error, never an empty value on the wire.
+        std::env::set_var("E3S1_TMPL_EMPTY", "");
+        let e = resolve_template("$E3S1_TMPL_EMPTY")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("E3S1_TMPL_EMPTY"), "{e}");
+        assert!(!e.contains("$E3S1_TMPL_EMPTY"), "no material: {e}");
+        let e = resolve_template("pre-${E3S1_TMPL_EMPTY}-post")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("E3S1_TMPL_EMPTY"), "{e}");
+        std::env::remove_var("E3S1_TMPL_EMPTY");
     }
 
     fn base_prov(api: &str) -> Provider {
