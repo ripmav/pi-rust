@@ -13,15 +13,21 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub mod commands;
+pub mod completion;
 pub mod dialog;
 pub mod keybindings;
 pub mod markdown;
 pub mod pane;
 pub mod picker;
+pub mod settings_menu;
+pub mod termcaps;
 pub mod terminal;
 pub mod theme;
 
-use crossterm::event::{Event as TermEvent, KeyCode, KeyModifiers};
+use crossterm::event::{
+    Event as TermEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use std::cell::Cell;
 
 /// WP-609: which picker is open (routes the selection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,6 +122,38 @@ pub struct TuiApp {
     /// E5S20: the status bar's usage stats (from the core's `usage` event,
     /// per turn).
     pub usage: UsageStats,
+    /// E5S10: the terminal capabilities (image protocol / truecolor /
+    /// hyperlinks) — gates the inline-image emit; the LinkWriter in the
+    /// terminal adapter gates the OSC 8 wrapping.
+    pub caps: termcaps::Caps,
+    /// E5S10: the in-flight mouse selection (transcript-area cell coords,
+    /// 0-based): press sets the anchor, drag moves the focus, release
+    /// copies the rectangle (OSC 52) and clears it.
+    pub sel: Option<(MouseEvent, MouseEvent)>,
+    /// E5S10: the Tab file-completion cycle state (None = idle).
+    pub tab: Option<TabCycle>,
+    /// E5S10: the `/settings` menu fields (the v0 surface; the menu opens
+    /// a clone — saving updates both).
+    pub settings_fields: Vec<settings_menu::SettingsField>,
+    /// E5S10: the open `/settings` menu (modal: keys route to it).
+    pub settings: Option<settings_menu::SettingsMenu>,
+    /// E5S10: terminal escape sequences to emit (OSC 7501 program status,
+    /// OSC 52 clipboard writes, kitty/iterm2 image transmissions) — the
+    /// terminal adapter drains them onto the output stream each loop turn.
+    pub outgoing: Vec<String>,
+    /// E5S10: the largest scroll offset the current render supports (set
+    /// by `render_to`; the wheel scroll clamps against it).
+    pub max_scroll: Cell<usize>,
+}
+
+/// E5S10: the Tab file-completion cycle: the candidate list for the token
+/// at `start` (byte offset in the input), the currently applied candidate
+/// (`last` — the next Tab advances past it).
+pub struct TabCycle {
+    pub candidates: Vec<String>,
+    pub idx: usize,
+    pub start: usize,
+    pub last: String,
 }
 
 /// E5S20: the status bar's usage line (upstream footer.ts stats parts,
@@ -271,6 +309,41 @@ pub enum TuiAction {
     /// WP-705: a registered extension shortcut (ready.shortcuts); the key
     /// string as registered (the terminal sends it back over the bridge).
     BridgeShortcut { key: String },
+    /// E5S10: `app.editor.external` (Ctrl+G) — the terminal runs
+    /// `$VISUAL`/`$EDITOR` on the text in a temp file and the edited
+    /// content replaces the editor (upstream `editor.external`).
+    ExternalEditor(String),
+    /// E5S10: `/reload` — re-read keybindings, settings, skills, prompts
+    /// and themes (upstream semantics); the outcome carries what to apply.
+    Reload,
+    /// E5S10: a settings field changed in the menu — the terminal writes
+    /// the merge into settings.json and applies the live effects.
+    SaveSetting {
+        field: usize,
+        path: Vec<String>,
+        value: Value,
+    },
+}
+
+/// E5S10: the `/reload` outcome (upstream: "Reload keybindings,
+/// extensions, skills, prompts, themes, and context files" — the v0 slice
+/// re-reads everything the TUI holds; extensions reload with the sidecar
+/// restart, documented as the remaining slice).
+pub struct ReloadOutcome {
+    /// The re-loaded keybindings (a load error keeps the old ones — the
+    /// summary names the problem).
+    pub kb: keybindings::KeybindingManager,
+    /// The theme the `theme` setting now resolves to (None: unchanged or
+    /// the setting is unset).
+    pub theme: Option<theme::Theme>,
+    /// The `theme` setting load error (the old theme stays).
+    pub theme_error: Option<String>,
+    /// The `hideThinkingBlock` setting (None: unchanged).
+    pub hide_thinking: Option<bool>,
+    pub skills: Vec<crate::skills::Skill>,
+    pub templates: Vec<crate::templates::Template>,
+    /// The transcript summary line (upstream status).
+    pub summary: String,
 }
 
 /// E5S5 slice 2: the session-lifecycle operations (the upstream
@@ -324,6 +397,10 @@ pub struct SessionCmds {
     /// `/mcp` (E5S9): the MCP server status report (upstream
     /// `formatStatus` — state, tools, errors per configured server).
     pub mcp_status: Box<dyn FnMut() -> String + Send>,
+    /// `/reload` (E5S10): re-read keybindings, settings, skills, prompts
+    /// and themes from the agent dir (upstream semantics; the closure owns
+    /// the discovery inputs — the terminal applies the outcome).
+    pub reload: Box<dyn FnMut() -> Result<ReloadOutcome, String> + Send>,
 }
 
 impl TuiApp {
@@ -462,8 +539,10 @@ impl TuiApp {
         for action in [
             "tui.input.submit",
             "tui.input.newLine",
+            "tui.input.tab",
             "app.clear",
             "app.exit",
+            "app.editor.external",
             "tui.select.up",
             "tui.select.down",
             "tui.select.confirm",
@@ -502,6 +581,27 @@ impl TuiApp {
                 self.leave_history();
                 self.scroll = 0;
                 return Some(TuiAction::SwitchTheme(args.to_string()));
+            }
+            // E5S10: /settings — the v0 settings surface, editable in-TUI
+            // (the menu is modal; saving routes SaveSetting to the terminal,
+            // which owns the settings.json write).
+            "settings" => {
+                clear(self);
+                self.slash = None;
+                if self.settings_fields.is_empty() {
+                    self.set_cmd_error("no settings available");
+                    return None;
+                }
+                self.settings = Some(settings_menu::SettingsMenu::new(
+                    self.settings_fields.clone(),
+                ));
+                return None;
+            }
+            // E5S10: /reload — re-read keybindings, settings, skills,
+            // prompts and themes (upstream semantics).
+            "reload" => {
+                clear(self);
+                return Some(TuiAction::Reload);
             }
             "quit" => {
                 self.exit = true;
@@ -833,6 +933,14 @@ impl TuiApp {
             // E5S2: upstream default — thinking blocks visible.
             hide_thinking: false,
             usage: UsageStats::default(),
+            // E5S10: the terminal capabilities + the advanced-feature state.
+            caps: termcaps::detect(),
+            sel: None,
+            tab: None,
+            settings_fields: Vec::new(),
+            settings: None,
+            outgoing: Vec::new(),
+            max_scroll: Cell::new(0),
         }
     }
 
@@ -1317,6 +1425,14 @@ impl TuiApp {
     /// Delete / ctrl+d char forward (ctrl+d still exits with an empty
     /// editor outside editor sessions), left/right/home/end caret.
     pub fn handle_key(&mut self, ev: TermEvent) -> Option<TuiAction> {
+        // E5S10: the open `/settings` menu is modal (keys route to it;
+        // mouse is inert while it owns the screen).
+        if self.settings.is_some() {
+            if let TermEvent::Key(k) = &ev {
+                return self.settings_key(k);
+            }
+            return None;
+        }
         // WP-1006: an open pane (like a dialog) is the active input target.
         if self.dialog.is_some() || self.pane.is_some() {
             return None;
@@ -1329,6 +1445,13 @@ impl TuiApp {
             TermEvent::Paste(text) => {
                 self.paste_at(&text);
                 self.scroll = 0;
+                None
+            }
+            // E5S10: mouse — scroll-wheel scrolling + rectangle selection
+            // with copy-on-select (OSC 52); the picker/dialog/pane guards
+            // above keep their key ownership.
+            TermEvent::Mouse(m) => {
+                self.handle_mouse(&m);
                 None
             }
             TermEvent::Key(k) => {
@@ -1392,6 +1515,20 @@ impl TuiApp {
                     return None;
                 }
             }
+            // E5S10: Tab = file-path completion in the editor (upstream
+            // `tui.input.tab`; complete from the token's directory, the
+            // next Tab cycles). The slash menu owns Enter — v0 leaves Tab
+            // inert there. Checked before the cycle-state clear below (the
+            // Tab key must not wipe its own cycle state).
+            if kb.matches(&k, "tui.input.tab") {
+                if self.slash.is_none() && self.editor_session.is_none() {
+                    self.tab_complete();
+                }
+                return None;
+            }
+            // E5S10: any other key ends the completion cycle (the next
+            // Tab re-extracts the token).
+            self.tab = None;
             if kb.matches(&k, "tui.editor.deleteWordBackward") {
                 self.delete_word_backward();
                 return None;
@@ -1468,6 +1605,17 @@ impl TuiApp {
             // deleteCharForward (inside editor sessions always).
             if kb.matches(&k, "app.exit") && self.input.trim().is_empty() {
                 self.exit = true;
+                return None;
+            }
+            // E5S10: ctrl+g — open the editor's text in $VISUAL/$EDITOR
+            // (upstream `app.editor.external`; the terminal runs the
+            // editor and the edited content replaces the input).
+            if kb.matches(&k, "app.editor.external") {
+                if self.input.trim().is_empty() {
+                    self.push_command_output("Nothing to edit here".into());
+                } else {
+                    return Some(TuiAction::ExternalEditor(self.input.clone()));
+                }
                 return None;
             }
             if kb.matches(&k, "tui.editor.deleteCharForward") {
@@ -1673,7 +1821,12 @@ impl TuiApp {
                 self.transcript.push(Msg { role: "tool", text });
                 self.scroll = 0;
             }
-            Some("agent_start") => self.pending = true,
+            Some("agent_start") => {
+                self.pending = true;
+                // E5S10: the OSC 7501 program status (upstream
+                // program-status.ts) — terminals without it ignore it.
+                self.outgoing.push(termcaps::program_status("working"));
+            }
             // E5S20: per-turn usage + context usage for the status bar.
             Some("usage") => {
                 self.usage = UsageStats {
@@ -1694,6 +1847,41 @@ impl TuiApp {
             Some("agent_end") => {
                 self.pending = false;
                 self.last_error = ev.get("error").and_then(Value::as_str).map(str::to_string);
+                // E5S10: the program status settles (error/done).
+                let state = if ev.get("error").and_then(Value::as_str).is_some() {
+                    "error"
+                } else {
+                    "done"
+                };
+                self.outgoing.push(termcaps::program_status(state));
+            }
+            // E5S10: inline image display — the core emits an attachment's
+            // base64 (a `--image` attachment or a read-tool image result);
+            // a kitty/iterm2 terminal renders it inline, every other
+            // terminal keeps the existing note-line fallback (the transcript
+            // line renders either way).
+            Some("image") => {
+                let mime = ev.get("mime").and_then(Value::as_str).unwrap_or("image");
+                let data = ev.get("data").and_then(Value::as_str).unwrap_or_default();
+                let note = ev
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Attached image [{mime}]"));
+                self.transcript.push(Msg {
+                    role: "image",
+                    text: note,
+                });
+                match self.caps.images {
+                    Some(termcaps::ImageProtocol::Kitty) => {
+                        self.outgoing.push(termcaps::encode_kitty(data))
+                    }
+                    Some(termcaps::ImageProtocol::Iterm2) => {
+                        self.outgoing.push(termcaps::encode_iterm2(data))
+                    }
+                    None => {}
+                }
+                self.scroll = 0;
             }
             Some("extension_error") => {
                 self.last_error = ev
@@ -1763,9 +1951,10 @@ impl TuiApp {
         }
     }
 
-    /// Render into the given buffer at the given area (in-process testable).
-    pub fn render_to(&self, buf: &mut Buffer, area: Rect) {
-        let (w, h) = (area.width as usize, area.height as usize);
+    /// E5S10: the layout split (transcript, input, status rows) — shared
+    /// by `render_to` and the mouse selection mapping.
+    fn layout_dims(&self) -> (usize, usize, usize) {
+        let h = self.size.1 as usize;
         let status_h = 1usize.min(h);
         // WP-605: the editor pane grows with the input (title + hint rows
         // while an `editor` dialog runs in the pane).
@@ -1780,6 +1969,202 @@ impl TuiApp {
         let input_h =
             (input_rows + editor_chrome + menu_rows).min(h.saturating_sub(status_h).max(1));
         let transcript_h = h.saturating_sub(status_h).saturating_sub(input_h);
+        (transcript_h, input_h, status_h)
+    }
+
+    /// E5S10: route one key to the open `/settings` menu.
+    fn settings_key(&mut self, k: &crossterm::event::KeyEvent) -> Option<TuiAction> {
+        let action = self.settings.as_mut()?.handle_key(k);
+        match action {
+            None => None,
+            Some(settings_menu::SettingsAction::Closed) => {
+                self.settings = None;
+                None
+            }
+            Some(settings_menu::SettingsAction::Error(e)) => {
+                self.set_cmd_error(&e);
+                None
+            }
+            Some(settings_menu::SettingsAction::Save { field, path, value }) => {
+                // Keep the canonical field list in sync (a re-open shows
+                // the saved value).
+                if let Some(f) = self.settings_fields.get_mut(field) {
+                    f.updated(value.clone());
+                }
+                Some(TuiAction::SaveSetting { field, path, value })
+            }
+        }
+    }
+
+    /// E5S10: one mouse event — scroll-wheel scrolling (3 lines per
+    /// notch, upstream `wheel-scroll.ts` auto mode lands in the same
+    /// range) + rectangle selection with copy-on-select: release copies
+    /// the selected cells via OSC 52 (terminals without clipboard
+    /// passthrough ignore it — the documented v0 degrade path).
+    fn handle_mouse(&mut self, m: &MouseEvent) {
+        match m.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll = (self.scroll + 3).min(self.max_scroll.get());
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll = self.scroll.saturating_sub(3);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.sel = Some((*m, *m));
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((_, focus)) = self.sel.as_mut() {
+                    *focus = *m;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some((_, focus)) = self.sel.as_mut() {
+                    *focus = *m;
+                }
+                if let Some(text) = self.selection_text() {
+                    self.outgoing.push(termcaps::osc52_copy(&text));
+                    self.push_command_output("Copied selection".into());
+                }
+                self.sel = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// E5S10: the selected rectangle as text (the v0 selection model:
+    /// rectangle drag → the rendered transcript cells inside it →
+    /// clipboard). `None` when the selection left the transcript area or
+    /// covers no text.
+    fn selection_text(&self) -> Option<String> {
+        let (press, focus) = self.sel.as_ref()?;
+        let (transcript_h, _, _) = self.layout_dims();
+        let r0 = press.row.min(focus.row) as usize;
+        let r1 = press.row.max(focus.row) as usize;
+        let c0 = press.column.min(focus.column) as usize;
+        let c1 = press.column.max(focus.column) as usize;
+        if r1 >= transcript_h {
+            return None;
+        }
+        let lines = self.transcript_lines();
+        let total = lines.len();
+        let start = total
+            .saturating_sub(transcript_h)
+            .saturating_sub(self.scroll);
+        let mut out: Vec<String> = Vec::new();
+        for row in r0..=r1 {
+            let Some(line) = lines.get(start + row) else {
+                continue;
+            };
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let seg: String = text
+                .chars()
+                .enumerate()
+                .filter(|(i, _)| *i >= c0 && *i <= c1)
+                .map(|(_, c)| c)
+                .collect();
+            let seg = seg.trim_end();
+            if !seg.is_empty() {
+                out.push(seg.to_string());
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out.join("\n"))
+        }
+    }
+
+    /// E5S10: Tab file completion (upstream autocomplete semantics: the
+    /// token under the cursor completes from its directory, repeated Tabs
+    /// cycle the candidates).
+    fn tab_complete(&mut self) {
+        let Some((start, token)) = completion::token_at(&self.input, self.cursor) else {
+            self.tab = None;
+            return;
+        };
+        // Cycling: the token at the same offset is the last-applied
+        // candidate — advance past it.
+        let next = self.tab.as_ref().and_then(|t| {
+            (t.start == start && token == t.last).then(|| {
+                let idx = (t.idx + 1) % t.candidates.len();
+                (idx, t.candidates[idx].clone())
+            })
+        });
+        if let Some((idx, cand)) = next {
+            completion::apply(&mut self.input, &mut self.cursor, start, &token, &cand);
+            if let Some(t) = self.tab.as_mut() {
+                t.idx = idx;
+                t.last = cand;
+            }
+            return;
+        }
+        let candidates = completion::candidates(&token, &self.cwd);
+        if candidates.is_empty() {
+            self.tab = None;
+            return;
+        }
+        let cand = candidates[0].clone();
+        completion::apply(&mut self.input, &mut self.cursor, start, &token, &cand);
+        self.tab = Some(TabCycle {
+            candidates,
+            idx: 0,
+            start,
+            last: cand,
+        });
+    }
+
+    /// The transcript rows (role-marked; user/assistant render as
+    /// markdown — WP-602; tool/system/image/thinking lines stay plain).
+    /// Shared by `render_to` and the mouse selection extraction.
+    fn transcript_lines(&self) -> Vec<Line<'_>> {
+        let mut lines: Vec<Line> = Vec::new();
+        for m in &self.transcript {
+            let (prefix, style): (&str, Style) = match m.role {
+                // WP-607: role prefixes from the active theme.
+                "user" => ("▸ ", self.theme.fg_bold("userMessageText")),
+                "assistant" => ("", Style::default()),
+                // E5S10: the image note line shares the tool styling (the
+                // pixels themselves go through the kitty/iterm2 emit).
+                "tool" | "image" => ("⚙ ", self.theme.fg("toolOutput")),
+                // E5S2: the thinking block — dimmed theme color;
+                // hidden mode collapses the run to the label (upstream
+                // `hiddenThinkingLabel`).
+                "thinking" => ("⏤ ", self.theme.fg("thinkingText")),
+                _ => ("· ", self.theme.fg("muted")),
+            };
+            let body: Vec<Line> = if matches!(m.role, "user" | "assistant") {
+                markdown::md_lines(&m.text, &self.theme)
+            } else if m.role == "thinking" && self.hide_thinking {
+                vec![Line::from(Span::styled(
+                    "Thinking...".to_string(),
+                    self.theme.fg("thinkingText"),
+                ))]
+            } else {
+                m.text.split('\n').map(markdown::plain_line).collect()
+            };
+            for (i, bl) in body.into_iter().enumerate() {
+                if i == 0 && !prefix.is_empty() {
+                    let mut spans = vec![Span::styled(prefix, style)];
+                    spans.extend(bl.spans);
+                    lines.push(Line::from(spans));
+                } else {
+                    lines.push(bl);
+                }
+            }
+        }
+        lines
+    }
+
+    /// Render into the given buffer at the given area (in-process testable).
+    pub fn render_to(&self, buf: &mut Buffer, area: Rect) {
+        let w = area.width as usize;
+        let (transcript_h, input_h, status_h) = self.layout_dims();
+        // WP-608: the slash menu rows (the input pane reserves them).
+        let menu_rows = self
+            .slash
+            .as_ref()
+            .map(|(items, _)| items.len().min(8))
+            .unwrap_or(0);
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1791,11 +2176,13 @@ impl TuiApp {
             .split(area);
 
         // Transcript: role-marked, word-wrapped, scrolled from the bottom.
-        // user/assistant messages render as markdown (WP-602); tool/system
-        // lines stay plain. While a dialog is open it occupies this area
-        // (WP-604).
+        // While a dialog is open it occupies this area (WP-604); the
+        // `/settings` menu is modal the same way (E5S10).
         let mut lines: Vec<Line> = Vec::new();
-        if let Some(p) = &self.picker {
+        if let Some(m) = &self.settings {
+            lines.push(Line::from(Span::raw("")));
+            lines.extend(m.render_lines(self.theme.fg_bold("accent"), self.theme.fg("muted")));
+        } else if let Some(p) = &self.picker {
             // WP-609: the picker occupies the transcript area.
             lines.extend(p.render_rows(
                 self.theme.fg_bold("accent"),
@@ -1811,38 +2198,7 @@ impl TuiApp {
             lines.push(Line::from(Span::raw("")));
             lines.extend(p.render_lines(self.size.0));
         } else {
-            for m in &self.transcript {
-                let (prefix, style): (&str, Style) = match m.role {
-                    // WP-607: role prefixes from the active theme.
-                    "user" => ("▸ ", self.theme.fg_bold("userMessageText")),
-                    "assistant" => ("", Style::default()),
-                    "tool" => ("⚙ ", self.theme.fg("toolOutput")),
-                    // E5S2: the thinking block — dimmed theme color;
-                    // hidden mode collapses the run to the label (upstream
-                    // `hiddenThinkingLabel`).
-                    "thinking" => ("⏤ ", self.theme.fg("thinkingText")),
-                    _ => ("· ", self.theme.fg("muted")),
-                };
-                let body: Vec<Line> = if matches!(m.role, "user" | "assistant") {
-                    markdown::md_lines(&m.text, &self.theme)
-                } else if m.role == "thinking" && self.hide_thinking {
-                    vec![Line::from(Span::styled(
-                        "Thinking...".to_string(),
-                        self.theme.fg("thinkingText"),
-                    ))]
-                } else {
-                    m.text.split('\n').map(markdown::plain_line).collect()
-                };
-                for (i, bl) in body.into_iter().enumerate() {
-                    if i == 0 && !prefix.is_empty() {
-                        let mut spans = vec![Span::styled(prefix, style)];
-                        spans.extend(bl.spans);
-                        lines.push(Line::from(spans));
-                    } else {
-                        lines.push(bl);
-                    }
-                }
-            }
+            lines.extend(self.transcript_lines());
         }
         if self.dialog.is_none()
             && self.pending
@@ -1858,7 +2214,23 @@ impl TuiApp {
         let start = total
             .saturating_sub(transcript_h)
             .saturating_sub(self.scroll);
-        let visible: Vec<Line> = lines[start..total.min(start + transcript_h)].to_vec();
+        let mut visible: Vec<Line> = lines[start..total.min(start + transcript_h)].to_vec();
+        // E5S10: the in-flight mouse selection highlights the covered
+        // cells (the theme `selectedBg`, the fg stays).
+        if let Some((press, focus)) = &self.sel {
+            let r0 = press.row.min(focus.row) as usize;
+            let r1 = press.row.max(focus.row) as usize;
+            let c0 = press.column.min(focus.column) as usize;
+            let c1 = press.column.max(focus.column) as usize;
+            let bg = self.theme.color("selectedBg");
+            for (row, line) in visible.iter_mut().enumerate() {
+                if (r0..=r1).contains(&row) {
+                    *line = sel_highlight(line, c0, c1, bg);
+                }
+            }
+        }
+        // E5S10: the wheel scroll clamps against the current render.
+        self.max_scroll.set(total.saturating_sub(transcript_h));
         Paragraph::new(visible)
             .wrap(Wrap { trim: true })
             .render(chunks[0], buf);
@@ -2004,6 +2376,44 @@ impl TuiApp {
 
 /// Middle-truncate `s` to `keep` chars, keeping the head and tail (what
 /// identifies a path). `keep` 0..=2 yields the ellipsis plus a tail slice.
+/// E5S10: the selection highlight — apply the theme `selectedBg` to the
+/// cells in `[c0, c1]` of the line (the fg stays; spans split at the
+/// rectangle edges).
+fn sel_highlight<'a>(line: &Line<'a>, c0: usize, c1: usize, bg: ratatui::style::Color) -> Line<'a> {
+    let mut out: Vec<Span> = Vec::new();
+    let mut col = 0usize;
+    for span in &line.spans {
+        let chars: Vec<char> = span.content.chars().collect();
+        let (start, end) = (col, col + chars.len());
+        col = end;
+        if end <= c0 || start > c1 || chars.is_empty() {
+            out.push(span.clone());
+            continue;
+        }
+        let sel_start = c0.saturating_sub(start);
+        let sel_end = (c1 + 1).saturating_sub(start).min(chars.len());
+        if sel_start > 0 {
+            out.push(Span::styled(
+                chars[..sel_start].iter().collect::<String>(),
+                span.style,
+            ));
+        }
+        let mut style = span.style;
+        style.bg = Some(bg);
+        out.push(Span::styled(
+            chars[sel_start..sel_end].iter().collect::<String>(),
+            style,
+        ));
+        if sel_end < chars.len() {
+            out.push(Span::styled(
+                chars[sel_end..].iter().collect::<String>(),
+                span.style,
+            ));
+        }
+    }
+    Line::from(out)
+}
+
 fn truncate_middle(s: &str, keep: usize) -> String {
     let cs: Vec<char> = s.chars().collect();
     if cs.len() <= keep {
@@ -3486,5 +3896,167 @@ mod tests {
         assert_eq!(app.handle_key(esc()), None);
         assert_eq!(app.handle_key(esc()), None);
         assert!(app.last_escape.is_none(), "armed only on an empty editor");
+    }
+
+    // ---- E5S10: advanced terminal features ----
+
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    fn mouse(kind: MouseEventKind, col: u16, row: u16) -> TermEvent {
+        TermEvent::Mouse(MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// The wheel scrolls the transcript (3 lines per notch, clamped at
+    /// the current render's maximum); the selection rectangle copies via
+    /// OSC 52 on release and reports in the transcript.
+    #[test]
+    fn e5s10_wheel_scroll_and_selection_copy() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        app.set_size(80, 24);
+        // 40 lines: the 22-row transcript shows the last 22 (max scroll 18).
+        for i in 0..40 {
+            app.apply_event(&json!({"kind":"model_output","text":format!("line {i:02}")}));
+        }
+        app.render_string(); // sets max_scroll
+        assert_eq!(app.max_scroll.get(), 18);
+        app.handle_key(mouse(MouseEventKind::ScrollUp, 40, 10));
+        assert_eq!(app.scroll, 3);
+        app.handle_key(mouse(MouseEventKind::ScrollDown, 40, 10));
+        app.handle_key(mouse(MouseEventKind::ScrollDown, 40, 10));
+        assert_eq!(app.scroll, 0, "saturates at the bottom");
+
+        // Selection: press (0,0) → drag (9,0) → release copies the cells.
+        let mut app = TuiApp::new("m", "cwd", "s");
+        app.apply_event(&json!({"kind":"model_output","text":"echo: sel-me"}));
+        app.handle_key(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
+        assert!(app.sel.is_some());
+        app.handle_key(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 0));
+        app.handle_key(mouse(MouseEventKind::Up(MouseButton::Left), 9, 0));
+        assert!(app.sel.is_none(), "the selection clears on release");
+        assert_eq!(
+            app.outgoing,
+            vec![termcaps::osc52_copy("echo: sel-")],
+            "the OSC 52 clipboard write carries the selected cells"
+        );
+        assert!(
+            app.transcript
+                .last()
+                .is_some_and(|m| m.text == "Copied selection"),
+            "the copy reports in the transcript"
+        );
+    }
+
+    /// Tab completes the path token under the cursor; the next Tab cycles
+    /// (upstream autocomplete semantics, v0: no popup).
+    #[test]
+    fn e5s10_tab_completion_cycles() {
+        let dir = std::env::temp_dir().join(format!("pi-rust-tui-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("apple.txt"), "").unwrap();
+        std::fs::write(dir.join("apricot.txt"), "").unwrap();
+        let mut app = TuiApp::new("m", dir.to_string_lossy().as_ref(), "s");
+        type_str(&mut app, "ap");
+        let tab = key_code(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key(tab.clone());
+        assert_eq!(app.input, "apple.txt");
+        app.handle_key(tab.clone());
+        assert_eq!(app.input, "apricot.txt", "the next Tab cycles");
+        app.handle_key(tab);
+        assert_eq!(app.input, "apple.txt", "the cycle wraps");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ctrl+G opens the external editor with the editor's text; an empty
+    /// editor is the upstream "Nothing to edit here" notice.
+    #[test]
+    fn e5s10_external_editor_dispatch() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        type_str(&mut app, "hello world");
+        assert_eq!(
+            app.handle_key(key_mod('g', KeyModifiers::CONTROL)),
+            Some(TuiAction::ExternalEditor("hello world".into()))
+        );
+        let mut app = TuiApp::new("m", "cwd", "s");
+        assert_eq!(app.handle_key(key_mod('g', KeyModifiers::CONTROL)), None);
+        assert!(app
+            .transcript
+            .last()
+            .is_some_and(|m| m.text == "Nothing to edit here"));
+    }
+
+    /// `/settings` opens the modal menu (rendered in the transcript area);
+    /// Esc closes it. `/reload` routes to the terminal (it owns the
+    /// discovery inputs).
+    #[test]
+    fn e5s10_settings_menu_and_reload_dispatch() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        app.settings_fields = settings_menu::fields_from_config(&Default::default());
+        // The first Enter confirms the open slash menu, the second submits
+        // (the `submit_cmd` helper covers both).
+        assert_eq!(submit_cmd(&mut app, "/settings"), None);
+        assert!(app.settings.is_some(), "the menu opened");
+        assert!(app.render_string().contains("Settings (enter edit/toggle"));
+        // A bool field toggles → SaveSetting; Esc closes.
+        app.settings.as_mut().unwrap().sel = 10; // hideThinkingBlock
+        let action = app.handle_key(key_code(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Some(TuiAction::SaveSetting { ref path, .. }) if path == &vec!["hideThinkingBlock".to_string()]
+        ));
+        assert_eq!(
+            app.handle_key(key_code(KeyCode::Esc, KeyModifiers::NONE)),
+            None
+        );
+        assert!(app.settings.is_none());
+
+        let mut app = TuiApp::new("m", "cwd", "s");
+        assert_eq!(submit_cmd(&mut app, "/reload"), Some(TuiAction::Reload));
+    }
+
+    /// The `image` event: the note line renders on every terminal; the
+    /// kitty/iterm2 transmission only goes out when the protocol is
+    /// detected (the fallback keeps the existing attachment behavior).
+    #[test]
+    fn e5s10_image_event_protocol_gating() {
+        let ev = || json!({"kind":"image","mime":"image/png","data":"QUJD","note":"Read image file [image/png]"});
+        let mut app = TuiApp::new("m", "cwd", "s");
+        app.caps.images = Some(termcaps::ImageProtocol::Kitty);
+        app.apply_event(&ev());
+        assert_eq!(app.outgoing, vec![termcaps::encode_kitty("QUJD")]);
+        assert!(app.transcript.last().is_some_and(|m| m.role == "image"));
+
+        let mut app = TuiApp::new("m", "cwd", "s");
+        app.caps.images = Some(termcaps::ImageProtocol::Iterm2);
+        app.apply_event(&ev());
+        assert_eq!(app.outgoing, vec![termcaps::encode_iterm2("QUJD")]);
+
+        // No protocol: the note line only (no crash, no escape).
+        let mut app = TuiApp::new("m", "cwd", "s");
+        app.apply_event(&ev());
+        assert!(app.outgoing.is_empty());
+        assert!(app.render_string().contains("Read image file [image/png]"));
+    }
+
+    /// The turn lifecycle drives the OSC 7501 program status
+    /// (working → done/error).
+    #[test]
+    fn e5s10_program_status_on_turn() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        app.apply_event(&json!({"kind":"agent_start"}));
+        assert!(app.pending);
+        assert_eq!(app.outgoing, vec![termcaps::program_status("working")]);
+        app.outgoing.clear();
+        app.apply_event(&json!({"kind":"agent_end"}));
+        assert!(!app.pending);
+        assert_eq!(app.outgoing, vec![termcaps::program_status("done")]);
+        app.outgoing.clear();
+        app.apply_event(&json!({"kind":"agent_end","error":"boom"}));
+        assert_eq!(app.outgoing, vec![termcaps::program_status("error")]);
     }
 }

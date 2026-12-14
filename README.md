@@ -433,6 +433,35 @@ sidecar's stderr and the core's own diagnostic lines go to
 `<agentDir>/tui-stderr.log` so they cannot corrupt the screen. The headless
 NDJSON-on-stdout contract is unchanged for scenario/prompt runs.
 
+#### Advanced terminal features (E5S10, WP13)
+
+The upstream terminal-feature set, emit-only where the terminal decides
+(the documented v0 degrade path — a non-supporting terminal ignores the
+sequences): mouse capture with **scroll-wheel scrolling** (3 lines per
+notch, clamped to the render) and **rectangle selection with
+copy-on-select** — release writes the selected cells to the clipboard via
+**OSC 52** (`\x1b]52;c;<base64>\x07`; terminals without clipboard
+passthrough ignore it). **Inline images**: `--image` attachments and
+read-tool image results render via the **kitty** / **iterm2** protocols
+on terminals that speak them (capability detection mirrors upstream
+`terminal-image.ts` — `KITTY_WINDOW_ID`/`TERM_PROGRAM`/`ITERM_SESSION_ID`
+et al., with the upstream `PI_IMAGE_PROTOCOL` / `PI_HYPERLINKS` overrides);
+every other terminal keeps the existing note-line fallback. **OSC 8
+hyperlinks**: URLs and absolute paths in the transcript become clickable
+(where the terminal forwards OSC 8 — upstream's conservative detection;
+the frame stream is wrapped by a transparent filter writer — a token
+split across frames by the frame-tail resets is not linked). **Truecolor**:
+the v0 theme set renders as 24-bit color. **External editor**: `ctrl+g`
+(`app.editor.external`) opens the editor's text in `$VISUAL`/`$EDITOR`
+(a temp file, 0600; the edited content replaces the input — multi-line
+round-trips; no editor configured is the upstream notice). **File
+autocomplete**: Tab (`tui.input.tab`) completes the path token under the
+cursor from its directory; repeated Tabs cycle the candidates. The
+`● working` indicator gains the upstream **OSC 7501 program status**
+(working → done/error per turn). The pi-rust TUI stays fullscreen-only
+(the upstream `--tui-mode regular` divergence is unchanged; upstream has
+no fullscreen toggle keybinding).
+
 #### Extension dialogs in the TUI (M6, WP-604)
 
 When an extension asks the human for input (`ctx.ui.select`, `ctx.ui.confirm`,
@@ -520,7 +549,17 @@ in a `pi-share-*` temp dir — the hosted upload (Radius/gist) is the
 documented v0 gap; `/bug [description]` — the upstream `reportBug`
 local part: a paste-ready report in the cwd (version, model, session
 info, diagnostics, transcript) + the `pi.bug-report` session record —
-the upload is the documented v0 gap), `/hotkeys` (local info), `/quit`,
+the upload is the documented v0 gap), `/settings` (E5S10 — the v0
+settings surface — theme, defaultProvider/Model,
+defaultThinkingLevel, sessionDir, defaultTools, the compaction knobs,
+shellPath, hideThinkingBlock — editable in-TUI: the menu opens over the
+transcript, bool fields toggle on Enter, text/number fields open an
+inline edit; the merge is written to `<agentDir>/settings.json`
+(unknown keys survive) and the live effects apply — theme, thinking
+blocks), `/reload` (E5S10 — re-reads keybindings, settings, skills,
+prompts and themes from the agent dir, upstream semantics; a re-bound
+keybinding or a changed theme applies immediately), `/hotkeys` (local
+info), `/quit`,
 and
 every prompt template + extension
 command (the bridge `command` path, M1). The remaining built-ins report
