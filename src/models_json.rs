@@ -949,6 +949,20 @@ pub fn build_driver(
                     prov.id
                 );
             }
+            // E5S7 bug round 1 (MED 2): the header chain is checked too —
+            // a literal `Authorization` entry (any case, any layer) would
+            // ride ALONGSIDE the SigV4 `authorization` entry (reqwest
+            // `.header()` appends → TWO Authorization headers on the wire,
+            // a cryptic AWS rejection). The header is SigV4-owned on this
+            // wire — typed rejection, mirroring the `authHeader` arm above
+            // (the bedrock.rs field doc's "never an Authorization entry"
+            // invariant is enforced here, not just claimed).
+            if crate::provider::has_explicit_authorization(&headers) {
+                bail!(
+                    "models.json provider `{}` sets an explicit Authorization header on the bedrock-converse-stream wire — the Authorization header is SigV4-owned (typed rejection)",
+                    prov.id
+                );
+            }
             let access = std::env::var("AWS_ACCESS_KEY_ID").with_context(|| {
                 format!(
                     "models.json provider `{}` uses api bedrock-converse-stream — AWS_ACCESS_KEY_ID is required (env credentials)",
@@ -2155,5 +2169,68 @@ mod tests {
         assert!(e.contains("SigV4"), "{e}");
         std::env::remove_var("AWS_ACCESS_KEY_ID");
         std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+    }
+
+    /// E5S7 bug round 1 (MED 2) regression: a literal `Authorization`
+    /// header in the models.json header chain (any case, any layer) is a
+    /// typed rejection on the SigV4 bedrock wire — it would ride alongside
+    /// the SigV4 `authorization` entry (two Authorization headers → AWS
+    /// rejects). Rejected before the AWS env-credential reads (hermetic:
+    /// no env vars needed).
+    #[test]
+    fn e5s7_bedrock_explicit_authorization_header_is_typed() {
+        let mk = |headers: std::collections::BTreeMap<String, String>| Provider {
+            id: "br".into(),
+            base_url: Some("http://x".into()),
+            api: Some("bedrock-converse-stream".into()),
+            api_key: Some("k".into()),
+            models: vec![Model {
+                id: "m1".into(),
+                api: "bedrock-converse-stream".into(),
+                provider: "br".into(),
+                ..Default::default()
+            }],
+            headers: Some(headers),
+            ..Default::default()
+        };
+        // Provider-level literal Authorization.
+        let e = build_driver(
+            &mk([("Authorization".to_string(), "Bearer literal".to_string())].into()),
+            "m1",
+            &tmpdir(),
+            None,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("SigV4-owned"), "{e}");
+        // Case-insensitive (lowercase spelling) — `has_explicit_authorization`
+        // matches any case.
+        let e = build_driver(
+            &mk([("authorization".to_string(), "Bearer literal".to_string())].into()),
+            "m1",
+            &tmpdir(),
+            None,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("SigV4-owned"), "{e}");
+        // A non-Authorization header chain still builds (no false positive)
+        // — it fails on the (absent) AWS env credentials instead, proving
+        // the chain itself rode through.
+        let e = build_driver(
+            &mk([("X-Trace".to_string(), "t".to_string())].into()),
+            "m1",
+            &tmpdir(),
+            None,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("AWS_ACCESS_KEY_ID") || e.contains("AWS_SECRET_ACCESS_KEY"),
+            "{e}"
+        );
     }
 }
