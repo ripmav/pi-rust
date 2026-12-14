@@ -239,9 +239,14 @@ pub fn affinity_headers(
 
 /// Resolve the effective compat for `(provider, model)`: the bundled
 /// catalog entry's `compat` as base, overlaid per field by the models.json
-/// provider-level `compat`, then the models.json model-level `compat`
-/// (upstream layering). A missing/malformed models.json contributes nothing
-/// (the E3S1 rule — the run continues with the catalog).
+/// provider-level `compat`, then the models.json model-level `compat`,
+/// then the models.json `modelOverrides` compat (upstream layering —
+/// `applyModelOverride` merges `override.compat` on top of the model's;
+/// E5S7 bug round 1 MED 3: the override layer was missing here, so
+/// `modelOverrides.compat` never reached any wire — the registry's merged
+/// `Model.compat` is data the drivers never read). A missing/malformed
+/// models.json contributes nothing (the E3S1 rule — the run continues with
+/// the catalog).
 pub fn resolve(provider: &str, model: &str, agent_dir: &std::path::Path) -> Compat {
     let base = crate::registry::ModelRegistry::bundled()
         .resolve(provider, model)
@@ -249,8 +254,14 @@ pub fn resolve(provider: &str, model: &str, agent_dir: &std::path::Path) -> Comp
     let mj = crate::models_json::load(agent_dir).unwrap_or_default();
     let prov_compat = mj.provider(provider).and_then(|p| p.compat.as_ref());
     let model_compat = mj.model(provider, model).and_then(|m| m.compat.as_ref());
+    let override_compat = mj
+        .provider(provider)
+        .and_then(|p| p.model_overrides.as_ref())
+        .and_then(|o| o.get(model))
+        .and_then(|o| o.compat.as_ref());
     let catalog_plus_provider = Compat::merge(base, prov_compat);
-    Compat::merge(Some(&catalog_plus_provider), model_compat)
+    let with_model = Compat::merge(Some(&catalog_plus_provider), model_compat);
+    Compat::merge(Some(&with_model), override_compat)
 }
 
 /// Fold every system message's text into the leading system message
@@ -303,6 +314,49 @@ mod tests {
         let merged = Compat::merge(Some(&layer1), Some(&model));
         assert_eq!(merged.thinking_format, Some(ThinkingFormat::Zai));
         assert_eq!(merged.supports_strict_mode, Some(false));
+    }
+
+    /// E5S7 bug round 1 (MED 3) regression: `modelOverrides.compat` is the
+    /// topmost layer of `resolve` — it reaches the wire (before the fix the
+    /// override's compat never landed in any driver: the registry's merged
+    /// `Model.compat` is data the drivers never read).
+    #[test]
+    fn resolve_overlays_model_overrides_compat_on_top() {
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-compat-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{
+  "providers": {
+    "p": {
+      "baseUrl": "http://x",
+      "api": "openai-completions",
+      "compat": { "thinkingFormat": "openai", "supportsStrictMode": true },
+      "models": [{ "id": "m1", "compat": { "thinkingFormat": "zai" } }],
+      "modelOverrides": {
+        "m1": { "compat": { "thinkingFormat": "deepseek", "supportsStrictMode": false } },
+        "other": { "compat": { "thinkingFormat": "qwen" } }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        // The override wins over the model + provider + catalog layers.
+        let c = resolve("p", "m1", &d);
+        assert_eq!(c.thinking_format, Some(ThinkingFormat::Deepseek));
+        assert_eq!(c.supports_strict_mode, Some(false));
+        // An override for a different id does not leak in: m2 has no
+        // model-level compat, so the provider layer stands (no override
+        // entry for m2 either).
+        let c_other = resolve("p", "m2", &d);
+        assert_eq!(c_other.thinking_format, Some(ThinkingFormat::Openai));
+        assert_eq!(c_other.supports_strict_mode, Some(true));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
