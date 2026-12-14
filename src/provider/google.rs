@@ -24,6 +24,10 @@ pub struct GoogleDriver {
     pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     /// E5S13: the retry policy (settings `retry.*`).
     retry: super::RetryPolicy,
+    /// E5S7: the models.json header chain (resolved values); the default
+    /// `x-goog-api-key` auth stays — an explicit `authorization` entry
+    /// (authHeader) rides alongside (upstream sends both).
+    extra_headers: std::collections::BTreeMap<String, String>,
 }
 
 impl GoogleDriver {
@@ -36,7 +40,15 @@ impl GoogleDriver {
             meta: super::ThinkingMeta::default(),
             thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
             retry: super::RetryPolicy::default(),
+            extra_headers: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// E5S7: the models.json header chain (resolved values ride the
+    /// request alongside the wire's own auth headers).
+    pub fn with_headers(mut self, headers: std::collections::BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
     }
 
     /// E5S13: the retry policy (settings `retry.*`; called from
@@ -232,10 +244,12 @@ impl GoogleDriver {
         );
         let resp = super::send_with_retry_with(
             || {
-                self.client
+                let req = self
+                    .client
                     .post(&url)
                     .header("x-goog-api-key", &self.api_key)
-                    .json(&body)
+                    .json(&body);
+                super::apply_extra_headers(req, &self.extra_headers)
             },
             &self.retry,
         )

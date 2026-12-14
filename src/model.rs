@@ -48,12 +48,16 @@ impl Usage {
     }
 
     /// Cost in USD from per-million-token registry prices (unknown model → 0).
+    /// E5S7: upstream `calculateCost` (models.ts) — the `cost.tiers` rates
+    /// for the request-wide input (input + cache tokens) price the FULL
+    /// request; no matching tier = the base rates.
     pub fn cost_usd(&self, cost: Option<&crate::registry::Cost>) -> f64 {
         let Some(c) = cost else { return 0.0 };
-        self.input as f64 / 1e6 * c.input
-            + self.output as f64 / 1e6 * c.output
-            + self.cache_read as f64 / 1e6 * c.cache_read
-            + self.cache_write as f64 / 1e6 * c.cache_write
+        let rates = c.rates_for(self.input + self.cache_read + self.cache_write);
+        self.input as f64 / 1e6 * rates.input
+            + self.output as f64 / 1e6 * rates.output
+            + self.cache_read as f64 / 1e6 * rates.cache_read
+            + self.cache_write as f64 / 1e6 * rates.cache_write
     }
 }
 

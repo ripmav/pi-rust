@@ -32,6 +32,9 @@ pub struct SystemOneDriver {
     client: reqwest::Client,
     /// E5S13: the retry policy (settings `retry.*`).
     retry: super::RetryPolicy,
+    /// E5S7: the models.json header chain (resolved values); an explicit
+    /// `authorization` entry replaces the driver's default bearer.
+    extra_headers: std::collections::BTreeMap<String, String>,
 }
 
 impl SystemOneDriver {
@@ -42,7 +45,15 @@ impl SystemOneDriver {
             model,
             client: reqwest::Client::new(),
             retry: super::RetryPolicy::default(),
+            extra_headers: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// E5S7: the models.json header chain (resolved values ride the
+    /// request; an explicit `authorization` entry replaces the bearer).
+    pub fn with_headers(mut self, headers: std::collections::BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
     }
 
     /// E5S13: the retry policy (settings `retry.*`; called from
@@ -107,6 +118,7 @@ impl SystemOneDriver {
             &self.api_key,
             &body,
             &self.retry,
+            &self.extra_headers,
         )
         .await?;
         let answers = v.get("answers").cloned().unwrap_or(json!({}));
@@ -144,17 +156,30 @@ impl SystemOneDriver {
 /// `{model, ...request}`), bearer auth, the E5S13 retry policy. Returns the
 /// parsed `{answers, usage}` body. Typed errors: transport failures, a
 /// non-JSON body, and a 2xx body carrying an `error` field (a provider
-/// failure — never a silent empty result).
+/// failure — never a silent empty result). E5S7: `headers` is the models.json
+/// header chain (empty for the catalog/plugin seams); an explicit
+/// `authorization` entry replaces the default bearer.
 pub async fn classify_post(
     client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
     body: &Value,
     retry: &super::RetryPolicy,
+    headers: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value> {
     let url = format!("{}/systemone", base_url.trim_end_matches('/'));
-    let resp =
-        super::send_with_retry_with(|| client.post(&url).bearer_auth(api_key).json(body), retry)
+    let resp = super::send_with_retry_with(
+        || {
+            let req = client.post(&url).json(body);
+            let req = if super::has_explicit_authorization(headers) {
+                req
+            } else {
+                req.bearer_auth(api_key)
+            };
+            super::apply_extra_headers(req, headers)
+        },
+        retry,
+    )
             .await
             .map_err(|f| anyhow::anyhow!("{}", f.message("typesafe")))?;
     let text_body = resp.text().await.context("system-one response body")?;
@@ -324,6 +349,7 @@ mod tests {
             "e2e-key",
             &request,
             &crate::provider::RetryPolicy::default(),
+            &std::collections::BTreeMap::new(),
         )
         .await
         .unwrap();
@@ -352,6 +378,7 @@ mod tests {
             "k",
             &json!({"model": "m", "state": {}, "questions": {}}),
             &crate::provider::RetryPolicy::default(),
+            &std::collections::BTreeMap::new(),
         )
         .await
         .unwrap_err()

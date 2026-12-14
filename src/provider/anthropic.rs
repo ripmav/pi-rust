@@ -32,6 +32,10 @@ pub struct AnthropicDriver {
     cache: (bool, bool),
     /// E5S13: the session id (session-affinity headers).
     session_id: Arc<RwLock<Option<String>>>,
+    /// E5S7: the models.json header chain (resolved values); the default
+    /// `x-api-key` auth stays — an explicit `authorization` entry (authHeader)
+    /// rides alongside (upstream sends both).
+    extra_headers: std::collections::BTreeMap<String, String>,
 }
 
 impl AnthropicDriver {
@@ -47,7 +51,15 @@ impl AnthropicDriver {
             retry: super::RetryPolicy::default(),
             cache: (true, false),
             session_id: Arc::new(RwLock::new(None)),
+            extra_headers: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// E5S7: the models.json header chain (resolved values ride the
+    /// request alongside the wire's own auth headers).
+    pub fn with_headers(mut self, headers: std::collections::BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
     }
 
     /// E5S2: attach the catalog thinking metadata + the current level.
@@ -376,6 +388,7 @@ impl AnthropicDriver {
                     .header("x-api-key", &self.api_key)
                     .header("anthropic-version", ANTHROPIC_VERSION)
                     .json(&body);
+                req = super::apply_extra_headers(req, &self.extra_headers);
                 for (name, value) in &affinity {
                     req = req.header(*name, value);
                 }

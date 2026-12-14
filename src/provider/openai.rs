@@ -35,6 +35,14 @@ pub struct OpenAiDriver {
     /// every request body (upstream `buildParams`, last — the temperature
     /// source of the E4S2 stream fields).
     sampling_params: Option<Value>,
+    /// E5S7: the upstream `samplingParamsByThinkingLevel` (models.json) —
+    /// the active thinking level's params merge over `samplingParams`
+    /// (models-configuration.md; the E5S2 level seam).
+    sampling_params_by_level: Option<Value>,
+    /// E5S7: the models.json header chain (provider/model headers +
+    /// `authHeader` — resolved values); an explicit `authorization`
+    /// entry replaces the driver's default bearer.
+    extra_headers: BTreeMap<String, String>,
     /// E5S13: the retry policy (settings `retry.*`).
     retry: super::RetryPolicy,
     /// E5S13: `(cache active, long retention)` — `cacheWarming` settings +
@@ -56,6 +64,8 @@ impl OpenAiDriver {
             thinking: Arc::new(RwLock::new(None)),
             compat: Compat::default(),
             sampling_params: None,
+            sampling_params_by_level: None,
+            extra_headers: BTreeMap::new(),
             retry: super::RetryPolicy::default(),
             cache: (true, false),
             session_id: Arc::new(RwLock::new(None)),
@@ -79,6 +89,19 @@ impl OpenAiDriver {
     /// E5S13: the upstream `samplingParams` (models.json).
     pub fn with_sampling_params(mut self, params: Option<Value>) -> Self {
         self.sampling_params = params;
+        self
+    }
+
+    /// E5S7: the upstream `samplingParamsByThinkingLevel` (models.json).
+    pub fn with_sampling_params_by_thinking_level(mut self, params: Option<Value>) -> Self {
+        self.sampling_params_by_level = params;
+        self
+    }
+
+    /// E5S7: the models.json header chain (resolved values ride the
+    /// request; an explicit `authorization` entry replaces the bearer).
+    pub fn with_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
         self
     }
 
@@ -131,6 +154,8 @@ impl OpenAiDriver {
             thinking: Arc::new(RwLock::new(None)),
             compat: Compat::default(),
             sampling_params: None,
+            sampling_params_by_level: None,
+            extra_headers: BTreeMap::new(),
             retry: super::RetryPolicy::default(),
             cache: (true, false),
             session_id: Arc::new(RwLock::new(None)),
@@ -411,6 +436,19 @@ impl OpenAiDriver {
                 body[k] = v.clone();
             }
         }
+        // E5S7: `samplingParamsByThinkingLevel` — the active level's params
+        // merge over `samplingParams` (upstream: per-level over base; the
+        // level rides the driver slot — "off" uses the map's "off" entry).
+        if let (Some(by_level), Some(level)) = (
+            self.sampling_params_by_level.as_ref().and_then(Value::as_object),
+            level.as_deref(),
+        ) {
+            if let Some(params) = by_level.get(level).and_then(Value::as_object) {
+                for (k, v) in params {
+                    body[k] = v.clone();
+                }
+            }
+        }
         let (url, use_azure_key) = match &self.azure {
             Some((dep, ver)) => (
                 format!(
@@ -431,11 +469,15 @@ impl OpenAiDriver {
         let resp = super::send_with_retry_with(
             || {
                 let mut req = self.client.post(&url).json(&body);
+                // E5S7: the models.json header chain; an explicit
+                // `authorization` entry (authHeader) replaces the driver's
+                // default auth instead of duplicating it.
                 if use_azure_key {
                     req = req.header("api-key", &self.api_key);
-                } else {
+                } else if !super::has_explicit_authorization(&self.extra_headers) {
                     req = req.bearer_auth(&self.api_key);
                 }
+                req = super::apply_extra_headers(req, &self.extra_headers);
                 if let Some((fmt, Some(session_id))) = &affinity {
                     for (name, value) in compat::affinity_headers(*fmt, session_id) {
                         req = req.header(name, value);

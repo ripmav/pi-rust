@@ -29,6 +29,12 @@ pub struct BedrockDriver {
     pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     /// E5S13: the retry policy (settings `retry.*`).
     retry: super::RetryPolicy,
+    /// E5S7: the models.json header chain (resolved values). The wire is
+    /// SigV4-authenticated — the chain rides the request but is NOT part
+    /// of the signature (unsigned extra headers are valid SigV4); the
+    /// Authorization header itself is SigV4-owned (models.json `authHeader`
+    /// is a typed rejection on this wire, see `models_json::build_driver`).
+    extra_headers: std::collections::BTreeMap<String, String>,
 }
 
 impl BedrockDriver {
@@ -50,7 +56,23 @@ impl BedrockDriver {
             meta: super::ThinkingMeta::default(),
             thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
             retry: super::RetryPolicy::default(),
+            extra_headers: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// E5S7: the models.json header chain (unsigned extra headers ride the
+    /// request; the SigV4 Authorization header is never touched).
+    pub fn with_headers(mut self, headers: std::collections::BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    /// E5S7: override the region-derived endpoint (the models.json
+    /// provider `baseUrl` — the mock/e2e seam; signing still runs against
+    /// the declared region/host).
+    pub fn with_base_url(mut self, base_url: String) -> Self {
+        self.base_url = base_url;
+        self
     }
 
     /// E5S13: the retry policy (settings `retry.*`; called from
@@ -307,6 +329,9 @@ impl BedrockDriver {
                 for (k, v) in &auth_headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
+                // E5S7: the models.json header chain (unsigned — see the
+                // field docs; never an Authorization entry: SigV4-owned).
+                req = super::apply_extra_headers(req, &self.extra_headers);
                 req.body(payload.clone())
             },
             &self.retry,

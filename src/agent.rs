@@ -372,17 +372,23 @@ impl Core {
     /// WP-1401/E3S1: the effective model registry — the bundled catalog
     /// merged with the core-native models.json models + provider plugin
     /// models (cost, contextWindow, input modality, set_model validation).
+    /// E5S7: the models.json `modelOverrides` layer applies on top
+    /// (upstream `applyModelOverride` — the topmost user-config layer).
     /// Lazily built on first use: without extras the shared bundled `Arc` is
-    /// kept (no clone); the merged copy exists only when extras exist.
+    /// kept (no clone); the merged copy exists only when extras (or
+    /// overrides) exist.
     pub fn registry(&self) -> &crate::registry::ModelRegistry {
         self.registry_slot
             .get_or_init(|| {
                 let mut extra = self.models_json.core_models();
                 extra.extend(self.plugins.all_models());
-                if extra.is_empty() {
+                if extra.is_empty() && !self.models_json.has_model_overrides() {
                     crate::registry::ModelRegistry::bundled_arc()
                 } else {
-                    Arc::new(crate::registry::ModelRegistry::bundled().merged_with(&extra))
+                    let mut merged =
+                        crate::registry::ModelRegistry::bundled().merged_with(&extra);
+                    self.models_json.apply_model_overrides(&mut merged);
+                    Arc::new(merged)
                 }
             })
             .as_ref()
@@ -2299,6 +2305,16 @@ async fn model_call<'a>(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    // E5S7: the model's `inputLimits` (frozen catalog + models.json +
+    // modelOverrides) — request-size + image caps, enforced at this single
+    // seam every driver call passes through (typed errors, never a crash).
+    if let Some(limits) = ctx
+        .registry()
+        .resolve(&p, &mid)
+        .and_then(|m| m.input_limits.as_ref())
+    {
+        crate::models_json::enforce_input_limits(limits, &convo).map_err(|e| e.to_string())?;
+    }
     // WP-1401: a core-native models.json model is always served by the
     // core driver (D11) — E3S2: the sidecar no longer advertises or routes
     // models.json providers, this guard also covers the name-collision case

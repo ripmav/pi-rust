@@ -1165,6 +1165,31 @@ impl ProviderFailure {
     }
 }
 
+/// E5S7: true when the models.json header chain carries an explicit
+/// `authorization` entry (case-insensitive) — the driver's default auth
+/// header then yields to it instead of duplicating it (upstream
+/// `withConfiguredAuth`: the configured Authorization wins).
+pub(crate) fn has_explicit_authorization(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"))
+}
+
+/// E5S7: apply the models.json header chain (resolved values) to a request
+/// builder — every entry rides the request (header names/values that are
+/// not valid HTTP header syntax fail at request build, typed).
+pub(crate) fn apply_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        req = req.header(name.as_str(), value.as_str());
+    }
+    req
+}
+
 /// Send a provider request with the policy-driven automatic retry (E5S13 —
 /// the WP-904 single retry generalized to the upstream `retry.*` settings).
 /// `build` recreates the request per attempt (`send` consumes the builder).

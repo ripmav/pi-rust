@@ -1,36 +1,57 @@
-//! Core-native custom providers from `<agent-dir>/models.json` (WP-1401, E3S1).
+//! Core-native custom providers from `<agent-dir>/models.json` (WP-1401, E3S1;
+//! E5S7: full upstream field surface + wire-API breadth).
 //!
 //! Upstream parity target: the pinned upstream
-//! `packages/coding-agent/src/core/model-config.ts` (64a15f4) — the schema
-//! subset the core consumes natively:
-//! `providers{name, baseUrl, api, apiKey, models[{id, name, reasoning, input,
-//! cost, contextWindow, maxTokens}]}`. JSONC like upstream: BOM + `//` and
-//! `/* */` comments + trailing commas, string literals untouched. Unknown
-//! fields are ignored (forward compat).
+//! `packages/coding-agent/src/core/model-config.ts` +
+//! `provider-composer.ts` (64a15f4) — the schema subset the core consumes
+//! natively: `providers{name, baseUrl, api, apiKey, headers, authHeader,
+//! oauth, compat, models[{id, name, api, baseUrl, reasoning, input,
+//! inputLimits, cost{+,tiers}, promptCache, contextWindow, maxTokens,
+//! samplingParams, samplingParamsByThinkingLevel, headers, compat}],
+//! modelOverrides{...}}`. JSONC like upstream: BOM + `//` and `/* */`
+//! comments + trailing commas, string literals untouched. Unknown fields
+//! are ignored (forward compat).
+//!
+//! E5S7 wire-API breadth: a models.json provider streams through ANY wire
+//! API the core has a driver for ([`SUPPORTED_APIS`]) — not only
+//! `openai-completions`. The effective api is the model-level `api` over
+//! the provider-level one (upstream `modelFromJson`).
 //!
 //! Missing file = no-op; malformed file = typed `ModelsJsonError` — the run
 //! continues with the bundled catalog (the caller logs the error, E3S1).
 //!
-//! Core ownership (E3S1): a `(provider, model)` is core-native when
+//! Core ownership: a `(provider, model)` is core-native when
 //! [`ModelsJson::owner`] returns the provider definition — the model is
-//! listed in the provider's `models`, the provider `api` is
-//! `openai-completions` (the core's built-in OpenAI driver), and the
-//! documented v0 limit holds (E2S1): for a core-builtin provider name, the
-//! bundled catalog entry wins per model id — except the multi-API gateways
-//! (E5S6 slice b), where the models.json entry defines the wire (user
-//! baseUrl + apiKey) and keeps precedence over a colliding bundled id
-//! (upstream parity; the E5S6 bug round 1 regression guard). Other api
-//! types (e.g. `anthropic-messages`) are a typed "not core-native yet"
-//! rejection — never a crash.
+//! listed in the provider's `models`, its effective api has a core driver,
+//! and the documented v0 limit holds (E2S1): for a core-builtin provider
+//! name, the bundled catalog entry wins per model id — except the
+//! multi-API gateways (E5S6 slice b), where the models.json entry defines
+//! the wire (user baseUrl + apiKey) and keeps precedence over a colliding
+//! bundled id (upstream parity; the E5S6 bug round 1 regression guard).
+//!
+//! `modelOverrides` is the topmost user-config layer (upstream
+//! `applyModelOverride`): it applies over the EFFECTIVE registry (bundled
+//! catalog + models.json models + plugin models) — object fields merge
+//! field by field, other fields replace, unknown ids are ignored
+//! ([`ModelsJson::apply_model_overrides`], consumed by `Core::registry`).
 //!
 //! Credential: the provider's `apiKey` (literal or `$ENV_VAR` /
 //! `${ENV_VAR}` interpolation, upstream `resolveConfigValue` template
-//! semantics minus shell `!command`, which is a typed rejection) resolves
-//! first; without it, the existing core credential store applies
-//! (auth.json → env, [`crate::auth::resolve_api_key`]).
+//! semantics minus shell `!command`, which is a typed rejection — D12)
+//! resolves first; without it, the existing core credential store applies
+//! (auth.json → env, [`crate::auth::resolve_api_key`]). Provider- and
+//! model-level `headers` resolve like `apiKey` (same `!command`
+//! rejection); `authHeader: true` sends the resolved key as
+//! `Authorization: Bearer <key>` (upstream `withConfiguredAuth`).
+//!
+//! `oauth` (upstream: only `"radius"`, requires `baseUrl`): parsed +
+//! validated at load; the core has no radius login flow (MCP-oauth is
+//! E3S6, radius is not ported) — a typed rejection at driver build.
 
 use crate::provider::{OpenAiDriver, ProviderDriver};
-use crate::registry::{Cost, Model, ModelRegistry};
+use crate::registry::{
+    Cost, InputLimits, Model, ModelRegistry, PromptCache,
+};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -38,15 +59,48 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-/// One `<agent-dir>/models.json` provider (upstream `ModelsJsonProvider`
-/// subset; unknown fields ignored).
-#[derive(Debug, Clone, PartialEq)]
+/// E5S7: the wire APIs a models.json provider may use — every family the
+/// core has a driver for (upstream models-configuration.md families:
+/// openai-completions, openai-responses, anthropic-messages,
+/// google-generative-ai, bedrock-converse-stream, mistral-conversations,
+/// typesafe-system-one). The azure-openai-responses / openai-codex-responses
+/// variants are typed rejections (azure needs deployment routing, codex a
+/// ChatGPT account — neither has a models.json seam yet).
+pub const SUPPORTED_APIS: [&str; 7] = [
+    "openai-completions",
+    "openai-responses",
+    "anthropic-messages",
+    "google-generative-ai",
+    "bedrock-converse-stream",
+    "mistral-conversations",
+    "typesafe-system-one",
+];
+
+/// True when the core has a driver for `api` (E5S7 dispatch table).
+pub fn is_supported_api(api: &str) -> bool {
+    SUPPORTED_APIS.contains(&api)
+}
+
+/// One `<agent-dir>/models.json` provider (upstream `ModelsJsonProvider`;
+/// unknown fields ignored).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Provider {
     /// Provider id (the `providers` map key; the registry provider name).
     pub id: String,
+    /// E5S7: the provider `name` (upstream display name).
+    pub name: Option<String>,
     pub base_url: Option<String>,
     pub api: Option<String>,
     pub api_key: Option<String>,
+    /// E5S7: provider-level request headers (values resolve like `apiKey`;
+    /// `!command` is a typed rejection — D12).
+    pub headers: Option<BTreeMap<String, String>>,
+    /// E5S7: send the resolved API key as `Authorization: Bearer`
+    /// (upstream `authHeader`, default false).
+    pub auth_header: Option<bool>,
+    /// E5S7: the `oauth` login flow — upstream only `"radius"` (validated
+    /// at load; the core cannot authenticate it — typed rejection at build).
+    pub oauth: Option<String>,
     /// E5S13: the provider-level `compat` overrides (models-configuration.md
     /// §Compatibility) — overlaid per field over the catalog defaults, under
     /// the model-level `compat`.
@@ -57,10 +111,48 @@ pub struct Provider {
     /// E5S13: the provider-level `samplingParams` (merged into every request
     /// body of the provider's models — OpenAI-compatible APIs only).
     pub sampling_params: Option<serde_json::Value>,
-    /// Core-registry-shaped models: `api`/`provider` pre-filled, upstream
-    /// defaults applied (reasoning `false`, input `["text"]`, cost 0,
-    /// contextWindow 128000, maxTokens 16384).
+    /// E5S7: the `modelOverrides` layer (upstream `ModelOverrideSchema` map:
+    /// model id → override; applies over the effective registry).
+    pub model_overrides: Option<BTreeMap<String, ModelOverride>>,
+    /// Core-registry-shaped models: `api`/`provider` pre-filled (model-level
+    /// `api`/`baseUrl` win over the provider's), upstream defaults applied
+    /// (reasoning `false`, input `["text"]`, cost 0, contextWindow 128000,
+    /// maxTokens 16384).
     pub models: Vec<Model>,
+}
+
+/// E5S7: one `modelOverrides` entry (upstream `ModelOverrideSchema` —
+/// `ModelDefinitionSchema` minus `id`, all fields optional). Object fields
+/// merge with the model's value field by field; other fields replace
+/// (upstream `applyModelOverride`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOverride {
+    pub name: Option<String>,
+    pub reasoning: Option<bool>,
+    pub thinking_level_map: Option<serde_json::Value>,
+    pub input: Option<Vec<String>>,
+    pub input_limits: Option<InputLimits>,
+    pub cost: Option<PartialCost>,
+    pub prompt_cache: Option<PromptCache>,
+    pub context_window: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub sampling_params: Option<serde_json::Value>,
+    pub sampling_params_by_thinking_level: Option<serde_json::Value>,
+    pub headers: Option<BTreeMap<String, String>>,
+    pub compat: Option<crate::provider::compat::Compat>,
+}
+
+/// E5S7: the override-shaped cost (every field optional; `tiers` replaces
+/// wholesale when present — upstream `applyModelOverride`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialCost {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub tiers: Option<Vec<crate::registry::CostTier>>,
 }
 
 /// The loaded file (missing file = empty).
@@ -96,14 +188,23 @@ impl std::error::Error for ModelsJsonError {}
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ProviderRaw {
+    name: Option<String>,
     base_url: Option<String>,
     api: Option<String>,
     api_key: Option<String>,
+    /// E5S7: provider-level request headers (values resolve like `apiKey`).
+    headers: Option<BTreeMap<String, String>>,
+    /// E5S7: `Authorization: Bearer <key>` from the resolved key.
+    auth_header: Option<bool>,
+    /// E5S7: upstream only `"radius"` (validated at load).
+    oauth: Option<String>,
     /// E5S13: upstream compat surface (typed subset honored; unknown fields
     /// inside `compat` are ignored — forward compat).
     compat: Option<crate::provider::compat::Compat>,
     prompt_cache: Option<crate::registry::PromptCache>,
     sampling_params: Option<serde_json::Value>,
+    /// E5S7: the modelOverrides layer (model id → override).
+    model_overrides: Option<BTreeMap<String, ModelOverride>>,
     models: Option<Vec<ModelRaw>>,
 }
 
@@ -112,8 +213,14 @@ struct ProviderRaw {
 struct ModelRaw {
     id: String,
     name: Option<String>,
+    /// E5S7: overrides the provider api.
+    api: Option<String>,
+    /// E5S7: overrides the provider baseUrl.
+    base_url: Option<String>,
     reasoning: Option<bool>,
     input: Option<Vec<String>>,
+    /// E5S7: upstream `inputLimits` (request-size + image caps).
+    input_limits: Option<InputLimits>,
     cost: Option<Cost>,
     context_window: Option<u64>,
     max_tokens: Option<u64>,
@@ -124,6 +231,10 @@ struct ModelRaw {
     compat: Option<crate::provider::compat::Compat>,
     prompt_cache: Option<crate::registry::PromptCache>,
     sampling_params: Option<serde_json::Value>,
+    /// E5S7: per-level sampling params merged over `samplingParams`.
+    sampling_params_by_thinking_level: Option<serde_json::Value>,
+    /// E5S7: model-level request headers (win over the provider's).
+    headers: Option<BTreeMap<String, String>>,
 }
 
 /// Loads `<agent_dir>/models.json`. Missing file → `Ok` empty (no-op).
@@ -167,19 +278,85 @@ pub fn load(agent_dir: &Path) -> std::result::Result<ModelsJson, ModelsJsonError
                 path = path.display()
             ))
         })?;
+        // E5S7 upstream validations (provider-composer.ts `applyModelsJson`
+        // + model-config.ts schema): `oauth` is only "radius" and requires
+        // a baseUrl; a provider must carry at least one of the fields that
+        // make it meaningful.
+        if let Some(o) = raw.oauth.as_deref() {
+            if o != "radius" {
+                return Err(ModelsJsonError::Schema(format!(
+                    "{path}: provider `{id}`: `oauth` supports only \"radius\" (got {o:?})",
+                    path = path.display()
+                )));
+            }
+            if !raw
+                .base_url
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty())
+            {
+                return Err(ModelsJsonError::Schema(format!(
+                    "{path}: provider `{id}`: \"baseUrl\" is required when \"oauth\" is set.",
+                    path = path.display()
+                )));
+            }
+        }
+        let has_content = raw.models.as_ref().is_some_and(|m| !m.is_empty())
+            || raw.base_url.is_some()
+            || raw.headers.is_some()
+            || raw.compat.is_some()
+            || raw.model_overrides.as_ref().is_some_and(|o| !o.is_empty())
+            || raw.api_key.is_some()
+            || raw.oauth.is_some()
+            || raw.auth_header.is_some();
+        if !has_content {
+            return Err(ModelsJsonError::Schema(format!(
+                "{path}: provider `{id}`: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", or \"models\".",
+                path = path.display()
+            )));
+        }
         let api = raw.api.clone();
-        let models = raw
-            .models
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| Model {
+        let mut models = Vec::new();
+        for m in raw.models.unwrap_or_default() {
+            // Upstream `modelFromJson`: an api at provider OR model level is
+            // required; contextWindow/maxTokens must be positive.
+            if m.api.is_none() && api.is_none() {
+                return Err(ModelsJsonError::Schema(format!(
+                    "{path}: provider `{id}`, model `{}`: no \"api\" specified. Set at provider or model level.",
+                    m.id,
+                    path = path.display()
+                )));
+            }
+            for (field, v) in [("contextWindow", m.context_window), ("maxTokens", m.max_tokens)] {
+                if v == Some(0) {
+                    return Err(ModelsJsonError::Schema(format!(
+                        "{path}: provider `{id}`, model `{}`: invalid {field}",
+                        m.id,
+                        path = path.display()
+                    )));
+                }
+            }
+            if let Some(input) = &m.input {
+                for modality in input {
+                    if modality != "text" && modality != "image" {
+                        return Err(ModelsJsonError::Schema(format!(
+                            "{path}: provider `{id}`, model `{}`: invalid input modality {modality:?} (expected \"text\" or \"image\")",
+                            m.id,
+                            path = path.display()
+                        )));
+                    }
+                }
+            }
+            models.push(Model {
                 id: m.id.clone(),
                 name: m.name.unwrap_or_else(|| m.id.clone()),
-                api: api.clone().unwrap_or_default(),
+                // E5S7: the model-level `api`/`baseUrl` win over the
+                // provider's (upstream `modelFromJson`).
+                api: m.api.clone().or_else(|| api.clone()).unwrap_or_default(),
                 provider: id.clone(),
-                base_url: raw.base_url.clone(),
+                base_url: m.base_url.clone().or_else(|| raw.base_url.clone()),
                 reasoning: m.reasoning.unwrap_or(false),
                 input: m.input.unwrap_or_else(|| vec!["text".to_string()]),
+                input_limits: m.input_limits.clone(),
                 cost: m.cost.unwrap_or_default(),
                 // Upstream `model-config` defaults: a model without the
                 // fields still gets them (compaction settings rely on a
@@ -202,18 +379,27 @@ pub fn load(agent_dir: &Path) -> std::result::Result<ModelsJson, ModelsJsonError
                     .sampling_params
                     .clone()
                     .or_else(|| raw.sampling_params.clone()),
-            })
-            .collect();
+                sampling_params_by_thinking_level: m
+                    .sampling_params_by_thinking_level
+                    .clone(),
+                headers: m.headers.clone(),
+            });
+        }
         out.insert(
             id.clone(),
             Provider {
                 id: id.clone(),
+                name: raw.name,
                 base_url: raw.base_url,
                 api,
                 api_key: raw.api_key,
+                headers: raw.headers,
+                auth_header: raw.auth_header,
+                oauth: raw.oauth,
                 compat: raw.compat,
                 prompt_cache: raw.prompt_cache,
                 sampling_params: raw.sampling_params,
+                model_overrides: raw.model_overrides,
                 models,
             },
         );
@@ -337,19 +523,17 @@ impl ModelsJson {
 
     /// The core-native owner of `(provider, model)`: the models.json
     /// provider definition when the core must serve the model itself —
-    /// `Some` when the model is listed, the provider `api` is
-    /// `openai-completions`, and (documented v0 limit, E2S1) the model id is
-    /// not a bundled-catalog entry of a core-builtin provider — except the
-    /// multi-API gateways, where the models.json entry defines the wire
-    /// (user baseUrl + apiKey) and keeps precedence over a colliding
-    /// bundled id (E5S6 bug round 1).
+    /// `Some` when the model is listed, its EFFECTIVE api (model-level over
+    /// provider-level, E5S7) has a core driver ([`SUPPORTED_APIS`]), and
+    /// (documented v0 limit, E2S1) the model id is not a bundled-catalog
+    /// entry of a core-builtin provider — except the multi-API gateways,
+    /// where the models.json entry defines the wire (user baseUrl + apiKey)
+    /// and keeps precedence over a colliding bundled id (E5S6 bug round 1).
     pub fn owner(&self, provider: &str, model: &str) -> Option<&Provider> {
         let prov = self.provider(provider)?;
-        if !prov.models.iter().any(|m| m.id == model) {
-            return None;
-        }
-        if prov.api.as_deref() != Some("openai-completions") {
-            return None; // not core-native yet (other api types)
+        let entry = prov.models.iter().find(|m| m.id == model)?;
+        if !is_supported_api(&entry.api) {
+            return None; // the effective api has no core driver (typed rejection at the CLI seam)
         }
         if crate::provider::is_builtin_provider(provider)
             && !crate::provider::is_gateway_provider(provider)
@@ -372,13 +556,241 @@ impl ModelsJson {
             .cloned()
             .collect()
     }
+
+    /// True when any provider carries a non-empty `modelOverrides` map —
+    /// the effective registry must be built + overridden even when no
+    /// models.json model is core-native (upstream: a modelOverrides-only
+    /// provider is valid).
+    pub fn has_model_overrides(&self) -> bool {
+        self.providers
+            .values()
+            .any(|p| p.model_overrides.as_ref().is_some_and(|o| !o.is_empty()))
+    }
+
+    /// E5S7: apply the `modelOverrides` layer over the effective registry
+    /// (upstream `applyModelOverride` — the topmost user-config layer,
+    /// applied after the custom-model upserts): object fields merge field
+    /// by field (`cost`, `inputLimits`, `promptCache`, `samplingParams`,
+    /// `samplingParamsByThinkingLevel`, `thinkingLevelMap`, `compat`),
+    /// other fields replace; unknown ids are ignored.
+    pub fn apply_model_overrides(&self, registry: &mut ModelRegistry) {
+        for (prov_id, prov) in &self.providers {
+            let Some(overrides) = prov.model_overrides.as_ref() else {
+                continue;
+            };
+            for (model_id, ov) in overrides {
+                let key = format!("{prov_id}/{model_id}");
+                if let Some(m) = registry.get_model_mut(&key) {
+                    apply_model_override(m, ov);
+                }
+            }
+        }
+    }
 }
 
-/// Builds the core driver for a core-owned models.json model (E3S1): the
-/// built-in OpenAI driver on the provider's `baseUrl` + resolved `apiKey`
-/// (the `--api-key` run override wins, E5S12).
-/// Typed errors (no crash): non-`openai-completions` api, missing `baseUrl`,
-/// `!command` keys, unresolvable `$ENV_VAR` references, no credential.
+/// Upstream `applyModelOverride` (provider-composer.ts): the per-field
+/// merge of one override over one registry model.
+fn apply_model_override(m: &mut Model, ov: &ModelOverride) {
+    if let Some(name) = &ov.name {
+        m.name = name.clone();
+    }
+    if let Some(reasoning) = ov.reasoning {
+        m.reasoning = reasoning;
+    }
+    // thinkingLevelMap: shallow key merge (upstream {...model, ...override}).
+    if let Some(map) = ov.thinking_level_map.as_ref() {
+        let dst = m
+            .thinking_level_map
+            .get_or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if let (Some(src), Some(dst)) = (map.as_object(), dst.as_object_mut()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some(input) = &ov.input {
+        m.input = input.clone();
+    }
+    m.input_limits = merge_input_limits(m.input_limits.as_ref(), ov.input_limits.as_ref());
+    if let Some(c) = &ov.cost {
+        if let Some(v) = c.input {
+            m.cost.input = v;
+        }
+        if let Some(v) = c.output {
+            m.cost.output = v;
+        }
+        if let Some(v) = c.cache_read {
+            m.cost.cache_read = v;
+        }
+        if let Some(v) = c.cache_write {
+            m.cost.cache_write = v;
+        }
+        if let Some(t) = &c.tiers {
+            m.cost.tiers = t.clone();
+        }
+    }
+    m.prompt_cache = merge_prompt_cache(m.prompt_cache.as_ref(), ov.prompt_cache.as_ref());
+    if let Some(w) = ov.context_window {
+        m.context_window = Some(w);
+    }
+    if let Some(t) = ov.max_tokens {
+        m.max_tokens = Some(t);
+    }
+    // samplingParams: shallow object merge (upstream {...model, ...override}).
+    if let Some(sp) = ov.sampling_params.as_ref() {
+        m.sampling_params = Some(merge_objects(
+            m.sampling_params.as_ref(),
+            Some(sp),
+        ));
+    }
+    if let Some(sbl) = ov.sampling_params_by_thinking_level.as_ref() {
+        m.sampling_params_by_thinking_level = Some(merge_objects(
+            m.sampling_params_by_thinking_level.as_ref(),
+            Some(sbl),
+        ));
+    }
+    m.compat = Some(crate::provider::compat::Compat::merge(
+        m.compat.as_ref(),
+        ov.compat.as_ref(),
+    ));
+}
+
+/// Upstream `mergeInputLimits`: per-field merge, `images` nested,
+/// `images.resize` nested.
+fn merge_input_limits(
+    base: Option<&InputLimits>,
+    over: Option<&InputLimits>,
+) -> Option<InputLimits> {
+    let Some(over) = over else {
+        return base.cloned();
+    };
+    let mut out = base.cloned().unwrap_or_default();
+    if over.max_request_bytes.is_some() {
+        out.max_request_bytes = over.max_request_bytes;
+    }
+    if let Some(img) = &over.images {
+        let cur = out.images.get_or_insert_with(Default::default);
+        if let Some(r) = &img.resize {
+            let rc = cur.resize.get_or_insert_with(Default::default);
+            if r.max_width.is_some() {
+                rc.max_width = r.max_width;
+            }
+            if r.max_height.is_some() {
+                rc.max_height = r.max_height;
+            }
+            if r.max_bytes.is_some() {
+                rc.max_bytes = r.max_bytes;
+            }
+            if r.jpeg_quality.is_some() {
+                rc.jpeg_quality = r.jpeg_quality;
+            }
+        }
+        if img.max_per_message.is_some() {
+            cur.max_per_message = img.max_per_message;
+        }
+        if img.max_per_request.is_some() {
+            cur.max_per_request = img.max_per_request;
+        }
+    }
+    Some(out)
+}
+
+/// Upstream `promptCache` merge: per-tier (`short`/`long`) override.
+fn merge_prompt_cache(
+    base: Option<&PromptCache>,
+    over: Option<&PromptCache>,
+) -> Option<PromptCache> {
+    let Some(over) = over else {
+        return base.cloned();
+    };
+    let mut out = base.cloned().unwrap_or_default();
+    if over.short.is_some() {
+        out.short = over.short;
+    }
+    if over.long.is_some() {
+        out.long = over.long;
+    }
+    Some(out)
+}
+
+/// Shallow object merge: the override's keys win; non-object values pass
+/// through (the override replaces the base).
+fn merge_objects(base: Option<&serde_json::Value>, over: Option<&serde_json::Value>) -> serde_json::Value {
+    let (Some(base), Some(over)) = (base, over) else {
+        return over.cloned().unwrap_or_else(|| base.cloned().unwrap_or_default());
+    };
+    match (base.as_object(), over.as_object()) {
+        (Some(b), Some(o)) => {
+            let mut out = b.clone();
+            for (k, v) in o {
+                out.insert(k.clone(), v.clone());
+            }
+            serde_json::Value::Object(out)
+        }
+        _ => over.clone(),
+    }
+}
+
+/// E5S7: enforce the model's `inputLimits` (models-configuration.md
+/// §Input limits) at the request seam — the single choke point every
+/// driver call passes through (`Core`'s `model_call`). Typed errors, never
+/// a crash. The `images.resize` profile is parsed data only (enforcement
+/// needs an image codec; no std-first dependency exists yet — flagged).
+/// `maxRequestBytes` measures the serialized conversation payload (the
+/// dominant term of the provider request body — the driver adds the
+/// envelope around it).
+pub fn enforce_input_limits(limits: &InputLimits, convo: &[serde_json::Value]) -> Result<()> {
+    if let Some(max) = limits.max_request_bytes {
+        let size = serde_json::to_vec(convo)
+            .context("serializing the conversation for the request-size check")?
+            .len() as u64;
+        if size > max {
+            bail!(
+                "request exceeds the model's inputLimits.maxRequestBytes ({max} bytes; the conversation serializes to {size} bytes)"
+            );
+        }
+    }
+    if let Some(img) = &limits.images {
+        let mut total: u64 = 0;
+        for m in convo {
+            let mut per_msg: u64 = 0;
+            if let Some(blocks) = m.get("content").and_then(serde_json::Value::as_array) {
+                for b in blocks {
+                    let t = b.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                    if t == "image" || t == "image_url" {
+                        per_msg += 1;
+                    }
+                }
+            }
+            if let Some(max) = img.max_per_message {
+                if per_msg > max {
+                    bail!(
+                        "a message exceeds the model's inputLimits.images.maxPerMessage ({max} images)"
+                    );
+                }
+            }
+            total += per_msg;
+        }
+        if let Some(max) = img.max_per_request {
+            if total > max {
+                bail!(
+                    "request exceeds the model's inputLimits.images.maxPerRequest ({max} images)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds the core driver for a core-owned models.json model (E3S1; E5S7:
+/// every supported wire API, not only openai-completions): the driver for
+/// the model's EFFECTIVE api on the provider's (or the model's) `baseUrl` +
+/// the resolved `apiKey` (the `--api-key` run override wins, E5S12), with
+/// the resolved headers (`headers` chain + `authHeader`), the E5S13 wire
+/// state + compat surface, and the entry's thinking/sampling metadata.
+/// Typed errors (no crash): unsupported api, missing `baseUrl`, `!command`
+/// keys/headers, unresolvable `$ENV_VAR` references, no credential, the
+/// `oauth` (radius) flow, bedrock env credentials.
 pub fn build_driver(
     prov: &Provider,
     model_id: &str,
@@ -386,54 +798,203 @@ pub fn build_driver(
     api_key_override: Option<&str>,
     wire: &crate::provider::WirePolicy,
 ) -> Result<ProviderDriver> {
-    if prov.api.as_deref() != Some("openai-completions") {
+    let entry = prov.models.iter().find(|m| m.id == model_id);
+    // E5S7: the effective api — the model-level `api` wins over the
+    // provider's (upstream `modelFromJson`).
+    let api = entry
+        .map(|m| m.api.as_str())
+        .filter(|a| !a.is_empty())
+        .or(prov.api.as_deref())
+        .with_context(|| {
+            format!(
+                "models.json provider `{}`: no `api` (set it at provider or model level)",
+                prov.id
+            )
+        })?;
+    if !is_supported_api(api) {
         bail!(
-            "models.json provider `{}` uses api {:?}, which is not core-native yet (the core streams `openai-completions` only)",
+            "models.json provider `{}` uses api {api:?}, which has no core driver yet (supported wire APIs: {})",
             prov.id,
-            prov.api.clone().unwrap_or_default()
+            SUPPORTED_APIS.join(", ")
         );
     }
-    let base = prov
-        .base_url
-        .clone()
+    // E5S7: the `oauth` flow — the core has no radius login (MCP-oauth is
+    // E3S6; radius is not ported): typed rejection, never a silent no-auth.
+    if let Some(o) = &prov.oauth {
+        bail!(
+            "models.json provider `{}` uses oauth {o:?} — the core cannot run that login flow (typed rejection)",
+            prov.id
+        );
+    }
+    let base = entry
+        .and_then(|m| m.base_url.as_deref())
         .filter(|b| !b.trim().is_empty())
-        .with_context(|| format!("models.json provider `{}`: `baseUrl` is required", prov.id))?;
+        .or(prov.base_url.as_deref().filter(|b| !b.trim().is_empty()))
+        .with_context(|| {
+            format!("models.json provider `{}`: `baseUrl` is required", prov.id)
+        })?
+        .to_string();
     let key = match api_key_override {
         Some(k) => k.to_string(),
         None => resolve_key(prov, agent_dir)?,
     };
+    // E5S7: the header chain (upstream `resolveCompatibilityRequestConfig`
+    // + `rawModelHeaders` ordering, low → high): the model's own headers,
+    // the provider headers, the modelOverrides headers, the definition
+    // headers on top; values resolve like `apiKey` (`!command` is a typed
+    // rejection — D12); `authHeader: true` adds `Authorization: Bearer`.
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    merge_header_layer(&mut headers, entry.and_then(|m| m.headers.as_ref()), prov, "model")?;
+    merge_header_layer(&mut headers, prov.headers.as_ref(), prov, "provider")?;
+    merge_header_layer(
+        &mut headers,
+        prov.model_overrides
+            .as_ref()
+            .and_then(|o| o.get(model_id))
+            .and_then(|o| o.headers.as_ref()),
+        prov,
+        "modelOverrides",
+    )?;
+    merge_header_layer(&mut headers, entry.and_then(|m| m.headers.as_ref()), prov, "model")?;
+    if prov.auth_header.unwrap_or(false) {
+        headers.insert("Authorization".to_string(), format!("Bearer {key}"));
+    }
     // E5S13: the wire state from the merged settings (resolved once at
     // startup — `wire_policy`) + the resolved compat surface
     // (catalog base — none for a custom provider — under the models.json
-    // provider/model `compat`) + the `samplingParams` of the entry.
+    // provider/model `compat`) + the entry's sampling metadata.
     let (retry, cache_active) = wire.clone();
     let cache_long = std::env::var("PI_CACHE_RETENTION")
         .map(|v| v == "long")
         .unwrap_or(false);
     let compat = crate::provider::compat::resolve(&prov.id, model_id, agent_dir);
-    let sampling_params = prov
-        .models
-        .iter()
-        .find(|m| m.id == model_id)
-        .and_then(|m| m.sampling_params.clone());
     // E5S13 fix: the models.json entry's thinking metadata rides the
     // driver too (a models.json model with `reasoning: true` +
     // `thinkingLevelMap` streams its thinking level — the entry was
     // previously dropped, a silent no-op).
-    let entry = prov.models.iter().find(|m| m.id == model_id);
     let meta = crate::provider::ThinkingMeta {
         reasoning: entry.map(|m| m.reasoning).unwrap_or(false),
         level_map: entry.and_then(|m| m.thinking_level_map.clone()),
         max_tokens: entry.and_then(|m| m.max_tokens),
     };
-    Ok(ProviderDriver::OpenAi(Arc::new(
-        OpenAiDriver::new(base, key, model_id.to_string())
-            .with_thinking(meta, None)
-            .with_retry(retry)
-            .with_compat(compat)
-            .with_cache(cache_active, cache_long)
-            .with_sampling_params(sampling_params),
-    )))
+    let sampling_params = entry.and_then(|m| m.sampling_params.clone());
+    let sampling_by_level = entry.and_then(|m| m.sampling_params_by_thinking_level.clone());
+    let model = model_id.to_string();
+    Ok(match api {
+        "openai-completions" => ProviderDriver::OpenAi(Arc::new(
+            OpenAiDriver::new(base, key, model)
+                .with_thinking(meta, None)
+                .with_retry(retry)
+                .with_compat(compat)
+                .with_cache(cache_active, cache_long)
+                .with_sampling_params(sampling_params)
+                .with_sampling_params_by_thinking_level(sampling_by_level)
+                .with_headers(headers),
+        )),
+        "openai-responses" => ProviderDriver::Responses(Arc::new(
+            crate::provider::responses::ResponsesDriver::new(base, key, model)
+                .with_thinking(meta, None)
+                .with_retry(retry)
+                .with_compat(compat)
+                .with_cache(cache_active, cache_long)
+                .with_headers(headers),
+        )),
+        "anthropic-messages" => ProviderDriver::Anthropic(Arc::new(
+            crate::provider::anthropic::AnthropicDriver::new(base, key, model)
+                .with_thinking(meta, None)
+                .with_retry(retry)
+                .with_compat(compat)
+                .with_cache(cache_active, cache_long)
+                .with_headers(headers),
+        )),
+        "google-generative-ai" => ProviderDriver::Google(Arc::new(
+            crate::provider::google::GoogleDriver::new(base, key, model)
+                .with_thinking(meta, None)
+                .with_retry(retry)
+                .with_headers(headers),
+        )),
+        "mistral-conversations" => ProviderDriver::Mistral(Arc::new(
+            crate::provider::mistral::MistralDriver::new(base, key, model)
+                .with_thinking(meta, None)
+                .with_retry(retry)
+                .with_compat(compat)
+                .with_headers(headers),
+        )),
+        "typesafe-system-one" => ProviderDriver::SystemOne(Arc::new(
+            crate::provider::system_one::SystemOneDriver::new(base, key, model)
+                .with_retry(retry)
+                .with_headers(headers),
+        )),
+        // E5S7: bedrock-converse-stream — the env-credential seam of
+        // `build_provider_keyed` (amazon-bedrock); the provider's `baseUrl`
+        // overrides the region-derived endpoint (the mock/e2e seam).
+        // `authHeader` is a typed rejection: the Authorization header is
+        // SigV4-owned on this wire.
+        "bedrock-converse-stream" => {
+            if prov.auth_header.unwrap_or(false) {
+                bail!(
+                    "models.json provider `{}` sets `authHeader` on the bedrock-converse-stream wire — the Authorization header is SigV4-owned (typed rejection)",
+                    prov.id
+                );
+            }
+            let access = std::env::var("AWS_ACCESS_KEY_ID").with_context(|| {
+                format!(
+                    "models.json provider `{}` uses api bedrock-converse-stream — AWS_ACCESS_KEY_ID is required (env credentials)",
+                    prov.id
+                )
+            })?;
+            let secret = std::env::var("AWS_SECRET_ACCESS_KEY").with_context(|| {
+                format!(
+                    "models.json provider `{}` uses api bedrock-converse-stream — AWS_SECRET_ACCESS_KEY is required (env credentials)",
+                    prov.id
+                )
+            })?;
+            let token = std::env::var("AWS_SESSION_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty());
+            let region = std::env::var("AWS_REGION")
+                .ok()
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "us-east-1".to_string());
+            ProviderDriver::Bedrock(Arc::new(
+                crate::provider::bedrock::BedrockDriver::new(region, access, secret, token, model)
+                    .with_thinking(meta, None)
+                    .with_retry(retry)
+                    .with_base_url(base)
+                    .with_headers(headers),
+            ))
+        }
+        _ => unreachable!("the api is validated against SUPPORTED_APIS above"),
+    })
+}
+
+/// One header layer into the chain (later layers win per key; values
+/// resolve like `apiKey` — a `!command` value is a typed rejection, D12).
+fn merge_header_layer(
+    headers: &mut BTreeMap<String, String>,
+    layer: Option<&BTreeMap<String, String>>,
+    prov: &Provider,
+    what: &str,
+) -> Result<()> {
+    let Some(layer) = layer else {
+        return Ok(());
+    };
+    for (name, value) in layer {
+        if value.starts_with('!') {
+            bail!(
+                "models.json provider `{}` uses a `!command` {what} header value — shell commands are not supported (use a literal value or $ENV_VAR)",
+                prov.id
+            );
+        }
+        let resolved = resolve_template(value).with_context(|| {
+            format!(
+                "models.json provider `{}` {what} header `{name}`",
+                prov.id
+            )
+        })?;
+        headers.insert(name.clone(), resolved);
+    }
+    Ok(())
 }
 
 /// Provider `apiKey` (literal or env template) first; without it, the
@@ -601,6 +1162,7 @@ mod tests {
         assert_eq!(p.base_url.as_deref(), Some("https://api.solheim.ai/v1"));
         assert_eq!(p.api.as_deref(), Some("openai-completions"));
         assert_eq!(p.api_key.as_deref(), Some("$SOLHEIM_API_KEY"));
+        assert_eq!(p.name.as_deref(), Some("Solheim"));
         let m = &p.models[0];
         assert_eq!(m.id, "qwen3.8-27b");
         assert_eq!(m.name, "Qwen3.8 27B");
@@ -644,6 +1206,289 @@ mod tests {
         assert!(e.contains("id"), "{e}");
     }
 
+    /// E5S7: the upstream load-time validations (provider-composer.ts
+    /// `applyModelsJson` + `modelFromJson`): oauth is only "radius" and
+    /// requires baseUrl; a provider must carry a meaningful field; a model
+    /// needs an api at provider or model level; contextWindow/maxTokens
+    /// must be positive; input modalities are text|image.
+    #[test]
+    fn e5s7_load_validations() {
+        let load_err = |json: &str| {
+            let d = tmpdir();
+            std::fs::write(d.join("models.json"), json).unwrap();
+            load(&d).unwrap_err().to_string()
+        };
+        let e = load_err(
+            r#"{"providers": {"p": {"oauth": "github", "baseUrl": "http://x"}}}"#,
+        );
+        assert!(e.contains("radius"), "{e}");
+        let e = load_err(r#"{"providers": {"p": {"oauth": "radius"}}}"#);
+        assert!(e.contains("baseUrl"), "{e}");
+        let e = load_err(r#"{"providers": {"p": {"name": "P"}}}"#);
+        assert!(e.contains("must specify"), "{e}");
+        let e = load_err(r#"{"providers": {"p": {"models": [{"id": "m"}]}}}"#);
+        assert!(e.contains("no \"api\" specified"), "{e}");
+        let e = load_err(
+            r#"{"providers": {"p": {"api": "openai-completions", "models": [{"id": "m", "contextWindow": 0}]}}}"#,
+        );
+        assert!(e.contains("invalid contextWindow"), "{e}");
+        let e = load_err(
+            r#"{"providers": {"p": {"api": "openai-completions", "models": [{"id": "m", "maxTokens": 0}]}}}"#,
+        );
+        assert!(e.contains("invalid maxTokens"), "{e}");
+        let e = load_err(
+            r#"{"providers": {"p": {"api": "openai-completions", "models": [{"id": "m", "input": ["video"]}]}}}"#,
+        );
+        assert!(e.contains("input modality"), "{e}");
+        // A modelOverrides-only provider is valid (upstream).
+        let d = tmpdir();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{"providers": {"p": {"modelOverrides": {"m1": {"contextWindow": 999}}}}}"#,
+        )
+        .unwrap();
+        assert!(load(&d).is_ok());
+        assert!(load_err(
+            r#"{"providers": {"p": {"modelOverrides": {}}}}"#
+        )
+        .contains("must specify"));
+    }
+
+    /// E5S7: the full field surface parses — provider name/headers/
+    /// authHeader/modelOverrides + model api/baseUrl/headers/inputLimits/
+    /// cost.tiers/samplingParamsByThinkingLevel; the model-level api and
+    /// baseUrl win over the provider's.
+    #[test]
+    fn e5s7_full_field_surface_parses() {
+        let d = tmpdir();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{
+  "providers": {
+    "p": {
+      "name": "P",
+      "baseUrl": "https://provider.example/v1",
+      "api": "openai-completions",
+      "apiKey": "literal-key",
+      "headers": {"X-Provider": "$E5S7_HDR_PROVIDER"},
+      "authHeader": true,
+      "modelOverrides": {
+        "bundled-one": {"contextWindow": 555, "cost": {"input": 1.5}}
+      },
+      "models": [
+        {
+          "id": "m1",
+          "api": "anthropic-messages",
+          "baseUrl": "https://model.example",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "inputLimits": {
+            "maxRequestBytes": 1048576,
+            "images": {"maxPerMessage": 2, "maxPerRequest": 5,
+              "resize": {"maxWidth": 1000, "maxHeight": 1000, "maxBytes": 500000, "jpegQuality": 70}}
+          },
+          "cost": {"input": 2, "output": 8, "cacheRead": 0.2, "cacheWrite": 2.5,
+            "tiers": [{"inputTokensAbove": 100000, "input": 4, "output": 16, "cacheRead": 0.4, "cacheWrite": 5}]},
+          "promptCache": {"short": 300, "long": 3600},
+          "contextWindow": 200000,
+          "maxTokens": 32000,
+          "samplingParams": {"temperature": 0.5},
+          "samplingParamsByThinkingLevel": {"high": {"temperature": 0.9}},
+          "headers": {"X-Model": "m1"},
+          "thinkingLevelMap": {"high": "high"},
+          "compat": {"thinkingFormat": "zai"}
+        }
+      ]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        std::env::set_var("E5S7_HDR_PROVIDER", "prov-value");
+        let mj = load(&d).unwrap();
+        let p = mj.provider("p").unwrap();
+        assert_eq!(p.name.as_deref(), Some("P"));
+        assert_eq!(p.auth_header, Some(true));
+        assert_eq!(
+            p.headers.as_ref().unwrap().get("X-Provider").map(String::as_str),
+            Some("$E5S7_HDR_PROVIDER")
+        );
+        let ov = p.model_overrides.as_ref().unwrap().get("bundled-one").unwrap();
+        assert_eq!(ov.context_window, Some(555));
+        assert_eq!(ov.cost.as_ref().unwrap().input, Some(1.5));
+        let m = mj.model("p", "m1").unwrap();
+        // Model-level api/baseUrl win over the provider's.
+        assert_eq!(m.api, "anthropic-messages");
+        assert_eq!(m.base_url.as_deref(), Some("https://model.example"));
+        let limits = m.input_limits.as_ref().unwrap();
+        assert_eq!(limits.max_request_bytes, Some(1_048_576));
+        let img = limits.images.as_ref().unwrap();
+        assert_eq!(img.max_per_message, Some(2));
+        assert_eq!(img.max_per_request, Some(5));
+        let resize = img.resize.as_ref().unwrap();
+        assert_eq!(resize.max_width, Some(1000));
+        assert_eq!(resize.jpeg_quality, Some(70));
+        assert_eq!(m.cost.tiers.len(), 1);
+        assert_eq!(m.cost.tiers[0].input_tokens_above, 100_000);
+        assert_eq!(m.cost.tiers[0].input, 4.0);
+        assert_eq!(m.prompt_cache.clone().unwrap().long, Some(3600));
+        assert_eq!(
+            m.sampling_params_by_thinking_level.clone().unwrap()["high"]["temperature"],
+            serde_json::json!(0.9)
+        );
+        assert_eq!(m.headers.clone().unwrap()["X-Model"], "m1");
+        std::env::remove_var("E5S7_HDR_PROVIDER");
+    }
+
+    /// E5S7: `cost.tiers` selection (upstream `calculateCost`): the highest
+    /// matching `inputTokensAbove` (strictly below the request-wide input =
+    /// input + cacheRead + cacheWrite) prices the FULL request.
+    #[test]
+    fn e5s7_cost_tiers_select_rates() {
+        let cost: Cost = serde_json::from_value(serde_json::json!({
+            "input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 1.25,
+            "tiers": [
+                {"inputTokensAbove": 50000, "input": 2, "output": 8, "cacheRead": 0.2, "cacheWrite": 2.5},
+                {"inputTokensAbove": 100000, "input": 4, "output": 16, "cacheRead": 0.4, "cacheWrite": 5}
+            ]
+        }))
+        .unwrap();
+        // Below every threshold: the base rates.
+        let base = cost.rates_for(49_999);
+        assert_eq!((base.input, base.output), (1.0, 5.0));
+        // Above 50k, below 100k: the first tier.
+        let t1 = cost.rates_for(60_000);
+        assert_eq!((t1.input, t1.output), (2.0, 8.0));
+        // The request-wide input counts cache tokens too: 60k input +
+        // 45k cache = 105k > 100k → the second tier.
+        let t2 = cost.rates_for(60_000 + 45_000);
+        assert_eq!((t2.input, t2.cache_write), (4.0, 5.0));
+        // Strictly-above: exactly at a threshold stays on the lower tier.
+        let edge = cost.rates_for(100_000);
+        assert_eq!(edge.input, 2.0);
+        // The usage seam prices with the tier rates (model.rs cost_usd).
+        let usage = crate::model::Usage {
+            input: 60_000,
+            output: 1_000,
+            cache_read: 45_000,
+            cache_write: 0,
+        };
+        // 105k input → tier 2: (105k... input priced at 4/M, output 16/M.
+        let expected = 60_000.0 / 1e6 * 4.0 + 1_000.0 / 1e6 * 16.0 + 45_000.0 / 1e6 * 0.4;
+        assert!((usage.cost_usd(Some(&cost)) - expected).abs() < 1e-12);
+        // No tiers: the base rates (the catalog default path).
+        let plain = Cost::default();
+        assert_eq!(plain.rates_for(1_000_000), plain);
+    }
+
+    /// E5S7: `modelOverrides` apply over the effective registry (upstream
+    /// `applyModelOverride`): cost merges field by field, scalars replace,
+    /// unknown ids are ignored, nested objects merge.
+    #[test]
+    fn e5s7_model_overrides_apply() {
+        let d = tmpdir();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{
+  "providers": {
+    "anthropic": {
+      "modelOverrides": {
+        "claude-fable-5": {
+          "name": "Fable (overridden)",
+          "contextWindow": 500000,
+          "cost": {"input": 11},
+          "inputLimits": {"images": {"maxPerRequest": 7, "resize": {"maxWidth": 800}}},
+          "promptCache": {"short": 60}
+        },
+        "does-not-exist": {"contextWindow": 1}
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mj = load(&d).unwrap();
+        assert!(mj.has_model_overrides());
+        let mut registry = ModelRegistry::bundled().merged_with(&[]);
+        mj.apply_model_overrides(&mut registry);
+        // The catalog model got the override.
+        let m = registry.resolve("anthropic", "claude-fable-5").unwrap();
+        assert_eq!(m.name, "Fable (overridden)");
+        assert_eq!(m.context_window, Some(500_000));
+        // cost merges field by field (input 11, the catalog output/cache kept).
+        assert_eq!(m.cost.input, 11.0);
+        assert_eq!(m.cost.output, 50.0);
+        // inputLimits merge nested; the catalog's other fields survive.
+        let img = m.input_limits.as_ref().unwrap().images.as_ref().unwrap();
+        assert_eq!(img.max_per_request, Some(7));
+        assert_eq!(img.resize.as_ref().unwrap().max_width, Some(800));
+        assert_eq!(img.resize.as_ref().unwrap().max_height, Some(2000));
+        assert_eq!(m.input_limits.as_ref().unwrap().max_request_bytes, Some(33_554_432));
+        // promptCache merges per tier.
+        let pc = m.prompt_cache.as_ref().unwrap();
+        assert_eq!(pc.short, Some(60));
+        assert_eq!(pc.long, Some(3600));
+        // The unknown id is ignored (no panic, no entry).
+        assert!(registry.resolve("anthropic", "does-not-exist").is_none());
+        // A model WITHOUT an override is untouched.
+        let untouched = registry.resolve("anthropic", "claude-haiku-4-5").unwrap();
+        assert_eq!(untouched.cost.input, 1.0);
+    }
+
+    /// E5S7: `enforce_input_limits` — the request-size + image caps are
+    /// typed errors; the catalog's own limits parse (frozen snapshot).
+    #[test]
+    fn e5s7_input_limits_enforced() {
+        let limits: InputLimits = serde_json::from_value(serde_json::json!({
+            "maxRequestBytes": 100,
+            "images": {"maxPerMessage": 1, "maxPerRequest": 2}
+        }))
+        .unwrap();
+        let small = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        enforce_input_limits(&limits, &small).unwrap();
+        // maxRequestBytes: the serialized conversation over the cap.
+        let big = vec![serde_json::json!({"role": "user", "content": "x".repeat(200)})];
+        let e = enforce_input_limits(&limits, &big).unwrap_err().to_string();
+        assert!(e.contains("maxRequestBytes"), "{e}");
+        // Image caps (pi-format image blocks).
+        let img = |n: usize| {
+            let blocks: Vec<serde_json::Value> = (0..n)
+                .map(|i| serde_json::json!({"type": "image", "data": format!("d{i}")}))
+                .collect();
+            vec![serde_json::json!({"role": "user", "content": blocks})]
+        };
+        enforce_input_limits(&limits, &img(1)).unwrap();
+        let e = enforce_input_limits(&limits, &img(2)).unwrap_err().to_string();
+        assert!(e.contains("maxPerMessage"), "{e}");
+        let two_msgs: Vec<serde_json::Value> = vec![
+            serde_json::json!({"role": "user", "content": [
+                {"type": "image", "data": "a"}, {"type": "text", "text": "t"}]}),
+            serde_json::json!({"role": "user", "content": [
+                {"type": "image", "data": "b"}]}),
+        ];
+        enforce_input_limits(&limits, &two_msgs).unwrap(); // 1 + 1 = 2 ≤ maxPerRequest
+        let three: Vec<serde_json::Value> = vec![
+            serde_json::json!({"role": "user", "content": [
+                {"type": "image", "data": "a"}]}),
+            serde_json::json!({"role": "user", "content": [
+                {"type": "image", "data": "b"}, {"type": "image", "data": "c"}]}),
+        ];
+        // The second message has 2 images (> maxPerMessage 1).
+        let e = enforce_input_limits(&limits, &three).unwrap_err().to_string();
+        assert!(e.contains("maxPerMessage"), "{e}");
+        // The catalog carries inputLimits (frozen snapshot — the registry
+        // parses them into the typed surface).
+        let cat = ModelRegistry::bundled()
+            .resolve("anthropic", "claude-fable-5")
+            .unwrap();
+        assert!(cat.input_limits.is_some(), "the catalog entry carries inputLimits");
+        // ...and cost.tiers parse where the catalog carries them.
+        let haiku = ModelRegistry::bundled()
+            .resolve("anthropic", "claude-haiku-5-5")
+            .unwrap();
+        assert!(!haiku.cost.tiers.is_empty(), "the catalog entry carries cost.tiers");
+    }
+
     #[test]
     fn owner_rules() {
         let d = tmpdir();
@@ -654,6 +1499,8 @@ mod tests {
     "newprov": { "baseUrl": "http://x", "api": "openai-completions",
       "models": [{ "id": "m1" }, { "id": "m2" }] },
     "anthro": { "baseUrl": "http://y", "api": "anthropic-messages",
+      "models": [{ "id": "m1" }] },
+    "weird": { "baseUrl": "http://z", "api": "some-future-api",
       "models": [{ "id": "m1" }] },
     "openai": { "baseUrl": "http://proxy", "api": "openai-completions",
       "models": [{ "id": "gpt-4o" }, { "id": "proxy-only" }] },
@@ -671,8 +1518,11 @@ mod tests {
         assert!(mj.owner("newprov", "nope").is_none());
         // Unknown provider.
         assert!(mj.owner("ghost", "m1").is_none());
-        // Other api types: not core-native yet.
-        assert!(mj.owner("anthro", "m1").is_none());
+        // E5S7: anthropic-messages is core-native (wire-API breadth).
+        assert!(mj.owner("anthro", "m1").is_some());
+        // An api without a core driver is not core-native (typed
+        // rejection at the CLI seam).
+        assert!(mj.owner("weird", "m1").is_none());
         // Bundled catalog wins for a builtin provider name + bundled id…
         assert!(mj.owner("openai", "gpt-4o").is_none());
         // …but a models.json-only id on a builtin name is core-native.
@@ -698,6 +1548,7 @@ mod tests {
             vec![
                 "newprov/m1",
                 "newprov/m2",
+                "anthro/m1",
                 "openai/proxy-only",
                 "opencode/beam-free",
                 "opencode/my-custom-id"
@@ -730,46 +1581,49 @@ mod tests {
         assert!(!e.contains("$E3S1_TMPL_UNSET"), "no material: {e}");
     }
 
+    fn base_prov(api: &str) -> Provider {
+        Provider {
+            id: "p".into(),
+            base_url: Some("http://x".into()),
+            api: Some(api.into()),
+            api_key: Some("k".into()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn build_driver_requires_base_and_key() {
         let d = tmpdir();
         let prov = Provider {
-            id: "p".into(),
             base_url: None,
-            api: Some("openai-completions".into()),
-            api_key: Some("k".into()),
-            models: vec![],
-            compat: None,
-            prompt_cache: None,
-            sampling_params: None,
+            ..base_prov("openai-completions")
         };
         let e = build_driver(&prov, "m", &d, None, &wire())
             .unwrap_err()
             .to_string();
         assert!(e.contains("baseUrl"), "{e}");
-        let anthro = Provider {
-            id: "p".into(),
-            base_url: Some("http://x".into()),
-            api: Some("anthropic-messages".into()),
-            api_key: Some("k".into()),
-            models: vec![],
-            compat: None,
-            prompt_cache: None,
-            sampling_params: None,
-        };
-        let e = build_driver(&anthro, "m", &d, None, &wire())
+        let weird = base_prov("some-future-api");
+        let e = build_driver(&weird, "m", &d, None, &wire())
             .unwrap_err()
             .to_string();
-        assert!(e.contains("not core-native yet"), "{e}");
+        assert!(e.contains("no core driver yet"), "{e}");
         let cmd = Provider {
-            base_url: Some("http://x".into()),
             api_key: Some("!cmd-key".into()),
-            ..prov.clone()
+            ..base_prov("openai-completions")
         };
         let e = build_driver(&cmd, "m", &d, None, &wire())
             .unwrap_err()
             .to_string();
         assert!(e.contains("not supported"), "{e}");
+        // E5S7: oauth (radius) — the core cannot authenticate: typed rejection.
+        let oauth = Provider {
+            oauth: Some("radius".into()),
+            ..base_prov("openai-completions")
+        };
+        let e = build_driver(&oauth, "m", &d, None, &wire())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot run that login flow"), "{e}");
         // No apiKey → the core credential store (auth.json) applies.
         std::fs::write(
             d.join("auth.json"),
@@ -777,14 +1631,136 @@ mod tests {
         )
         .unwrap();
         let stored = Provider {
-            base_url: Some("http://x".into()),
             api_key: None,
-            ..prov.clone()
+            ..base_prov("openai-completions")
         };
         assert!(matches!(
             build_driver(&stored, "m", &d, None, &wire()),
             Ok(ProviderDriver::OpenAi(_))
         ));
+    }
+
+    /// E5S7: the model-level `api` picks the wire family; an entry with a
+    /// model-level api over a provider-level one streams through the
+    /// MODEL's api (upstream `modelFromJson`).
+    #[test]
+    fn build_driver_dispatches_per_effective_api() {
+        let d = tmpdir();
+        let prov = Provider {
+            id: "p".into(),
+            base_url: Some("http://x".into()),
+            api: Some("openai-completions".into()),
+            api_key: Some("k".into()),
+            models: vec![
+                Model {
+                    id: "anthro-model".into(),
+                    api: "anthropic-messages".into(),
+                    provider: "p".into(),
+                    ..Default::default()
+                },
+                Model {
+                    id: "plain".into(),
+                    api: "openai-completions".into(),
+                    provider: "p".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_driver(&prov, "anthro-model", &d, None, &wire()),
+            Ok(ProviderDriver::Anthropic(_))
+        ));
+        assert!(matches!(
+            build_driver(&prov, "plain", &d, None, &wire()),
+            Ok(ProviderDriver::OpenAi(_))
+        ));
+    }
+
+    /// E5S7: the header chain + authHeader on the wire — provider and model
+    /// headers resolve like apiKey (env templates; `!command` typed), the
+    /// model layer wins per key, authHeader sends the Bearer key; the
+    /// driver's own auth yields to an explicit Authorization header.
+    #[tokio::test]
+    async fn e5s7_headers_and_auth_header_on_the_wire() {
+        let d = tmpdir();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let sse = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hdr-ok\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n";
+        let base =
+            crate::provider::mock::start_mock(crate::provider::mock::sse_response(sse), tx).await;
+        std::env::set_var("E5S7_HDR_KEY", "env-key");
+        std::env::set_var("E5S7_HDR_MODEL", "model-value");
+        let prov = Provider {
+            id: "hdr".into(),
+            base_url: Some(base),
+            api: Some("openai-completions".into()),
+            api_key: Some("literal-key".into()),
+            headers: Some(
+                [("X-Provider".to_string(), "$E5S7_HDR_KEY".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            auth_header: Some(true),
+            models: vec![Model {
+                id: "m1".into(),
+                api: "openai-completions".into(),
+                provider: "hdr".into(),
+                headers: Some(
+                    [("X-Model".to_string(), "$E5S7_HDR_MODEL".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let drv = build_driver(&prov, "m1", &d, None, &wire()).unwrap();
+        let turn = drv
+            .complete(
+                &[serde_json::json!({"role": "user", "content": "hi"})],
+                Box::new(|_: crate::model::StreamDelta| {}),
+            )
+            .await
+            .expect("stream through the mock");
+        assert_eq!(turn.text.as_deref(), Some("hdr-ok"));
+        let rec = rx.recv().await.expect("mock recorded the request");
+        let lower = rec.to_lowercase();
+        assert!(lower.contains("x-provider: env-key"), "{rec}");
+        assert!(lower.contains("x-model: model-value"), "{rec}");
+        // authHeader: the resolved key rides as Authorization: Bearer —
+        // exactly once (the driver's default bearer yields to it).
+        assert_eq!(
+            lower.matches("authorization: bearer ").count(),
+            1,
+            "exactly one Authorization header: {rec}"
+        );
+        assert!(lower.contains("authorization: bearer literal-key"), "{rec}");
+        std::env::remove_var("E5S7_HDR_KEY");
+        std::env::remove_var("E5S7_HDR_MODEL");
+    }
+
+    /// E5S7: a `!command` header value is a typed rejection (D12 — never
+    /// execute shell from models.json), like the apiKey case.
+    #[test]
+    fn e5s7_command_header_value_is_typed_rejection() {
+        let d = tmpdir();
+        let prov = Provider {
+            id: "hdr".into(),
+            base_url: Some("http://x".into()),
+            api: Some("openai-completions".into()),
+            api_key: Some("k".into()),
+            headers: Some(
+                [("X-Bad".to_string(), "!curl evil".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let e = build_driver(&prov, "m", &d, None, &wire())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("shell commands are not supported"), "{e}");
+        assert!(e.contains("provider header"), "{e}");
     }
 
     /// The core driver hits the provider baseUrl with the resolved key:
@@ -805,6 +1781,7 @@ mod tests {
             compat: None,
             prompt_cache: None,
             sampling_params: None,
+            ..Default::default()
         };
         std::env::set_var("E3S1_MJ_KEY", "mj-env-key");
         let drv = build_driver(&prov, "m1", &d, None, &wire()).unwrap();
@@ -820,5 +1797,49 @@ mod tests {
         let rec = rx.recv().await.expect("mock recorded the request");
         assert!(rec.contains("authorization: bearer mj-env-key"), "{rec}");
         assert!(rec.contains("/chat/completions"), "{rec}");
+    }
+
+    /// E5S7: `samplingParamsByThinkingLevel` — the active level's params
+    /// merge over `samplingParams` on the wire (openai-completions).
+    #[tokio::test]
+    async fn e5s7_sampling_params_by_thinking_level_on_the_wire() {
+        let d = tmpdir();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let sse = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"lvl-ok\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n";
+        let base =
+            crate::provider::mock::start_mock(crate::provider::mock::sse_response(sse), tx).await;
+        let prov = Provider {
+            id: "lvl".into(),
+            base_url: Some(base),
+            api: Some("openai-completions".into()),
+            api_key: Some("k".into()),
+            models: vec![Model {
+                id: "m1".into(),
+                api: "openai-completions".into(),
+                provider: "lvl".into(),
+                reasoning: true,
+                thinking_level_map: Some(serde_json::json!({"high": "high"})),
+                sampling_params: Some(serde_json::json!({"temperature": 0.5})),
+                sampling_params_by_thinking_level: Some(serde_json::json!({
+                    "high": {"temperature": 0.9}, "low": {"temperature": 0.1}
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let drv = build_driver(&prov, "m1", &d, None, &wire()).unwrap();
+        drv.set_thinking_level(Some("high"));
+        drv.complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .expect("stream");
+        let rec = rx.recv().await.unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        // The "high" level params won over the base samplingParams.
+        assert_eq!(body["temperature"], serde_json::json!(0.9));
+        assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
     }
 }

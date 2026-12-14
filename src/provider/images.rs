@@ -155,6 +155,7 @@ mod tests {
             output: 2.0,
             cache_read: 0.5,
             cache_write: 0.0,
+            ..Default::default()
         };
         let usage = parse_usage(
             Some(&json!({"prompt_tokens": 100, "completion_tokens": 50,

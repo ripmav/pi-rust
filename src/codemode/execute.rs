@@ -877,6 +877,7 @@ async fn classify_call(ctx: &Core, args: &[Value]) -> (bool, Option<String>) {
         &key,
         &body,
         &ctx.wire_policy.0,
+        &std::collections::BTreeMap::new(),
     )
     .await
     {

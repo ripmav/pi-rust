@@ -1194,8 +1194,9 @@ pub async fn run() -> Result<i32> {
             None
         };
     // A models.json provider the core cannot serve natively: typed error,
-    // no crash (E3S1) — the model is unknown to the provider, or its api is
-    // not core-native yet (e.g. `anthropic-messages`).
+    // no crash (E3S1) — the model is unknown to the provider, or its
+    // effective api has no core driver (E5S7: every SUPPORTED_APIS family
+    // streams; anything else is a typed rejection).
     if provider.is_none()
         && !builtin
         && model_id.is_some()
@@ -1206,12 +1207,20 @@ pub async fn run() -> Result<i32> {
         if !def.models.iter().any(|m| m.id == mid) {
             anyhow::bail!("model {mid} is not defined in models.json provider {provider_name}");
         }
-        match def.api.as_deref() {
+        // The model's EFFECTIVE api (model-level over provider-level, E5S7).
+        let api = def
+            .models
+            .iter()
+            .find(|m| m.id == mid)
+            .and_then(|m| if m.api.is_empty() { None } else { Some(m.api.as_str()) })
+            .or(def.api.as_deref());
+        match api {
             Some(api) => anyhow::bail!(
-                "models.json provider {provider_name} uses api {api:?}, which is not core-native yet (the core streams `openai-completions` only)"
+                "models.json provider {provider_name} uses api {api:?}, which the core cannot stream (supported wire APIs: {})",
+                crate::models_json::SUPPORTED_APIS.join(", ")
             ),
             None => anyhow::bail!(
-                "models.json provider {provider_name} has no `api` (the core streams `openai-completions` only)"
+                "models.json provider {provider_name} has no `api` (set it at provider or model level)"
             ),
         }
     }
