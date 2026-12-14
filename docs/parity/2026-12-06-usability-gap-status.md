@@ -1,4 +1,4 @@
-# Usability-gap-audit — Status 2026-12-06 (main @ `534c3ec`)
+# Usability-gap-audit — Status (Original 2026-12-06 @ `534c3ec`, nachgezogen 2026-12-14 @ `ab5ebc9`)
 
 > Vergleich der [Usability-Gap-Audit vom 2026-12-03](2026-12-03-usability-gap-audit.md)
 > (Abschnitt §2, 19 Lücken) gegen den aktuellen Stand von `main` (`534c3ec`,
@@ -6,13 +6,15 @@
 > **Methode:** zwei read-only Vergleichs-Subagents (pi, qwen3.8-27b) haben die
 > Audit-Aussagen gegen `docs/epics.md` (Epic-E5-Tabelle) und den Quellcode
 > spot-checked (2–4 gezielte Checks pro Lücke, grep/read, kein Build/Test).
-> Dieses File hält **alles offen** fest: die eine partially abgearbeitete und die
-> zehn nicht angefangenen Lücken. Abarbeitete Lücken sind nur in der Übersicht
-> referenziert.
+> Dieses File hielt ursprünglich **alles Offenstehende** fest.
+> **Nachgezogen 2026-12-14 (Stand `main` @ `ab5ebc9`):** 18 von 19 Lücken sind
+> abgearbeitet (WP1–WP15, alle via dev-cycle + Merge-Gate); die eine offene
+> (P1-8 / E5S8) ist bewusst deferred per D21. Übersicht + Detailsektionen sind
+> auf den aktuellen Stand gebracht.
 
 ## Übersicht — alle 19 Lücken der Audit
 
-| Gap | Story | Status auf `main` @ `534c3ec` | PR |
+| Gap | Story | Status auf `main` (nachgezogen 2026-12-14 @ `ab5ebc9`) | PR |
 |---|---|---|---|
 | P0-1 First-Run statt silent `fake` | E5S18 | ✅ done | #221 |
 | P0-2 System-Prompt + Kontext-Discovery | E5S1 | ✅ done (Audit-Zeile veraltet, s. Anhang) | #219 |
@@ -21,27 +23,27 @@
 | P1-2 In-Session-Verwaltung + Output | E5S5 | ✅ **done** (alle Slices: `/compact`, `/new`, `/tree`+double-Esc, `/fork`, `/clone`, `/name`, `/session`-Stats, `/import`, `/export` (HTML/JSONL), `/share` + `/bug` (lokal — hosted-Upload dokumentierte v0-Lücke), RPC-Session-Commands inkl. `export_html`/`export_jsonl`/`import_session`/`share_session`/`bug_report`) | #226, WP4b |
 | P1-3 Thinking wire + Display | E5S2 | ✅ done | #222, #223 |
 | P1-4 CLI-Fläche dünn | E5S12 | ✅ done (WP5a #237 + WP5b #239) | #237, #239 |
-| P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ❌ nicht angefangen | — |
+| P1-5 MCP-Rest (CLI, OAuth, Resources) | E5S9 | ✅ done (WP6, v0-Slice) | #240 |
 | P1-6 js/ts-Builtins auf Rust-only-Default | E5S15–E5S17 | ✅ done (E5S15 #241 + E5S16 #242 + E5S17 #244) | #241, #242, #244 |
-| P1-7 RPC 1/33, kein SDK | E5S3 + E5S14 | ❌ nicht angefangen | — |
+| P1-7 RPC 1/33, kein SDK | E5S3 + E5S14 | ✅ done (WP10 RPC-Fläche + WP11 in-process SDK) | #248, #250 |
 | P1-8 Paket-Management + Self-Update | E5S8 | ❌ nicht angefangen (D21-deferred) | — |
-| P2-1 TUI-Advanced-Terminal-Features | E5S10 | ❌ nicht angefangen | — |
-| P2-2 `ext new` braucht Checkout | E5S19 | ❌ nicht angefangen | — |
+| P2-1 TUI-Advanced-Terminal-Features | E5S10 | ✅ done (WP13) | #253 |
+| P2-2 `ext new` braucht Checkout | E5S19 | ✅ done (WP12) | #252 |
 | P2-3 Status-Bar: Token/Context | E5S20 | ✅ done | #224 |
 | P2-4 Settings-Surface | E5S21 (Slice) | ✅ done (Slice, Rest by design offen) | #225 |
-| P2-5 Provider wire fidelity | E5S13 | ❌ nicht angefangen | — |
-| P2-6 Classifier + Image-Modelle | E5S11 | ❌ nicht angefangen | — |
+| P2-5 Provider wire fidelity | E5S13 | ✅ done (WP14) | #255 |
+| P2-6 Classifier + Image-Modelle | E5S11 | ✅ done (WP15) | #256 |
 | P2-7 Env-Var-Parität | E5S21 (Slice) | ✅ done (Slice, Rest → E5S12) | #225 |
 | P2-8 `[pi-ext]`-Zeilen vor Alt-Screen | (kein Story) | ✅ done | #217 |
 
-**Zusammen: 8 von 19 Lücken abgearbeitet, 2 in progress/partial, 9 nicht angefangen.**
+**Zusammen: 18 von 19 Lücken abgearbeitet; die eine offene (P1-8 / E5S8) ist
+bewusst deferred per D21.**
 Alle "done"-Markierungen sind im Code gegen-checked (Evidenz in der
-Audit-Datei/`epics.md`); alle "backlog"-Lücken sind im Code bestätigt nicht
-angebrochen.
+Audit-Datei/`epics.md` + den je-weiligen WP-Review-Verdiensten in den PRs).
 
 ---
 
-## Nicht fertig (2)
+## Details (Teil 1) — alle inzwischen done
 
 ### P1-2 — In-Session-Session-Management + Session-Output (E5S5) — **done**
 
@@ -198,12 +200,13 @@ parent“), Quelle bleibt modifiziert (verlustfrei, nach Reparatur
 wieder importierbar; Upstream rewrites ebenfalls in-place beim Open).
 Commit bfb5ab8.
 
-**Offen (mit E5S3 — RPC-Fläche, kein E5S5-Acceptance-Teil):**
+**E5S3 ist inzwischen gelandet (#248) — die RPC-Fläche ist complete.** Der
+frühere „Offen (-Teil aus P1-2)“-Rest:
 
 | Offener Teil | Status |
 |---|---|
-| RPC-`compact`-Command (landet mit E5S3) | nicht angefangen |
-| headless `--compact` | nicht angefangen |
+| RPC-`compact`-Command (landet mit E5S3) | ✅ done mit E5S3 (#248 — einer der 33 Commands) |
+| headless `--compact` | als CLI-Flag nie gelandet; headless-Compaction läuft über den RPC-`compact`-Command (`--mode rpc`) |
 
 (Die E5S5-Commands sind aus dem "not supported in v0"-Fall-through weg —
 von den 16 unverbundene Menü-Einträgen — `new, tree, fork, clone, name,
@@ -270,7 +273,7 @@ Plugin-Namen `xai`/`meta`/`github-copilot`).
 
 ---
 
-## Nicht angefangen (7) — Code-geprüft
+## Details (Teil 2) — alle done, außer P1-8 (deferred per D21)
 
 ### P1-4 — Model/Provider-CLI-Fläche dünn (E5S12) — ✅ DONE (2026-12-09)
 
@@ -323,7 +326,7 @@ Geliefert in WP6 (#240, Upstream-mcp.md-Parität):
   typed rejection, Sektion-Char-Caps, Binary-Resource-Temp-File,
   `--local`/`--json`/scope-Spalte.
 
-### P1-6 — js/ts-Builtins (codemode/llama/tool-search) fehlen im Release-Default (E5S15–E5S17, backlog)
+### P1-6 — js/ts-Builtins (codemode/llama/tool-search) fehlen im Release-Default (E5S15–E5S17) — ✅ DONE
 
 - Die Rust-only-Sidecar-skip-Regel ist intakt (`src/cli.rs:874-889`):
   Release-User ohne TS-Extension läuft Node-free **und** ohne
@@ -378,12 +381,17 @@ Geliefert in WP6 (#240, Upstream-mcp.md-Parität):
   prompt abgeschnitten. Bench-`idle_rss_mb`-Re-Baseline (seit WP6 veraltet)
   bleibt offene PO/User-Entscheidung.
 
-### P1-7 — RPC 1/33 Commands, kein Embedding-SDK (E5S3 + E5S14, backlog)
+### P1-7 — RPC 1/33 Commands, kein Embedding-SDK (E5S3 + E5S14) — ✅ DONE
 
-`--mode rpc` akzeptiert nur `prompt`; die anderen 32 Upstream-Commands →
-`Unknown command` (RPC-Loop in `src/cli.rs`). Kein in-process-Rust-SDK
-(`pi-rust` ist bin-only, kein `[lib]`-Target). D20: volle Parity ist
-Produktziel.
+Geliefert in zwei gestapelten PRs (D20 volle Parity, gemergt als Stack #251):
+
+- **WP10 (#248, E5S3):** volle RPC-Command-Fläche — die 32 fehlenden Upstream-
+  Commands verdrahtet (typisierte Shapes); dev-cycle completeness COMPLETE,
+  bug-review clean, CI grün alle 3 OSes. Schließt auch den RPC-`compact`-Teil
+  aus P1-2.
+- **WP11 (#250, E5S14):** in-process-Embedding-SDK — lib-Target auf dem bin-Crate
+  + externes `sdk-e2e/`-Crate (`src/sdk.rs`, `docs/sdk.md`); completeness
+  COMPLETE, 3 Bugs in einer Fix-Runde, Re-Review clean.
 
 ### P1-8 — Kein Paket-Management, kein Self-Update (E5S8, backlog — **deferred per D21**)
 
@@ -391,31 +399,39 @@ Keine `pi install/remove/uninstall/list/update/config`-Subcommands. Explizit
 zurückgestellt (D21, 2026-11-28, Option 3) bis Usage-Patterns klar sind —
 bewusst offen, nicht vergessen.
 
-### P2-1 — TUI-Advanced-Terminal-Features (E5S10, backlog)
+### P2-1 — TUI-Advanced-Terminal-Features (E5S10) — ✅ DONE
 
-Kein Mouse (Selection/Scrollrad), kein OSC 52-Clipboard/`/copy`, keine
-Inline-Bilder (kitty/iterm2), keine OSC 8-Hyperlinks, kein External-Editor
-(`$VISUAL`/`$EDITOR`), kein File-Autocomplete, kein `/settings`/`/reload`;
-Scrollback = Up/Down line-by-line (`src/tui/mod.rs:1299-1312`).
+Geliefert in WP13 (#253): Mouse (Selection/Scrollrad + OSC 52-Clipboard),
+Inline-Bilder (kitty + iterm2), OSC 8-Hyperlinks, truecolor, External-Editor
+(`$VISUAL`/`$EDITOR`-Round-Trip), Tab-File-Completion, Working-Indicator,
+`/settings`-Menü (11 Felder) + `/reload`. dev-cycle completeness COMPLETE +
+bug-review clean nach 2 Fix-Runden; CI grün alle 3 OSes. PTY-Acceptance-Tests
+sind Linux-only (Windows/macOS dokumentierter manueller Smoke per Story-AC4).
 
-### P2-2 — `ext new` (Rust-Extension-Authoring) braucht Source-Checkout (E5S19, backlog)
+### P2-2 — `ext new` (Rust-Extension-Authoring) braucht Source-Checkout (E5S19) — ✅ DONE
 
-Path-Dependency auf `pi-ext` + `bail!` intakt (`src/ext_new.rs:54-103`); der
-Release-Tarball liefert keine `pi-ext/`-Quellen (`.github/workflows/release.yml`).
-Installierte Release-Binaries können keine Rust-Extension ohne Clone scaffolden.
+Geliefert in WP12 (#252): `ext new` scaffoldet aus der installierten Release
+(Installed-Layout-Resolution + Release-Pipeline), kein Source-Checkout mehr
+nötig. dev-cycle completeness COMPLETE + bug-review clean (1 MED in einer
+Fix-Runde); CI grün alle 3 OSes.
 
-### P2-5 — Provider-Wire-Fidelity: compat/retry/cache (E5S13, backlog)
+### P2-5 — Provider-Wire-Fidelity: compat/retry/cache (E5S13) — ✅ DONE
 
-Keine `compat`-Flag-Maschinerie (nur Base-URL-Familie, `src/provider/mod.rs:349`),
-exakt ein automatischer Retry (`mod.rs:553-582`), kein Prompt-Caching/
-`cacheWarming`/Cache-Stats.
+Geliefert in WP14 (#255): typisierte `compat`-Flag-Maschinerie (per
+Provider/Modell, in den Drivern geortet), Upstream-`retry.*`-Settings
+(maxRetries/Backoff/retryable classes), prompt-cache + Cache-Stats, die
+fehlenden Stream-Fields (temperature/`toolChoice`/session-id). dev-cycle
+completeness COMPLETE + bug-review clean nach 1 Fix-Runde (HIGH: `--thinking
+off` aktivierte Thinking auf dem Wire; MED: project-level retry ignoriert);
+CI grün alle 3 OSes.
 
-### P2-6 — Classifier + Image-Modelle unerreichbar (E5S11, backlog)
+### P2-6 — Classifier + Image-Modelle unerreichbar (E5S11) — ✅ DONE
 
-Codemode wird mit `models: false` gehostet (`sidecar/bridge.mjs:495`);
-`models.classify()`/`models.generateImages()`/`ctx.modelRegistry` existieren
-nicht (`sidecar/api.mjs:12-26`). (Voraussetzung: P1-6, da codemode auf dem
-Release-Default gar nicht läuft.)
+Geliefert in WP15 (#256): `models.classify()` + `models.generateImages()` in
+codemode (live, statt typed E5S11-Fehler), `ctx.modelRegistry` löst
+classifier/image-Modelle aus dem Frozen-Katalog (73/72), Sidecar-Stub entfernt.
+dev-cycle completeness COMPLETE + bug-review clean nach 1 Fix-Runde (3 LOW
+Error-Message-Kosmetik + 1 Doc-Fehler); CI grün alle 3 OSes.
 
 ---
 
