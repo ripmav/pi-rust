@@ -49,9 +49,7 @@
 //! E3S6, radius is not ported) — a typed rejection at driver build.
 
 use crate::provider::{OpenAiDriver, ProviderDriver};
-use crate::registry::{
-    Cost, InputLimits, Model, ModelRegistry, PromptCache,
-};
+use crate::registry::{Cost, InputLimits, Model, ModelRegistry, PromptCache};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -326,7 +324,10 @@ pub fn load(agent_dir: &Path) -> std::result::Result<ModelsJson, ModelsJsonError
                     path = path.display()
                 )));
             }
-            for (field, v) in [("contextWindow", m.context_window), ("maxTokens", m.max_tokens)] {
+            for (field, v) in [
+                ("contextWindow", m.context_window),
+                ("maxTokens", m.max_tokens),
+            ] {
                 if v == Some(0) {
                     return Err(ModelsJsonError::Schema(format!(
                         "{path}: provider `{id}`, model `{}`: invalid {field}",
@@ -379,9 +380,7 @@ pub fn load(agent_dir: &Path) -> std::result::Result<ModelsJson, ModelsJsonError
                     .sampling_params
                     .clone()
                     .or_else(|| raw.sampling_params.clone()),
-                sampling_params_by_thinking_level: m
-                    .sampling_params_by_thinking_level
-                    .clone(),
+                sampling_params_by_thinking_level: m.sampling_params_by_thinking_level.clone(),
                 headers: m.headers.clone(),
             });
         }
@@ -638,10 +637,7 @@ fn apply_model_override(m: &mut Model, ov: &ModelOverride) {
     }
     // samplingParams: shallow object merge (upstream {...model, ...override}).
     if let Some(sp) = ov.sampling_params.as_ref() {
-        m.sampling_params = Some(merge_objects(
-            m.sampling_params.as_ref(),
-            Some(sp),
-        ));
+        m.sampling_params = Some(merge_objects(m.sampling_params.as_ref(), Some(sp)));
     }
     if let Some(sbl) = ov.sampling_params_by_thinking_level.as_ref() {
         m.sampling_params_by_thinking_level = Some(merge_objects(
@@ -715,9 +711,14 @@ fn merge_prompt_cache(
 
 /// Shallow object merge: the override's keys win; non-object values pass
 /// through (the override replaces the base).
-fn merge_objects(base: Option<&serde_json::Value>, over: Option<&serde_json::Value>) -> serde_json::Value {
+fn merge_objects(
+    base: Option<&serde_json::Value>,
+    over: Option<&serde_json::Value>,
+) -> serde_json::Value {
     let (Some(base), Some(over)) = (base, over) else {
-        return over.cloned().unwrap_or_else(|| base.cloned().unwrap_or_default());
+        return over
+            .cloned()
+            .unwrap_or_else(|| base.cloned().unwrap_or_default());
     };
     match (base.as_object(), over.as_object()) {
         (Some(b), Some(o)) => {
@@ -756,7 +757,10 @@ pub fn enforce_input_limits(limits: &InputLimits, convo: &[serde_json::Value]) -
             let mut per_msg: u64 = 0;
             if let Some(blocks) = m.get("content").and_then(serde_json::Value::as_array) {
                 for b in blocks {
-                    let t = b.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let t = b
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
                     if t == "image" || t == "image_url" {
                         per_msg += 1;
                     }
@@ -830,9 +834,7 @@ pub fn build_driver(
         .and_then(|m| m.base_url.as_deref())
         .filter(|b| !b.trim().is_empty())
         .or(prov.base_url.as_deref().filter(|b| !b.trim().is_empty()))
-        .with_context(|| {
-            format!("models.json provider `{}`: `baseUrl` is required", prov.id)
-        })?
+        .with_context(|| format!("models.json provider `{}`: `baseUrl` is required", prov.id))?
         .to_string();
     let key = match api_key_override {
         Some(k) => k.to_string(),
@@ -844,7 +846,12 @@ pub fn build_driver(
     // headers on top; values resolve like `apiKey` (`!command` is a typed
     // rejection — D12); `authHeader: true` adds `Authorization: Bearer`.
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    merge_header_layer(&mut headers, entry.and_then(|m| m.headers.as_ref()), prov, "model")?;
+    merge_header_layer(
+        &mut headers,
+        entry.and_then(|m| m.headers.as_ref()),
+        prov,
+        "model",
+    )?;
     merge_header_layer(&mut headers, prov.headers.as_ref(), prov, "provider")?;
     merge_header_layer(
         &mut headers,
@@ -855,7 +862,12 @@ pub fn build_driver(
         prov,
         "modelOverrides",
     )?;
-    merge_header_layer(&mut headers, entry.and_then(|m| m.headers.as_ref()), prov, "model")?;
+    merge_header_layer(
+        &mut headers,
+        entry.and_then(|m| m.headers.as_ref()),
+        prov,
+        "model",
+    )?;
     if prov.auth_header.unwrap_or(false) {
         headers.insert("Authorization".to_string(), format!("Bearer {key}"));
     }
@@ -987,10 +999,7 @@ fn merge_header_layer(
             );
         }
         let resolved = resolve_template(value).with_context(|| {
-            format!(
-                "models.json provider `{}` {what} header `{name}`",
-                prov.id
-            )
+            format!("models.json provider `{}` {what} header `{name}`", prov.id)
         })?;
         headers.insert(name.clone(), resolved);
     }
@@ -1218,9 +1227,7 @@ mod tests {
             std::fs::write(d.join("models.json"), json).unwrap();
             load(&d).unwrap_err().to_string()
         };
-        let e = load_err(
-            r#"{"providers": {"p": {"oauth": "github", "baseUrl": "http://x"}}}"#,
-        );
+        let e = load_err(r#"{"providers": {"p": {"oauth": "github", "baseUrl": "http://x"}}}"#);
         assert!(e.contains("radius"), "{e}");
         let e = load_err(r#"{"providers": {"p": {"oauth": "radius"}}}"#);
         assert!(e.contains("baseUrl"), "{e}");
@@ -1248,10 +1255,9 @@ mod tests {
         )
         .unwrap();
         assert!(load(&d).is_ok());
-        assert!(load_err(
-            r#"{"providers": {"p": {"modelOverrides": {}}}}"#
-        )
-        .contains("must specify"));
+        assert!(
+            load_err(r#"{"providers": {"p": {"modelOverrides": {}}}}"#).contains("must specify")
+        );
     }
 
     /// E5S7: the full field surface parses — provider name/headers/
@@ -1310,10 +1316,19 @@ mod tests {
         assert_eq!(p.name.as_deref(), Some("P"));
         assert_eq!(p.auth_header, Some(true));
         assert_eq!(
-            p.headers.as_ref().unwrap().get("X-Provider").map(String::as_str),
+            p.headers
+                .as_ref()
+                .unwrap()
+                .get("X-Provider")
+                .map(String::as_str),
             Some("$E5S7_HDR_PROVIDER")
         );
-        let ov = p.model_overrides.as_ref().unwrap().get("bundled-one").unwrap();
+        let ov = p
+            .model_overrides
+            .as_ref()
+            .unwrap()
+            .get("bundled-one")
+            .unwrap();
         assert_eq!(ov.context_window, Some(555));
         assert_eq!(ov.cost.as_ref().unwrap().input, Some(1.5));
         let m = mj.model("p", "m1").unwrap();
@@ -1423,7 +1438,10 @@ mod tests {
         assert_eq!(img.max_per_request, Some(7));
         assert_eq!(img.resize.as_ref().unwrap().max_width, Some(800));
         assert_eq!(img.resize.as_ref().unwrap().max_height, Some(2000));
-        assert_eq!(m.input_limits.as_ref().unwrap().max_request_bytes, Some(33_554_432));
+        assert_eq!(
+            m.input_limits.as_ref().unwrap().max_request_bytes,
+            Some(33_554_432)
+        );
         // promptCache merges per tier.
         let pc = m.prompt_cache.as_ref().unwrap();
         assert_eq!(pc.short, Some(60));
@@ -1490,12 +1508,18 @@ mod tests {
         let cat = ModelRegistry::bundled()
             .resolve("anthropic", "claude-fable-5")
             .unwrap();
-        assert!(cat.input_limits.is_some(), "the catalog entry carries inputLimits");
+        assert!(
+            cat.input_limits.is_some(),
+            "the catalog entry carries inputLimits"
+        );
         // ...and cost.tiers parse where the catalog carries them.
         let haiku = ModelRegistry::bundled()
             .resolve("anthropic", "claude-haiku-5-5")
             .unwrap();
-        assert!(!haiku.cost.tiers.is_empty(), "the catalog entry carries cost.tiers");
+        assert!(
+            !haiku.cost.tiers.is_empty(),
+            "the catalog entry carries cost.tiers"
+        );
     }
 
     #[test]
@@ -2015,8 +2039,7 @@ mod tests {
     async fn e5s7_e2e_typesafe_system_one_family() {
         let body = r#"{"answers":{"verdict":{"type":"choice","choice":"yes"}},"usage":{"input_tokens":3,"output_tokens":1}}"#;
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let base =
-            crate::provider::mock::start_mock(json_http_response(body), tx).await;
+        let base = crate::provider::mock::start_mock(json_http_response(body), tx).await;
         let prov = Provider {
             id: "fam".into(),
             base_url: Some(base),
@@ -2040,7 +2063,13 @@ mod tests {
             .expect("stream");
         assert_eq!(turn.text.as_deref(), Some("verdict: yes"));
         let rec = rx.recv().await.unwrap();
-        assert!(rec.lines().next().unwrap_or_default().contains("/systemone"), "{rec}");
+        assert!(
+            rec.lines()
+                .next()
+                .unwrap_or_default()
+                .contains("/systemone"),
+            "{rec}"
+        );
     }
 
     /// E5S7: the bedrock-converse-stream family — the env-credential seam

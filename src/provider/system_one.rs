@@ -180,8 +180,8 @@ pub async fn classify_post(
         },
         retry,
     )
-            .await
-            .map_err(|f| anyhow::anyhow!("{}", f.message("typesafe")))?;
+    .await
+    .map_err(|f| anyhow::anyhow!("{}", f.message("typesafe")))?;
     let text_body = resp.text().await.context("system-one response body")?;
     let v: Value = serde_json::from_str(&text_body)
         .map_err(|e| anyhow::anyhow!("system-one response is not JSON: {e}"))?;

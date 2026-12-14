@@ -385,8 +385,7 @@ impl Core {
                 if extra.is_empty() && !self.models_json.has_model_overrides() {
                     crate::registry::ModelRegistry::bundled_arc()
                 } else {
-                    let mut merged =
-                        crate::registry::ModelRegistry::bundled().merged_with(&extra);
+                    let mut merged = crate::registry::ModelRegistry::bundled().merged_with(&extra);
                     self.models_json.apply_model_overrides(&mut merged);
                     Arc::new(merged)
                 }

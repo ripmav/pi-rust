@@ -1212,7 +1212,13 @@ pub async fn run() -> Result<i32> {
             .models
             .iter()
             .find(|m| m.id == mid)
-            .and_then(|m| if m.api.is_empty() { None } else { Some(m.api.as_str()) })
+            .and_then(|m| {
+                if m.api.is_empty() {
+                    None
+                } else {
+                    Some(m.api.as_str())
+                }
+            })
             .or(def.api.as_deref());
         match api {
             Some(api) => anyhow::bail!(

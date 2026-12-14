@@ -440,7 +440,9 @@ impl OpenAiDriver {
         // merge over `samplingParams` (upstream: per-level over base; the
         // level rides the driver slot — "off" uses the map's "off" entry).
         if let (Some(by_level), Some(level)) = (
-            self.sampling_params_by_level.as_ref().and_then(Value::as_object),
+            self.sampling_params_by_level
+                .as_ref()
+                .and_then(Value::as_object),
             level.as_deref(),
         ) {
             if let Some(params) = by_level.get(level).and_then(Value::as_object) {

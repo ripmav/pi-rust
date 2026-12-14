@@ -183,8 +183,8 @@ milestone (all milestone stacks are merged into `main`):
 | real human dialog answers (select/confirm/input/editor) | ✅ M6 (TUI) |
 | TUI: themes, keybindings, pickers, slash commands, print/json modes | ✅ M6 |
 | `registerProvider` (custom providers invoked) | ✅ M7 |
-| custom providers from `~/.pi/agent/models.json` (OpenAI-compatible endpoints — no extension shim required) | ✅ M13/M14 (core-native since E3S1; the M13 sidecar route was removed in E3S2) |
-| core-native `models.json` (the core parses the JSONC itself and streams `openai-completions` providers through the built-in driver — no Node/sidecar needed; since E3S2 the sidecar no longer advertises or routes models.json providers, and since the E3S5 follow-up the sidecar's `ModelRuntime` runs with `modelsPath: null` — no direct models.json access at all, D11) | ✅ M14 (E3S1/E3S2 + E3S5 follow-up) |
+| custom providers from `~/.pi/agent/models.json` (custom endpoints — no extension shim required) | ✅ M13/M14 (core-native since E3S1; every wire API since E5S7; the M13 sidecar route was removed in E3S2) |
+| core-native `models.json` (the core parses the JSONC itself and streams the provider's wire API through the built-in driver — no Node/sidecar needed; E5S7: the full upstream field surface — `headers`/`authHeader`/`oauth`/`inputLimits`/`cost.tiers`/`modelOverrides`/model-level `api`/`baseUrl` — and every wire API family the core has a driver for, not only `openai-completions`; since E3S2 the sidecar no longer advertises or routes models.json providers, and since the E3S5 follow-up the sidecar's `ModelRuntime` runs with `modelsPath: null` — no direct models.json access at all, D11) | ✅ M14 (E3S1/E3S2 + E3S5 follow-up + E5S7) |
 | core-native MCP hosting (the core connects + drives the configured `mcpServers` itself — stdio + streamable HTTP, upstream naming/schemas/exposure, native tool execution, works with the sidecar degraded; since E3S5 the core is the ONLY MCP connector, and since the E3S5 follow-up also the extension-registered ones (`pi.registerMcpServer` forwarded over the bridge, `mcp_servers_change` carries the full set); `oauth`/`auth` servers are skipped with a warning, D17; since E5S9 also the three resource tools (`list_mcp_resources`/`list_mcp_resource_templates`/`read_mcp_resource`, stdio servers), the agent-dir `mcp.log` (server `notifications/message` lines), the `mcp_servers` system-prompt section, the `/mcp` TUI status report, and the `pi mcp add/remove/list` CLI — OAuth `login`/`logout` are typed rejections until E3S6) | ✅ M14 (E3S3/E3S5 + E3S5 follow-up) + E5S9 v0 slice (WP6) |
 | core-native oauth builtins (`kimi-coding` end-to-end: device-flow account login, auth.json storage, token refresh + rotated write-back, streaming through the built-in driver — no Node, works with the sidecar degraded; the other four — radius, github-copilot, xai, meta — since E4S2 (M15) run as **provider plugins** with the same core-side login/refresh/storage, D15 answered 2026-11-24) | ✅ M14 (E3S4/E3S5) + M15 (E4S2) |
 | core-native llama.cpp provider (`--provider llama` — the upstream llama provider side ported: the local router's catalog + HuggingFace GGUF download path + OpenAI-wire streaming at `{server}/v1` through the built-in driver; the sidecar's built-in llama hosting is removed; works without Node — ADR 0007/D22) | ✅ M14 (E5S16, WP8) |
@@ -817,10 +817,51 @@ session file usage entries) carries `cacheRead`/`cacheWrite`.
 
 **Stream request fields (the E4S2 known limitation, closed):**
 `temperature` rides the model's `samplingParams` (models.json — merged
-into every OpenAI-compatible request body, upstream semantics); the
-session id rides the session-affinity headers and `prompt_cache_key`;
-`toolChoice` has no v0 producer (upstream's is SDK-level
-`SimpleStreamOptions`) and stays a documented gap.
+into every OpenAI-compatible request body, upstream semantics);
+`samplingParamsByThinkingLevel` merges over it per active thinking level
+(E5S7); the session id rides the session-affinity headers and
+`prompt_cache_key`; `toolChoice` has no v0 producer (upstream's is
+SDK-level `SimpleStreamOptions`) and stays a documented gap.
+
+### models.json field parity + endpoint breadth (E5S7)
+
+The full upstream `models-configuration.md` field surface (pin `64a15f4`)
+is honored, and a models.json provider streams through ANY wire API the
+core has a driver for — not only `openai-completions`.
+
+**Wire APIs:** `openai-completions`, `openai-responses`,
+`anthropic-messages`, `google-generative-ai`, `bedrock-converse-stream`,
+`mistral-conversations`, `typesafe-system-one`. The effective api is the
+model-level `api` over the provider-level one; a model-level `baseUrl`
+overrides the provider's. The bedrock wire uses the env-credential seam
+(`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `AWS_REGION`) and the
+provider `baseUrl` as the endpoint; the azure/codex responses variants and
+any unknown api are typed rejections.
+
+**Fields:** provider/model `headers` (values resolve like `apiKey` —
+`$ENV_VAR` interpolation; `!command` is a typed rejection, D12; the chain
+is model < provider < `modelOverrides` < definition per key), `authHeader`
+(the resolved key rides as `Authorization: Bearer`; the driver's default
+auth yields to an explicit Authorization header; typed rejection on the
+SigV4 bedrock wire), `oauth` (upstream only `"radius"`, requires
+`baseUrl` — load-validated; the core has no radius login, so a models.json
+provider with `oauth` is a typed rejection at driver build),
+`inputLimits` (`maxRequestBytes` + `images.maxPerMessage`/`maxPerRequest`
+enforced at the request seam as typed errors — catalog entries carry them
+too; the `images.resize` profile parses as data — enforcement needs an
+image codec, no std-first dependency exists yet), `cost.tiers` (the
+highest matching `inputTokensAbove` threshold — request-wide input =
+input + cache tokens — prices the full request, upstream `calculateCost`),
+`modelOverrides` (the topmost user-config layer over the effective
+registry: object fields merge field by field, others replace, unknown ids
+ignored), `samplingParamsByThinkingLevel` (per-level params merge over
+`samplingParams` on the OpenAI-compatible wires), plus the load-time
+upstream validations (api at provider or model level, positive
+`contextWindow`/`maxTokens`, text|image modalities, a provider must carry
+at least one meaningful field). `compat`, `promptCache` and
+`samplingParams` (E5S13/E5S2) keep being honored unchanged.
+
+Test matrix: [`docs/tests/e5s7_models_json_parity.md`](docs/tests/e5s7_models_json_parity.md).
 
 ### Output contract
 
