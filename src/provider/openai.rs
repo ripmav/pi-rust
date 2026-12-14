@@ -439,13 +439,18 @@ impl OpenAiDriver {
         // E5S7: `samplingParamsByThinkingLevel` — the active level's params
         // merge over `samplingParams` (upstream: per-level over base; the
         // level rides the driver slot — "off" uses the map's "off" entry).
-        if let (Some(by_level), Some(level)) = (
-            self.sampling_params_by_level
-                .as_ref()
-                .and_then(Value::as_object),
-            level.as_deref(),
-        ) {
-            if let Some(params) = by_level.get(level).and_then(Value::as_object) {
+        // E5S7 bug round 1 (LOW 4): a default run (no `--thinking`, no
+        // `defaultThinkingLevel`) leaves the slot `None` (`apply_thinking_
+        // to_driver` only sets when `Some`) — the map's "off" entry must
+        // still apply (upstream: the default level IS "off"; the two
+        // spellings of off must not diverge).
+        let effective_level = level.as_deref().unwrap_or("off");
+        if let Some(by_level) = self
+            .sampling_params_by_level
+            .as_ref()
+            .and_then(Value::as_object)
+        {
+            if let Some(params) = by_level.get(effective_level).and_then(Value::as_object) {
                 for (k, v) in params {
                     body[k] = v.clone();
                 }
@@ -1169,6 +1174,54 @@ mod tests {
         let (_, body) = split_request(&rx.recv().await.unwrap());
         assert_eq!(body["temperature"], json!(0.7));
         assert_eq!(body["top_p"], json!(0.9));
+    }
+
+    /// E5S7 bug round 1 (LOW 4) regression: the map's "off" entry applies
+    /// at the DEFAULT level (driver slot `None` — a default run never calls
+    /// `set_thinking_level`): upstream's default level is "off", so the two
+    /// spellings of off must not diverge. An explicit `Some("off")` gives
+    /// the same body; a non-off level does NOT pick up the off entry.
+    #[tokio::test]
+    async fn e5s7_sampling_params_by_level_off_applies_at_default_level() {
+        let by_level = json!({
+            "off": {"temperature": 0.42},
+            "high": {"temperature": 0.9}
+        });
+        // Default run: the slot is None — the "off" entry rides anyway.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_sampling_params(Some(json!({"temperature": 0.7})))
+            .with_sampling_params_by_thinking_level(Some(by_level.clone()));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["temperature"], json!(0.42));
+        // Explicit Some("off") — the same body (no divergence).
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_thinking(super::super::ThinkingMeta::default(), Some("off".into()))
+            .with_sampling_params(Some(json!({"temperature": 0.7})))
+            .with_sampling_params_by_thinking_level(Some(by_level.clone()));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["temperature"], json!(0.42));
+        // A non-off level keeps its own entry — the off entry does not leak.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let base = mock::start_mock(mock::sse_response(ECHO), tx).await;
+        let d = OpenAiDriver::new(base, "k".into(), "m".into())
+            .with_thinking(super::super::ThinkingMeta::default(), Some("high".into()))
+            .with_sampling_params(Some(json!({"temperature": 0.7})))
+            .with_sampling_params_by_thinking_level(Some(by_level));
+        d.complete(&mock::test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap();
+        let (_, body) = split_request(&rx.recv().await.unwrap());
+        assert_eq!(body["temperature"], json!(0.9));
     }
 
     /// E5S2: `reasoning_content` deltas stream to the thinking block, not
