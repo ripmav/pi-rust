@@ -56,7 +56,11 @@ current directory) writes a working skeleton:
 - `--pi-ext <path>` — which `pi-ext` crate to depend on (see below).
 
 Out of the box: `cd <name> && cargo test` builds the extension binary
-(debug) and runs the harness against it — green.
+(debug) and runs the harness against it — green. This works **from an
+installed release as well as from a dev checkout** — no cloning of the
+pi-rust repo needed (see "The pi-ext dependency" below): the release
+tarball ships the `pi-ext/` crate sources + the workspace `Cargo.lock`
+next to the binary, and `ext new` resolves them from the install prefix.
 
 ## The pi-ext dependency (what actually works)
 
@@ -67,12 +71,17 @@ comes with the stable extension API, [stability contract](stability-contract.md)
 coordinate. What works:
 
 1. **Path dependency (the default, what `ext new` writes).** `ext new`
-   resolves `pi-ext` in this order: (1) `--pi-ext <path>`; (2) the source
+   resolves `pi-ext` in this order: (1) `--pi-ext <path>`; (2) the
+   **installed-release layout** — the `pi-ext/` crate sources the release
+   tarball ships next to the running binary (`<exe dir>/pi-ext`, with the
+   workspace `Cargo.lock` next to it; every release target ships them);
+   (3) the source
    tree the running `pi-rust` binary was built from (`<root>/target/
-   {debug,release}/pi-rust` → `<root>/pi-ext`); (3) an enclosing pi-rust
+   {debug,release}/pi-rust` → `<root>/pi-ext`); (4) an enclosing pi-rust
    checkout found by walking up from the cwd. It then writes
    `pi-ext = { path = "<resolved>" }` into the scaffold's `Cargo.toml` and
-   **copies the checkout's `Cargo.lock`** into the scaffold, filtered to
+   **copies the lock from the resolved root** (the install prefix or the
+   checkout) into the scaffold, filtered to
    the scaffold's dependency closure and re-emitted at lock `version = 3`
    — the standalone build pins the same dependency versions the checkout
    compiled (a fresh standalone resolution could pick newer versions and
@@ -90,6 +99,22 @@ coordinate. What works:
    for reproducible builds.
 3. **Vendored copy**: copy the `pi-ext/` directory next to your extension
    and point the path at it. No checkout, no network; you re-pin manually.
+
+### The two supported paths
+
+- **From an installed release (the happy path — no checkout).** The release
+  tarball packs the `pi-ext/` crate sources + the workspace `Cargo.lock`
+  next to the binary (`.github/workflows/release.yml`). Run
+  `pi-rust ext new <name>` from anywhere: the scaffold's path dependency
+  points at `<install prefix>/pi-ext`, the shipped lock is copied and
+  filtered into the scaffold, and `cd <name> && cargo test` is green
+  straight from the install. (install.sh copies the whole tarball tree,
+  so the layout survives the install; the release pipeline asserts the
+  tarball carries them.)
+- **From a dev checkout.** Running a binary built from the source tree
+  (or being inside an enclosing checkout) resolves `pi-ext` from the
+  checkout itself — same scaffold, same filtered lock, and the shared
+  `CARGO_TARGET_DIR` trick below applies.
 
 The scaffold's build is fast against its own checkout: point
 `CARGO_TARGET_DIR` at the checkout's `target/` and cargo reuses the
