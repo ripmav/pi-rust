@@ -1040,8 +1040,11 @@ pub fn resolve_template(value: &str) -> Result<String> {
                 out.push('$');
                 i += 2;
             }
+            // E5S7 bug round 1 (MED 1): `$!` is an escape like `$$` — the
+            // `$` is the escape introducer and the literal is `!`
+            // (upstream `parseConfigValueTemplate`: `nextChar === "$" ||
+            // nextChar === "!"` → append `nextChar`, skip 2).
             Some('!') => {
-                out.push('$');
                 out.push('!');
                 i += 2;
             }
@@ -1606,6 +1609,14 @@ mod tests {
             .to_string();
         assert!(e.contains("E3S1_TMPL_UNSET2"), "{e}");
         assert_eq!(resolve_template("$$").unwrap(), "$");
+        // E5S7 bug round 1 (MED 1) regression: `$!` resolves to a literal
+        // `!` (the `$` is consumed as the escape introducer — upstream
+        // `parseConfigValueTemplate` treats `$` and `!` identically), not
+        // to `$!`.
+        assert_eq!(resolve_template("$!").unwrap(), "!");
+        assert_eq!(resolve_template("pass$!word").unwrap(), "pass!word");
+        assert_eq!(resolve_template("$!$!").unwrap(), "!!");
+        assert_eq!(resolve_template("$!$E3S1_TMPL_A").unwrap(), "!alpha");
         std::env::remove_var("E3S1_TMPL_A");
         let e = resolve_template("$E3S1_TMPL_UNSET")
             .unwrap_err()
