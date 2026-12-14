@@ -50,6 +50,35 @@ pub struct Model {
     /// catalogs and in models.json extras (default None).
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub model_type: Option<String>,
+    /// E5S13: the upstream `compat` flag set (models-configuration.md
+    /// §Compatibility) — the generated catalog carries the per-model
+    /// defaults; models.json entries override per field (resolved in
+    /// `crate::provider::compat::resolve`). Upstream compat fields outside
+    /// the typed subset are ignored at parse time (forward compat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<crate::provider::compat::Compat>,
+    /// E5S13: upstream `promptCache` — best-effort prompt-cache lifetime in
+    /// seconds per retention tier (models.md: warming is eligible only for
+    /// tiers with a known lifetime; the v0 slice carries the data — the
+    /// warming scheduler itself is not ported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<PromptCache>,
+    /// Upstream `samplingParams` — fields merged into every request body
+    /// (OpenAI-compatible APIs only; E5S13's temperature source). Not
+    /// present in the generated catalog; set by models.json entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params: Option<serde_json::Value>,
+}
+
+/// Upstream `promptCache` (models-configuration.md): best-effort prompt
+/// cache lifetime in seconds for the short and long retention tiers.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCache {
+    #[serde(default)]
+    pub short: Option<u64>,
+    #[serde(default)]
+    pub long: Option<u64>,
 }
 
 /// Resolution key: `provider/modelId`.

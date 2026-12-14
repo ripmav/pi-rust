@@ -2484,14 +2484,21 @@ fn e5s5_rpc_new_session_works_after_errored_turn() {
     std::fs::create_dir_all(&tmp).unwrap();
     let session_file = tmp.join("s.jsonl");
 
-    // The 500 mock: send_with_retry retries once, so serve up to 4
-    // connections (`connection: close` keeps the client from pooling).
+    // The 500 mock: the settings pin the retry (E5S13: `retry.*`) to one
+    // fast attempt, so the run makes two connections; the mock serves up
+    // to 4 (`connection: close` keeps the client from pooling).
     let body = r#"{"error":{"message":"boom"}}"#;
     let resp = format!(
         "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     );
     let (base, _server) = slow_sse_mock(0, resp, 4);
+    std::fs::create_dir_all(tmp.join("agent")).unwrap();
+    std::fs::write(
+        tmp.join("agent").join("settings.json"),
+        r#"{"retry":{"maxRetries":1,"baseDelayMs":10}}"#,
+    )
+    .unwrap();
 
     let mut child = spawn_rpc(
         &tmp,
@@ -2511,8 +2518,8 @@ fn e5s5_rpc_new_session_works_after_errored_turn() {
     let _pump = pump(&mut child, sink.clone());
     let mut stdin = child.stdin.take().unwrap();
 
-    // Errored turn: the 500 mock (one automatic retry, then the run
-    // fails and the agent loop exits).
+    // Errored turn: the 500 mock (the pinned retry exhausted, then the
+    // run fails and the agent loop exits).
     let r = rpc_cmd(
         &mut stdin,
         &sink,
@@ -2682,9 +2689,17 @@ fn e5s5_rpc_new_session_after_errored_turn() {
     std::fs::create_dir_all(&tmp).unwrap();
     let session_file = tmp.join("s.jsonl");
 
-    // Always 500: the driver retries once (1 s backoff), then the run
-    // fails. Two connections (attempt + retry), nothing else to serve.
+    // Always 500: the driver retries, then the run fails. The settings
+    // pin the retry to one fast attempt (E5S13: the retry is the upstream
+    // `retry.*` policy — the test controls the budget), so the run makes
+    // exactly two connections (attempt + retry), nothing else to serve.
     let (base, _server) = status_mock(500, r#"{"error":{"message":"mock 500"}}"#, 2);
+    std::fs::create_dir_all(tmp.join("agent")).unwrap();
+    std::fs::write(
+        tmp.join("agent").join("settings.json"),
+        r#"{"retry":{"maxRetries":1,"baseDelayMs":10}}"#,
+    )
+    .unwrap();
 
     let mut child = spawn_rpc(
         &tmp,

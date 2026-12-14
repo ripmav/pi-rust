@@ -22,6 +22,8 @@ pub struct GoogleDriver {
     /// E5S2: thinking metadata (catalog) + the active thinking level.
     pub meta: super::ThinkingMeta,
     pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// E5S13: the retry policy (settings `retry.*`).
+    retry: super::RetryPolicy,
 }
 
 impl GoogleDriver {
@@ -33,7 +35,15 @@ impl GoogleDriver {
             client: reqwest::Client::new(),
             meta: super::ThinkingMeta::default(),
             thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            retry: super::RetryPolicy::default(),
         }
+    }
+
+    /// E5S13: the retry policy (settings `retry.*`; called from
+    /// `build_provider`).
+    pub fn with_retry(mut self, retry: super::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// E5S2: attach the catalog thinking metadata + the current level.
@@ -220,12 +230,15 @@ impl GoogleDriver {
             self.base_url.trim_end_matches('/'),
             self.model
         );
-        let resp = super::send_with_retry(|| {
-            self.client
-                .post(&url)
-                .header("x-goog-api-key", &self.api_key)
-                .json(&body)
-        })
+        let resp = super::send_with_retry_with(
+            || {
+                self.client
+                    .post(&url)
+                    .header("x-goog-api-key", &self.api_key)
+                    .json(&body)
+            },
+            &self.retry,
+        )
         .await
         .map_err(|f| anyhow::anyhow!("{}", f.message("google")))?;
         let mut text = String::new();

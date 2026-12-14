@@ -4,6 +4,7 @@
 //! (env vars at the CLI layer) — never from config files.
 pub mod anthropic;
 pub mod bedrock;
+pub mod compat;
 pub mod google;
 pub mod llama;
 pub mod mistral;
@@ -13,6 +14,7 @@ pub mod responses;
 pub mod system_one;
 
 pub use anthropic::AnthropicDriver;
+pub use compat::Compat;
 pub use openai::OpenAiDriver;
 pub use plugin::PluginDriver;
 
@@ -62,6 +64,23 @@ impl ProviderDriver {
             ProviderDriver::Responses(d) => d.complete(convo, on_delta),
             ProviderDriver::SystemOne(d) => d.complete(convo, on_delta),
             ProviderDriver::Plugin(d) => d.complete(convo, on_delta),
+        }
+    }
+
+    /// E5S13: push the session id into the drivers that carry session
+    /// affinity / prompt-cache key data (OpenAI, Anthropic, Responses).
+    /// The other drivers are typed no-ops (no session-affinity wire).
+    /// Called at run start and after every driver swap.
+    pub fn set_session_id(&self, session_id: Option<&str>) {
+        match self {
+            ProviderDriver::OpenAi(d) => d.set_session_id(session_id),
+            ProviderDriver::Anthropic(d) => d.set_session_id(session_id),
+            ProviderDriver::Responses(d) => d.set_session_id(session_id),
+            ProviderDriver::Google(_) => {}
+            ProviderDriver::Bedrock(_) => {}
+            ProviderDriver::Mistral(_) => {}
+            ProviderDriver::SystemOne(_) => {}
+            ProviderDriver::Plugin(_) => {}
         }
     }
 
@@ -157,23 +176,210 @@ pub fn thinking_budget(level: &str) -> u64 {
         .unwrap_or(DEFAULT_THINKING_BUDGETS[3].1)
 }
 
-/// Standard OpenAI-completions thinking wire (the `openai-completions.ts`
-/// default branch: `reasoning_effort`; the compat `thinkingFormat` variants
-/// — zai/qwen/deepseek/openrouter/… — are E5S13 territory).
-/// Returns the body fields to merge (`None` = typed no-op).
+/// Standard OpenAI-completions thinking wire, E5S13: the `thinkingFormat`
+/// compat variants (upstream `buildParams` — zai/qwen/deepseek/openrouter/
+/// together/baseten/chat-template/qwen-chat-template/string-thinking/
+/// ant-ling) on top of the `openai` default (`reasoning_effort`). Returns
+/// the body fields to merge (`None` = typed no-op — non-reasoning models).
+/// The effort additions gate on `compat.supportsReasoningEffort` (unset =
+/// true, the upstream auto-detected default for OpenAI hosts).
 pub fn openai_thinking_fields(
     meta: &ThinkingMeta,
     level: Option<&str>,
+    compat: &Compat,
 ) -> Option<Vec<(String, Value)>> {
-    match level {
-        Some(l) if meta.reasoning => Some(vec![(
-            "reasoning_effort".into(),
-            json!(meta.level(l).unwrap_or_else(|| l.to_string())),
-        )]),
-        None if meta.reasoning => meta
-            .level("off")
-            .map(|off| vec![("reasoning_effort".into(), json!(off))]),
-        _ => None,
+    if !meta.reasoning {
+        return None;
+    }
+    // E5S13 bug round 1: "off" rides the driver slot as `Some("off")` on
+    // every path (`--thinking off`, `defaultThinkingLevel`, RPC/TUI set +
+    // cycle) — treat it as `None` so the off wire shape (the `None` arms
+    // below) goes out, never an enabled/adaptive thinking field.
+    let level = level.filter(|l| *l != "off");
+    let effort_ok = compat.supports_reasoning_effort.unwrap_or(true);
+    // The mapped effort string for the level (map wins, else identity).
+    let mapped_effort = |l: &str| meta.level(l).unwrap_or_else(|| l.to_string());
+    // The raw map value for a level (missing vs null distinguished — the
+    // `$var`/off branches of the upstream switch depend on it).
+    let map_value = |l: &str| meta.level_map.as_ref().and_then(|m| m.get(l)).cloned();
+    let out = match compat.thinking_format {
+        Some(compat::ThinkingFormat::Zai) => {
+            let mut f = vec![(
+                "thinking".into(),
+                json!({"type": if level.is_some() { "enabled" } else { "disabled" }, "clear_thinking": false}),
+            )];
+            if let Some(l) = level.filter(|_| effort_ok) {
+                f.push(("reasoning_effort".into(), json!(mapped_effort(l))));
+            }
+            f
+        }
+        Some(compat::ThinkingFormat::Qwen) => {
+            let mut f = vec![("enable_thinking".into(), json!(level.is_some()))];
+            if let Some(l) = level.filter(|_| effort_ok) {
+                f.push(("reasoning_effort".into(), json!(mapped_effort(l))));
+            }
+            f
+        }
+        Some(compat::ThinkingFormat::QwenChatTemplate) => vec![(
+            "chat_template_kwargs".into(),
+            json!({"enable_thinking": level.is_some(), "preserve_thinking": true}),
+        )],
+        Some(compat::ThinkingFormat::ChatTemplate) => {
+            let budget = level.map(|l| thinking_budget(clamp_reasoning(l)));
+            let kwargs =
+                chat_template_values(compat.chat_template_kwargs.as_ref(), level, meta, budget)?;
+            vec![("chat_template_kwargs".into(), kwargs)]
+        }
+        Some(compat::ThinkingFormat::Baseten) => {
+            let budget = level.map(|l| thinking_budget(clamp_reasoning(l)));
+            let mut f = Vec::new();
+            if let Some(args) =
+                chat_template_values(compat.chat_template_args.as_ref(), level, meta, budget)
+            {
+                f.push(("chat_template_args".into(), args));
+            }
+            if effort_ok {
+                // Upstream: the requested level's mapping, or the `off`
+                // mapping at off level (a string effort only).
+                let effort = match level {
+                    Some(l) => map_value(l),
+                    None => map_value("off"),
+                };
+                if let Some(Value::String(effort)) = effort {
+                    f.push(("reasoning_effort".into(), json!(effort)));
+                }
+            }
+            if f.is_empty() {
+                return None;
+            }
+            f
+        }
+        Some(compat::ThinkingFormat::Deepseek) => {
+            let mut f = Vec::new();
+            match level {
+                Some(_) => f.push(("thinking".into(), json!({"type": "enabled"}))),
+                // No `off` mapping (or no map at all) → disabled; a null
+                // `off` omits the field (upstream `off !== null` check).
+                None => {
+                    if !matches!(map_value("off"), Some(Value::Null)) {
+                        f.push(("thinking".into(), json!({"type": "disabled"})));
+                    }
+                }
+            }
+            if let Some(l) = level.filter(|_| effort_ok) {
+                f.push(("reasoning_effort".into(), json!(mapped_effort(l))));
+            }
+            f
+        }
+        Some(compat::ThinkingFormat::Openrouter) => match level {
+            Some(l) => vec![("reasoning".into(), json!({"effort": mapped_effort(l)}))],
+            None => {
+                if matches!(map_value("off"), Some(Value::Null)) {
+                    return None;
+                }
+                let off = map_value("off")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "none".to_string());
+                vec![("reasoning".into(), json!({"effort": off}))]
+            }
+        },
+        Some(compat::ThinkingFormat::AntLing) => {
+            // `reasoning.effort` only when the mapped effort is non-null.
+            let l = level?;
+            match map_value(l) {
+                Some(Value::String(effort)) => {
+                    vec![("reasoning".into(), json!({"effort": effort}))]
+                }
+                _ => return None,
+            }
+        }
+        Some(compat::ThinkingFormat::Together) => {
+            let mut f = vec![("reasoning".into(), json!({"enabled": level.is_some()}))];
+            if let Some(l) = level.filter(|_| effort_ok) {
+                f.push(("reasoning_effort".into(), json!(mapped_effort(l))));
+            }
+            f
+        }
+        Some(compat::ThinkingFormat::StringThinking) => {
+            let thinking = match level {
+                Some(l) => json!(mapped_effort(l)),
+                None => {
+                    if matches!(map_value("off"), Some(Value::Null)) {
+                        return None;
+                    }
+                    json!(map_value("off")
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "none".to_string()))
+                }
+            };
+            vec![("thinking".into(), thinking)]
+        }
+        // The `openai` default (and no format set): the E5S2 wire.
+        _ => match level {
+            Some(l) if effort_ok => vec![("reasoning_effort".into(), json!(mapped_effort(l)))],
+            None if effort_ok => vec![("reasoning_effort".into(), json!(meta.level("off")?))],
+            _ => return None,
+        },
+    };
+    Some(out)
+}
+
+/// Upstream `buildChatTemplateValues`/`resolveChatTemplateKwargValue`: the
+/// `chat_template_kwargs`/`chat_template_args` objects — literal values pass
+/// through, `{"$var": …}` entries resolve to the pi-controlled values
+/// (`thinking.enabled` / `thinking.effort` / `thinking.budget`),
+/// `omitWhenOff` drops the entry at off level. An all-omitted object is
+/// `None` (the field is not sent).
+fn chat_template_values(
+    values: Option<&Value>,
+    level: Option<&str>,
+    meta: &ThinkingMeta,
+    budget: Option<u64>,
+) -> Option<Value> {
+    let values = values?.as_object()?;
+    let mut out = serde_json::Map::new();
+    for (key, value) in values {
+        let Some(resolved) = resolve_chat_template_value(value, level, meta, budget) else {
+            continue;
+        };
+        out.insert(key.clone(), resolved);
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn resolve_chat_template_value(
+    value: &Value,
+    level: Option<&str>,
+    meta: &ThinkingMeta,
+    budget: Option<u64>,
+) -> Option<Value> {
+    if !value.is_object() {
+        return Some(value.clone()); // literal
+    }
+    let omit_when_off = value
+        .get("omitWhenOff")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if level.is_none() && omit_when_off {
+        return None;
+    }
+    match value.get("$var").and_then(Value::as_str) {
+        Some("thinking.enabled") => Some(json!(level.is_some())),
+        Some("thinking.budget") => budget.map(|b| json!(b)),
+        // `thinking.effort` (and any other `$var` — upstream falls through
+        // to the same mapping): the map value for the level, the raw level
+        // when unmapped, omitted on a null mapping or at off without a map.
+        _ => {
+            let mapped = match level {
+                Some(l) => meta.level_map.as_ref().and_then(|m| m.get(l)).cloned(),
+                None => meta.level_map.as_ref().and_then(|m| m.get("off")).cloned(),
+            };
+            match mapped {
+                None => level.map(|l| json!(l)),
+                Some(Value::String(s)) => Some(json!(s)),
+                Some(_) => None,
+            }
+        }
     }
 }
 
@@ -409,12 +615,33 @@ pub fn is_builtin_provider(name: &str) -> bool {
         || not_supported_v0(name).is_some()
 }
 
+/// E5S13: the retry + cache-warming wire state for the provider builds —
+/// `(retry policy, cache active)`.
+pub type WirePolicy = (RetryPolicy, bool);
+
+/// E5S13 bug round 1: resolve the wire state ONCE from the MERGED settings
+/// (agent-dir `settings.json` + the trusted project `.pi/settings.json`
+/// merge — WP-1103) and carry it into every driver build (startup +
+/// runtime model swaps). Reading the agent-dir file directly at build time
+/// (the old `wire_settings`) silently ignored the project-level values the
+/// merge produces. Absent `retry`/`cacheWarming` = the upstream defaults
+/// (retry on, caching on).
+pub(crate) fn wire_policy(cfg: &crate::config::AgentConfig) -> WirePolicy {
+    let retry = cfg
+        .retry
+        .as_ref()
+        .map(RetryPolicy::from_settings)
+        .unwrap_or_default();
+    (retry, cfg.cache_warming.as_deref() != Some("off"))
+}
+
 pub fn build_provider(
     name: &str,
     model: Option<&str>,
     agent_dir: &std::path::Path,
+    wire: &WirePolicy,
 ) -> Result<Option<ProviderDriver>> {
-    build_provider_keyed(name, model, agent_dir, None)
+    build_provider_keyed(name, model, agent_dir, None, wire)
 }
 
 /// Runs a future on a dedicated worker thread with a current-thread runtime
@@ -448,6 +675,7 @@ pub fn build_provider_keyed(
     model: Option<&str>,
     agent_dir: &std::path::Path,
     api_key_override: Option<&str>,
+    wire: &WirePolicy,
 ) -> Result<Option<ProviderDriver>> {
     // E5S12: the key seam behind `--api-key` (see `build_provider_keyed`).
     let key_for = |provider: &str| -> Result<String> {
@@ -456,6 +684,13 @@ pub fn build_provider_keyed(
             None => crate::auth::resolve_api_key(provider, agent_dir),
         }
     };
+    // E5S13: the wire state from the merged settings (resolved once at
+    // startup — `wire_policy`); the compat surface resolves per model
+    // (catalog + models.json).
+    let (retry, cache_active) = wire.clone();
+    let cache_long = std::env::var("PI_CACHE_RETENTION")
+        .map(|v| v == "long")
+        .unwrap_or(false);
     match name {
 		"fake" => Ok(None),
 		"anthropic" => {
@@ -464,7 +699,10 @@ pub fn build_provider_keyed(
 			let base = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into());
 			Ok(Some(ProviderDriver::Anthropic(Arc::new(
 				AnthropicDriver::new(base, key, model.to_string())
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone())
+					.with_compat(compat::resolve(name, model, agent_dir))
+					.with_cache(cache_active, cache_long),
 			))))
 		}
 		"kimi-coding" => {
@@ -496,7 +734,10 @@ pub fn build_provider_keyed(
 					.unwrap_or_else(|_| "https://api.kimi.com/coding/v1".into());
 				Ok(Some(ProviderDriver::OpenAi(Arc::new(
 					OpenAiDriver::new(base, key, model.to_string())
-						.with_thinking(ThinkingMeta::for_model(name, model), None),
+						.with_thinking(ThinkingMeta::for_model(name, model), None)
+						.with_retry(retry.clone())
+						.with_compat(compat::resolve(name, model, agent_dir))
+						.with_cache(cache_active, cache_long),
 				))))
 		}
 		p if compat_family_base(p).is_some() => {
@@ -507,7 +748,10 @@ pub fn build_provider_keyed(
 				.unwrap_or_else(|_| compat_family_base(p).unwrap().to_string());
 			Ok(Some(ProviderDriver::OpenAi(Arc::new(
 				OpenAiDriver::new(base, key, model.to_string())
-					.with_thinking(ThinkingMeta::for_model(p, model), None),
+					.with_thinking(ThinkingMeta::for_model(p, model), None)
+					.with_retry(retry.clone())
+					.with_compat(compat::resolve(p, model, agent_dir))
+					.with_cache(cache_active, cache_long),
 			))))
 		}
 		"azure" | "azure-openai" => {
@@ -550,7 +794,10 @@ pub fn build_provider_keyed(
 				.unwrap_or_else(|| "v1".into());
 			Ok(Some(ProviderDriver::OpenAi(Arc::new(
 				OpenAiDriver::new_azure(base, key, model.to_string(), deployment, api_version)
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone())
+					.with_compat(compat::resolve(name, model, agent_dir))
+					.with_cache(cache_active, cache_long),
 			))))
 		}
 		"amazon-bedrock" => {
@@ -570,7 +817,8 @@ pub fn build_provider_keyed(
 				.unwrap_or_else(|| "us-east-1".into());
 			Ok(Some(ProviderDriver::Bedrock(Arc::new(
 				bedrock::BedrockDriver::new(region, access, secret, token, model.to_string())
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone()),
 			))))
 		}
 		"cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
@@ -594,7 +842,10 @@ pub fn build_provider_keyed(
 			};
 			Ok(Some(ProviderDriver::OpenAi(Arc::new(
 				OpenAiDriver::new(base, key, model.to_string())
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone())
+					.with_compat(compat::resolve(name, model, agent_dir))
+					.with_cache(cache_active, cache_long),
 			))))
 		}
 		"google" => {
@@ -604,7 +855,8 @@ pub fn build_provider_keyed(
 				.unwrap_or_else(|_| "https://generativelanguage.googleapis.com/v1beta".into());
 			Ok(Some(ProviderDriver::Google(Arc::new(
 				google::GoogleDriver::new(base, key, model.to_string())
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone()),
 			))))
 		}
 		"google-vertex" => {
@@ -620,7 +872,8 @@ pub fn build_provider_keyed(
 				.unwrap_or_else(|_| format!("https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google"));
 			Ok(Some(ProviderDriver::Google(Arc::new(
 				google::GoogleDriver::new(base, key, model.to_string())
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone()),
 			))))
 		}
 		"minimax" | "minimax-cn" => {
@@ -637,10 +890,13 @@ pub fn build_provider_keyed(
 				}.to_string());
 			Ok(Some(ProviderDriver::Anthropic(Arc::new(
 				AnthropicDriver::new(base, key, model.to_string())
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone())
+					.with_compat(compat::resolve(name, model, agent_dir))
+					.with_cache(cache_active, cache_long),
 			))))
 		}
-		p if is_gateway_provider(p) => build_gateway_provider(p, model, agent_dir, api_key_override),
+		p if is_gateway_provider(p) => build_gateway_provider(p, model, agent_dir, api_key_override, wire),
 		"openai-codex" => {
 			// E5S6 slice c: the codex-backend (openai-codex-responses shape
 			// against chatgpt.com/backend-api). Auth seam: the stored
@@ -668,7 +924,10 @@ pub fn build_provider_keyed(
 			Ok(Some(ProviderDriver::Responses(Arc::new(
 				responses::ResponsesDriver::new(base, token, model.to_string())
 					.with_codex(account_id)
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone())
+					.with_compat(compat::resolve(name, model, agent_dir))
+					.with_cache(cache_active, cache_long),
 			))))
 		}
 		"mistral" => {
@@ -680,7 +939,9 @@ pub fn build_provider_keyed(
 				.unwrap_or_else(|_| "https://api.mistral.ai".into());
 			Ok(Some(ProviderDriver::Mistral(Arc::new(
 				mistral::MistralDriver::new(base, key, model.to_string())
-					.with_thinking(ThinkingMeta::for_model(name, model), None),
+					.with_thinking(ThinkingMeta::for_model(name, model), None)
+					.with_retry(retry.clone())
+					.with_compat(compat::resolve(name, model, agent_dir)),
 			))))
 		}
 		p if not_supported_v0(p).is_some() => {
@@ -725,7 +986,94 @@ impl ModelDriver for Arc<AnthropicDriver> {
 }
 
 // ---------------------------------------------------------------------------
-// WP-904: provider error classes + one automatic retry.
+// E5S13: provider error classes + policy-driven automatic retry.
+//
+// The WP-904 single automatic retry became the upstream `retry.*` policy
+// (settings.md / ai/src/utils/retry.ts): bounded attempts with exponential
+// backoff (`baseDelayMs * 2^(attempt-1)`, capped by `maxAgentDelayMs`),
+// retryable classes per the upstream classification (408/409/429/5xx and
+// transport failures; quota/billing exhaustion is NOT retryable), and the
+// server-requested `Retry-After` delay capped by `retry.provider.maxRetryDelayMs`.
+
+/// The upstream retry policy (ai/src/utils/retry.ts `RetryPolicy`) plus the
+/// `retry.provider.maxRetryDelayMs` cap. Defaults are the upstream settings
+/// defaults (settings.md: enabled, maxRetries 3, baseDelayMs 2000,
+/// maxAgentDelayMs 60000; provider.maxRetryDelayMs 60000).
+#[derive(Clone, Debug)]
+pub struct RetryPolicy {
+    /// `retry.enabled` — false: one attempt, no retries.
+    pub enabled: bool,
+    /// `retry.maxRetries` — retry attempts (the initial call never counts).
+    pub max_retries: u32,
+    /// `retry.baseDelayMs` — initial exponential-backoff delay.
+    pub base_delay_ms: u64,
+    /// `retry.maxAgentDelayMs` — cap for each computed delay.
+    pub max_agent_delay_ms: u64,
+    /// `retry.provider.maxRetryDelayMs` — cap for the server-requested
+    /// (Retry-After) delay; 0 disables the cap.
+    pub max_retry_delay_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: 3,
+            base_delay_ms: 2000,
+            max_agent_delay_ms: 60_000,
+            max_retry_delay_ms: 60_000,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// The effective policy from the settings `retry` object (E5S13): absent
+    /// fields keep the upstream defaults.
+    pub fn from_settings(s: &crate::config::RetrySettings) -> Self {
+        let d = RetryPolicy::default();
+        Self {
+            enabled: s.enabled.unwrap_or(d.enabled),
+            max_retries: s.max_retries.unwrap_or(d.max_retries),
+            base_delay_ms: s.base_delay_ms.unwrap_or(d.base_delay_ms),
+            max_agent_delay_ms: s.max_agent_delay_ms.unwrap_or(d.max_agent_delay_ms),
+            max_retry_delay_ms: s
+                .provider
+                .as_ref()
+                .and_then(|p| p.max_retry_delay_ms)
+                .unwrap_or(d.max_retry_delay_ms),
+        }
+    }
+
+    /// Upstream `retryDelayMs`: `baseDelayMs * 2^(attempt-1)`, capped by
+    /// `maxAgentDelayMs` (1-indexed attempts).
+    pub fn delay_ms(&self, attempt: u32) -> u64 {
+        let exp = 2u128.saturating_pow(attempt.saturating_sub(1));
+        let delay = (self.base_delay_ms as u128).saturating_mul(exp);
+        let delay = delay.min(u64::MAX as u128);
+        (delay as u64).min(self.max_agent_delay_ms)
+    }
+}
+
+/// Upstream's non-retryable provider-limit errors (ai/src/utils/retry.ts
+/// `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`): quota/billing/subscription
+/// exhaustion returned as 429/5xx — deterministic, never retried. Stdlib
+/// substring check (case-insensitive), no regex.
+fn is_non_retryable_limit_error(body: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "gousagelimiterror",
+        "freeusagelimiterror",
+        "monthly usage limit reached",
+        "available balance",
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_workplace_individual_usage_limit_exceeded",
+    ];
+    let lower = body.to_ascii_lowercase();
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
 
 /// Classified provider failure. The user message never contains the API key
 /// or a URL (redaction requirement).
@@ -733,11 +1081,12 @@ impl ModelDriver for Arc<AnthropicDriver> {
 pub enum ProviderFailure {
     /// Non-retryable HTTP error (401/403 and the other 4xx).
     Http { status: u16, body: String },
-    /// HTTP 429 — retryable once, honoring Retry-After.
+    /// HTTP 429 — retryable, honoring Retry-After (capped).
     RateLimited { retry_after_secs: u64, body: String },
-    /// HTTP 5xx — retryable once.
+    /// HTTP 5xx (and 408/409 — upstream `isRetryableProviderError`) —
+    /// retryable.
     Server { status: u16, body: String },
-    /// Transport-level failure (connect/timeout/reset) — retryable once.
+    /// Transport-level failure (connect/timeout/reset) — retryable.
     Network { detail: String },
 }
 
@@ -749,13 +1098,21 @@ impl ProviderFailure {
         )
     }
 
-    /// Delay before the single automatic retry (Retry-After capped, else 1s).
-    pub fn backoff(&self) -> std::time::Duration {
+    /// The retryable HTTP statuses (upstream `isRetryableProviderError`:
+    /// 408, 409, 429, >= 500 — plus the `x-should-retry` header, which the
+    /// core drivers do not set).
+    fn is_retryable_status(status: u16) -> bool {
+        status == 408 || status == 409 || status == 429 || (500..600).contains(&status)
+    }
+
+    /// True when the failure body says a deterministic provider limit
+    /// (quota/billing exhaustion) — not retryable even on 429/5xx.
+    fn is_limit_error(&self) -> bool {
         match self {
-            Self::RateLimited {
-                retry_after_secs, ..
-            } => std::time::Duration::from_secs((*retry_after_secs).min(30)),
-            _ => std::time::Duration::from_secs(1),
+            Self::Http { body, .. }
+            | Self::RateLimited { body, .. }
+            | Self::Server { body, .. } => is_non_retryable_limit_error(body),
+            Self::Network { .. } => false,
         }
     }
 
@@ -780,9 +1137,12 @@ impl ProviderFailure {
                     m
                 }
             }
-            Self::RateLimited { retry_after_secs, body } => {
+            Self::RateLimited {
+                retry_after_secs,
+                body,
+            } => {
                 let mut m = format!(
-                    "provider {name} rate limit (HTTP 429) — one automatic retry also hit the limit; try again in ~{retry_after_secs}s"
+                    "provider {name} rate limit (HTTP 429) — automatic retries exhausted; try again in ~{retry_after_secs}s"
                 );
                 if !body.is_empty() {
                     m.push_str(&format!(" (provider: {})", clip(body)));
@@ -790,28 +1150,34 @@ impl ProviderFailure {
                 m
             }
             Self::Server { status, body } => {
-                let mut m = format!(
-                    "provider {name} returned HTTP {status} — one automatic retry also failed"
-                );
+                let mut m =
+                    format!("provider {name} returned HTTP {status} — automatic retries exhausted");
                 if !body.is_empty() {
                     m.push_str(&format!(" (provider: {})", clip(body)));
                 }
                 m
             }
             Self::Network { detail } => format!(
-                "network error talking to provider {name} ({detail}) — one automatic retry also failed"
+                "network error talking to provider {name} ({detail}) — automatic retries exhausted"
             ),
         }
     }
 }
 
-/// Send a provider request with ONE automatic retry for transient failures
-/// (429 honoring Retry-After, 5xx, network errors). `build` recreates the
-/// request per attempt (`send` consumes the builder).
-pub async fn send_with_retry(
+/// Send a provider request with the policy-driven automatic retry (E5S13 —
+/// the WP-904 single retry generalized to the upstream `retry.*` settings).
+/// `build` recreates the request per attempt (`send` consumes the builder).
+pub async fn send_with_retry_with(
     build: impl Fn() -> reqwest::RequestBuilder,
+    policy: &RetryPolicy,
 ) -> Result<reqwest::Response, ProviderFailure> {
-    for attempt in 0..2u8 {
+    let max_attempts = if policy.enabled {
+        policy.max_retries
+    } else {
+        0
+    };
+    let mut attempt = 0u32;
+    loop {
         let failure = match build().send().await {
             Ok(resp) => {
                 let status = resp.status();
@@ -830,7 +1196,9 @@ pub async fn send_with_retry(
                         retry_after_secs: retry_after,
                         body,
                     },
-                    s if (500..600).contains(&s) => ProviderFailure::Server { status: s, body },
+                    s if ProviderFailure::is_retryable_status(s) => {
+                        ProviderFailure::Server { status: s, body }
+                    }
                     s => ProviderFailure::Http { status: s, body },
                 }
             }
@@ -847,12 +1215,31 @@ pub async fn send_with_retry(
                 }
             }
         };
-        if !failure.retryable() || attempt == 1 {
+        // Retryable class AND not a deterministic provider limit AND budget
+        // left (upstream `retryAssistantCall`: non-retryable errors fail
+        // fast, the budget bounds the attempts).
+        if !failure.retryable() || failure.is_limit_error() || attempt >= max_attempts {
             return Err(failure);
         }
-        tokio::time::sleep(failure.backoff()).await;
+        attempt += 1;
+        let delay = match &failure {
+            ProviderFailure::RateLimited {
+                retry_after_secs, ..
+            } => {
+                // The server-requested delay, capped by
+                // `retry.provider.maxRetryDelayMs` (0 = no cap).
+                let ms = retry_after_secs.saturating_mul(1000);
+                let ms = if policy.max_retry_delay_ms == 0 {
+                    ms
+                } else {
+                    ms.min(policy.max_retry_delay_ms)
+                };
+                std::time::Duration::from_millis(ms)
+            }
+            _ => std::time::Duration::from_millis(policy.delay_ms(attempt)),
+        };
+        tokio::time::sleep(delay).await;
     }
-    unreachable!("the loop returns on attempt 0 or 1")
 }
 
 #[cfg(test)]
@@ -860,6 +1247,12 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// E5S13 bug round 1: the default wire state for the build tests (the
+    /// temp agent dirs carry no settings.json).
+    fn wire() -> super::WirePolicy {
+        (super::RetryPolicy::default(), true)
+    }
 
     /// HTTP mock: serves queued (status, retry-after, body) per request and
     /// counts the requests. One request per connection (the test clients do
@@ -935,11 +1328,106 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "401 must not be retried");
     }
 
-    /// WP-904: 429 honors Retry-After, the retry succeeds.
+    /// A fast policy for the retry tests (the backoff is measured, not
+    /// slept through at production cadence).
+    fn fast_policy(max_retries: u32) -> RetryPolicy {
+        RetryPolicy {
+            enabled: true,
+            max_retries,
+            base_delay_ms: 10,
+            max_agent_delay_ms: 10_000,
+            max_retry_delay_ms: 60_000,
+        }
+    }
+
+    /// E5S13 (WP-904 generalized): the mock fails N times then succeeds →
+    /// the run succeeds after N retries (the configured budget).
     #[tokio::test]
-    async fn wp904_429_honors_retry_after_then_succeeds() {
-        let (base, hits) = status_mock(vec![(429, Some(1), "slow down"), (200, None, ECHO_SSE)], 4);
-        let d = OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into());
+    async fn e5s13_retry_succeeds_after_configured_retries() {
+        let (base, hits) = status_mock(
+            vec![
+                (500, None, "boom"),
+                (500, None, "boom"),
+                (200, None, ECHO_SSE),
+            ],
+            6,
+        );
+        let d =
+            OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into()).with_retry(fast_policy(3));
+        let turn = d
+            .complete(&test_convo(), Box::new(|_| {}))
+            .await
+            .expect("the run succeeds within the retry budget");
+        assert_eq!(turn.text.as_deref(), Some("echo"));
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "two failures + one success");
+    }
+
+    /// E5S13: exceeding maxRetries → the typed error after exactly the
+    /// configured count (initial call + maxRetries attempts).
+    #[tokio::test]
+    async fn e5s13_retry_exhausted_typed_error_after_exact_count() {
+        let (base, hits) = status_mock(vec![(500, None, "boom")], 6);
+        let d =
+            OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into()).with_retry(fast_policy(2));
+        let err = d
+            .complete(&test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("HTTP 500") && err.contains("automatic retries exhausted"),
+            "{err}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "initial + exactly 2 retries"
+        );
+    }
+
+    /// E5S13: 429 exhaustion keeps the rate-limit guidance.
+    #[tokio::test]
+    async fn e5s13_429_exhaustion_keeps_rate_limit_guidance() {
+        let (base, hits) = status_mock(vec![(429, None, "slow down")], 6);
+        let d =
+            OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into()).with_retry(fast_policy(1));
+        let err = d
+            .complete(&test_convo(), Box::new(|_| {}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rate limit") && err.contains("429"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "initial + exactly 1 retry");
+    }
+
+    /// E5S13: exponential backoff — `baseDelayMs * 2^(attempt-1)`, summed.
+    #[tokio::test]
+    async fn e5s13_retry_backoff_is_exponential() {
+        let (base, hits) = status_mock(vec![(500, None, "boom")], 6);
+        let d = OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into()).with_retry(RetryPolicy {
+            enabled: true,
+            max_retries: 2,
+            base_delay_ms: 60,
+            max_agent_delay_ms: 10_000,
+            max_retry_delay_ms: 60_000,
+        });
+        let t = std::time::Instant::now();
+        let _ = d.complete(&test_convo(), Box::new(|_| {})).await;
+        // 60ms + 120ms = 180ms of backoff (with slack for the timers).
+        assert!(
+            t.elapsed() >= std::time::Duration::from_millis(160),
+            "backoff not honored: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    /// E5S13: 429 honors Retry-After (capped), the retry succeeds.
+    #[tokio::test]
+    async fn e5s13_429_honors_retry_after_then_succeeds() {
+        let (base, hits) = status_mock(vec![(429, Some(1), "slow down"), (200, None, ECHO_SSE)], 6);
+        let d =
+            OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into()).with_retry(fast_policy(3));
         let t = std::time::Instant::now();
         let turn = d
             .complete(&test_convo(), Box::new(|_| {}))
@@ -954,32 +1442,67 @@ mod tests {
         assert_eq!(turn.text.as_deref(), Some("echo"));
     }
 
-    /// WP-904: 429 twice → rate-limit guidance after the one retry.
+    /// E5S13: quota/billing exhaustion (upstream NON_RETRYABLE class) is not
+    /// retried even on a 429/5xx status.
     #[tokio::test]
-    async fn wp904_429_twice_fails_with_rate_limit_guidance() {
-        let (base, hits) = status_mock(vec![(429, Some(1), "slow down")], 4);
-        let d = OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into());
+    async fn e5s13_quota_exhaustion_is_not_retried() {
+        let (base, hits) = status_mock(
+            vec![(429, None, r#"{"error":{"code":"insufficient_quota"}}"#)],
+            6,
+        );
+        let d =
+            OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into()).with_retry(fast_policy(3));
         let err = d
             .complete(&test_convo(), Box::new(|_| {}))
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("rate limit") && err.contains("429"), "{err}");
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "exactly one retry");
+        assert!(err.contains("429"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "quota errors fail fast");
     }
 
-    /// WP-904: 5xx twice → one retry, then a clean failure.
+    /// E5S13: `retry.enabled: false` → one attempt, no retries.
     #[tokio::test]
-    async fn wp904_5xx_retries_once_then_fails() {
-        let (base, hits) = status_mock(vec![(500, None, "boom")], 4);
-        let d = OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into());
-        let err = d
+    async fn e5s13_retry_disabled_single_attempt() {
+        let (base, hits) = status_mock(vec![(500, None, "boom")], 6);
+        let d = OpenAiDriver::new(base, "k".into(), "gpt-4o-mini".into()).with_retry(RetryPolicy {
+            enabled: false,
+            ..RetryPolicy::default()
+        });
+        let _ = d
             .complete(&test_convo(), Box::new(|_| {}))
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("HTTP 500") && err.contains("retry"), "{err}");
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "exactly one retry");
+            .unwrap_err();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn e5s13_retry_policy_defaults_and_delay_curve() {
+        // Upstream settings defaults (settings.md).
+        let d = RetryPolicy::default();
+        assert!(
+            d.enabled
+                && d.max_retries == 3
+                && d.base_delay_ms == 2000
+                && d.max_agent_delay_ms == 60_000
+        );
+        // retryDelayMs: base * 2^(attempt-1), capped.
+        assert_eq!(d.delay_ms(1), 2000);
+        assert_eq!(d.delay_ms(2), 4000);
+        assert_eq!(d.delay_ms(3), 8000);
+        let capped = RetryPolicy {
+            max_agent_delay_ms: 5000,
+            ..d.clone()
+        };
+        assert_eq!(capped.delay_ms(3), 5000);
+        // from_settings: absent fields keep the defaults.
+        let s = crate::config::RetrySettings {
+            max_retries: Some(5),
+            ..Default::default()
+        };
+        let p = RetryPolicy::from_settings(&s);
+        assert_eq!(p.max_retries, 5);
+        assert!(p.enabled && p.base_delay_ms == 2000);
     }
 
     /// WP-904: redaction — no key and no creds-bearing URL in error text.
@@ -1012,29 +1535,49 @@ mod tests {
         .unwrap();
         // workers-ai: account required.
         std::env::remove_var("CLOUDFLARE_ACCOUNT_ID");
-        let err = build_provider("cloudflare-workers-ai", Some("@cf/llama"), &agent_dir)
-            .unwrap_err()
-            .to_string();
+        let err = build_provider(
+            "cloudflare-workers-ai",
+            Some("@cf/llama"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("CLOUDFLARE_ACCOUNT_ID"), "{err}");
         // gateway: account AND gateway id required.
         std::env::set_var("CLOUDFLARE_ACCOUNT_ID", "acct1");
         std::env::remove_var("CLOUDFLARE_GATEWAY_ID");
-        let err = build_provider("cloudflare-ai-gateway", Some("openai/gpt-4o"), &agent_dir)
-            .unwrap_err()
-            .to_string();
+        let err = build_provider(
+            "cloudflare-ai-gateway",
+            Some("openai/gpt-4o"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("CLOUDFLARE_GATEWAY_ID"), "{err}");
         std::env::set_var("CLOUDFLARE_GATEWAY_ID", "gw1");
         // both build (driver internals verified by mock tests).
-        match build_provider("cloudflare-workers-ai", Some("@cf/llama"), &agent_dir)
-            .unwrap()
-            .unwrap()
+        match build_provider(
+            "cloudflare-workers-ai",
+            Some("@cf/llama"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap()
+        .unwrap()
         {
             ProviderDriver::OpenAi(_) => {}
             _ => panic!("expected OpenAi (workers-ai)"),
         }
-        match build_provider("cloudflare-ai-gateway", Some("openai/gpt-4o"), &agent_dir)
-            .unwrap()
-            .unwrap()
+        match build_provider(
+            "cloudflare-ai-gateway",
+            Some("openai/gpt-4o"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap()
+        .unwrap()
         {
             ProviderDriver::OpenAi(_) => {}
             _ => panic!("expected OpenAi (gateway)"),
@@ -1057,7 +1600,7 @@ mod tests {
         .unwrap();
         // google: env base override + auth.json key.
         std::env::set_var("GOOGLE_BASE_URL", "http://127.0.0.1:1");
-        match build_provider("google", Some("gemini-2.0-flash"), &agent_dir)
+        match build_provider("google", Some("gemini-2.0-flash"), &agent_dir, &wire())
             .unwrap()
             .unwrap()
         {
@@ -1067,16 +1610,26 @@ mod tests {
         // vertex: project/location env required (typed error without them).
         std::env::remove_var("GOOGLE_CLOUD_PROJECT");
         std::env::remove_var("GOOGLE_CLOUD_LOCATION");
-        let err = build_provider("google-vertex", Some("gemini-2.0-flash-001"), &agent_dir)
-            .unwrap_err()
-            .to_string();
+        let err = build_provider(
+            "google-vertex",
+            Some("gemini-2.0-flash-001"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("GOOGLE_CLOUD_PROJECT"), "{err}");
         std::env::set_var("GOOGLE_CLOUD_PROJECT", "proj-x");
         std::env::set_var("GOOGLE_CLOUD_LOCATION", "us-central1");
         std::env::remove_var("GOOGLE_VERTEX_BASE_URL");
-        match build_provider("google-vertex", Some("gemini-2.0-flash-001"), &agent_dir)
-            .unwrap()
-            .unwrap()
+        match build_provider(
+            "google-vertex",
+            Some("gemini-2.0-flash-001"),
+            &agent_dir,
+            &wire(),
+        )
+        .unwrap()
+        .unwrap()
         {
             ProviderDriver::Google(_) => {}
             _ => panic!("expected Google (vertex)"),
@@ -1096,21 +1649,21 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::env::remove_var("OPENAI_API_KEY");
         std::env::remove_var("ANTHROPIC_API_KEY");
-        let err = build_provider("openai", Some("m"), &agent_dir)
+        let err = build_provider("openai", Some("m"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(err.contains("OPENAI_API_KEY"), "{err}");
-        let err = build_provider("anthropic", Some("m"), &agent_dir)
+        let err = build_provider("anthropic", Some("m"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
-        let err = build_provider("openai", None, &agent_dir)
+        let err = build_provider("openai", None, &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(err.contains("--model"), "{err}");
-        assert!(build_provider("bogus", Some("m"), &agent_dir).is_err());
+        assert!(build_provider("bogus", Some("m"), &agent_dir, &wire()).is_err());
         std::env::set_var("OPENAI_API_KEY", "test-key");
-        match build_provider("openai", Some("m"), &agent_dir)
+        match build_provider("openai", Some("m"), &agent_dir, &wire())
             .unwrap()
             .unwrap()
         {
@@ -1118,7 +1671,7 @@ mod tests {
             _ => panic!("expected OpenAi"),
         }
         std::env::set_var("ANTHROPIC_API_KEY", "test-key");
-        match build_provider("anthropic", Some("m"), &agent_dir)
+        match build_provider("anthropic", Some("m"), &agent_dir, &wire())
             .unwrap()
             .unwrap()
         {
@@ -1323,6 +1876,7 @@ fn build_gateway_provider(
     model: Option<&str>,
     agent_dir: &std::path::Path,
     api_key_override: Option<&str>,
+    wire: &WirePolicy,
 ) -> Result<Option<ProviderDriver>> {
     // E5S12: the `--api-key` seam (same rule as `build_provider_keyed`).
     let key_for = |provider: &str| -> Result<String> {
@@ -1344,26 +1898,45 @@ fn build_gateway_provider(
     let base = std::env::var(env_name).unwrap_or_else(|_| gateway_base(provider, entry));
     let meta = ThinkingMeta::for_model(provider, model);
     let model = model.to_string();
+    // E5S13: the wire state from the merged settings + the resolved compat
+    // surface.
+    let (retry, cache_active) = wire.clone();
+    let cache_long = std::env::var("PI_CACHE_RETENTION")
+        .map(|v| v == "long")
+        .unwrap_or(false);
+    let compat = compat::resolve(provider, &model, agent_dir);
     Ok(Some(match entry.api.as_str() {
         "openai-completions" => ProviderDriver::OpenAi(Arc::new(
-            OpenAiDriver::new(base, key, model).with_thinking(meta, None),
+            OpenAiDriver::new(base, key, model.clone())
+                .with_thinking(meta, None)
+                .with_retry(retry.clone())
+                .with_compat(compat.clone())
+                .with_cache(cache_active, cache_long),
         )),
         "anthropic-messages" => ProviderDriver::Anthropic(Arc::new(
-            AnthropicDriver::new(base, key, model).with_thinking(meta, None),
+            AnthropicDriver::new(base, key, model.clone())
+                .with_thinking(meta, None)
+                .with_retry(retry.clone())
+                .with_compat(compat.clone())
+                .with_cache(cache_active, cache_long),
         )),
         "google-generative-ai" => ProviderDriver::Google(Arc::new(
-            google::GoogleDriver::new(base, key, model).with_thinking(meta, None),
+            google::GoogleDriver::new(base, key, model).with_thinking(meta, None).with_retry(retry),
         )),
         // E5S6 slice c: the OpenAI Responses wire (the slice-b typed
         // remainders of opencode/opencode-go, now live).
         "openai-responses" => ProviderDriver::Responses(Arc::new(
-            responses::ResponsesDriver::new(base, key, model).with_thinking(meta, None),
+            responses::ResponsesDriver::new(base, key, model.clone())
+                .with_thinking(meta, None)
+                .with_retry(retry.clone())
+                .with_compat(compat.clone())
+                .with_cache(cache_active, cache_long),
         )),
         // E5S6 slice c: the TypeSafe System One classifier wire (the
         // typesafe provider + the vercel-ai-gateway/opencode classifier
         // models).
         "typesafe-system-one" => ProviderDriver::SystemOne(Arc::new(
-            system_one::SystemOneDriver::new(base, key, model),
+            system_one::SystemOneDriver::new(base, key, model).with_retry(retry),
         )),
         // Generic typed bail for any future unknown api value (no catalog
         // model of the 43-set hits it after slice c).
@@ -1395,6 +1968,11 @@ mod family_tests {
     use crate::provider::anthropic::AnthropicDriver;
     use crate::provider::google::GoogleDriver;
     use crate::provider::openai::OpenAiDriver;
+
+    /// E5S13 bug round 1: the default wire state for the build tests.
+    fn wire() -> super::WirePolicy {
+        (super::RetryPolicy::default(), true)
+    }
 
     #[test]
     fn compat_table_matches_upstream_defaults() {
@@ -1501,7 +2079,7 @@ mod family_tests {
         .unwrap();
         for m in cat["mistral-conversations"].as_object().unwrap().values() {
             let id = m["id"].as_str().unwrap();
-            let d = match build_provider("mistral", Some(id), &agent_dir)
+            let d = match build_provider("mistral", Some(id), &agent_dir, &wire())
                 .unwrap_or_else(|e| panic!("mistral/{id}: {e}"))
             {
                 Some(ProviderDriver::Mistral(d)) => d,
@@ -1520,7 +2098,7 @@ mod family_tests {
         .unwrap();
         for m in cat["typesafe-system-one"].as_object().unwrap().values() {
             let id = m["id"].as_str().unwrap();
-            let d = match build_provider("typesafe", Some(id), &agent_dir)
+            let d = match build_provider("typesafe", Some(id), &agent_dir, &wire())
                 .unwrap_or_else(|e| panic!("typesafe/{id}: {e}"))
             {
                 Some(ProviderDriver::SystemOne(d)) => d,
@@ -1537,7 +2115,7 @@ mod family_tests {
         // typed rejection naming the missing credential. (Env-var seam:
         // auth.json shadows env, so no auth.json entry for the provider.)
         std::env::set_var("OPENAI_API_KEY", "sk-not-a-chatgpt-token");
-        let err = build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir)
+        let err = build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(err.contains("chatgpt_account_id"), "{err}");
@@ -1549,7 +2127,7 @@ mod family_tests {
             b64url(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-e5s6c"}}"#);
         let token = format!("{}.{}.sig", b64url(b"{}"), payload);
         std::env::set_var("OPENAI_API_KEY", &token);
-        let d = match build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir)
+        let d = match build_provider("openai-codex", Some("gpt-5.6-luna"), &agent_dir, &wire())
             .unwrap_or_else(|e| panic!("openai-codex: {e}"))
         {
             Some(ProviderDriver::Responses(d)) => d,
@@ -1586,7 +2164,7 @@ mod family_tests {
             )
             .unwrap();
             std::env::set_var(env_name.as_str(), &base);
-            let drv = build_provider(p, Some("any-model"), &agent_dir)
+            let drv = build_provider(p, Some("any-model"), &agent_dir, &wire())
                 .unwrap_or_else(|e| panic!("{p}: {e}"))
                 .expect("driver built");
             let turn = drv
@@ -1661,7 +2239,7 @@ mod family_tests {
                 serde_json::json!({p: {"type": "api_key", "key": format!("key-{p}")}}).to_string(),
             )
             .unwrap();
-            let drv = build_provider(p, Some(model), &agent_dir)
+            let drv = build_provider(p, Some(model), &agent_dir, &wire())
                 .unwrap_or_else(|e| panic!("{p}: {e}"))
                 .expect("{p}: driver built");
             let ProviderDriver::OpenAi(d) = drv else {
@@ -1693,7 +2271,7 @@ mod family_tests {
         let agent_dir =
             std::env::temp_dir().join(format!("pi-rust-e5s6a-key-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&agent_dir).unwrap();
-        let err = build_provider("moonshotai", Some("kimi-k2.6"), &agent_dir)
+        let err = build_provider("moonshotai", Some("kimi-k2.6"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(
@@ -1742,7 +2320,7 @@ mod family_tests {
                     let expect_base = m["baseUrl"].as_str().unwrap_or("");
                     match api.as_str() {
                         "openai-completions" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::OpenAi(d)) => d,
@@ -1751,7 +2329,7 @@ mod family_tests {
                             assert_eq!(d.base_url(), expect_base, "{p}/{id}");
                         }
                         "anthropic-messages" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::Anthropic(d)) => d,
@@ -1760,7 +2338,7 @@ mod family_tests {
                             assert_eq!(d.base_url(), expect_base, "{p}/{id}");
                         }
                         "google-generative-ai" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::Google(d)) => d,
@@ -1771,7 +2349,7 @@ mod family_tests {
                         // E5S6 slice c: the OpenAI Responses wire (the
                         // slice-b typed remainders of opencode/opencode-go).
                         "openai-responses" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::Responses(d)) => d,
@@ -1783,7 +2361,7 @@ mod family_tests {
                         // wire (typesafe provider + the gateway classifier
                         // models).
                         "typesafe-system-one" => {
-                            let d = match build_provider(p, Some(id), &agent_dir)
+                            let d = match build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                             {
                                 Some(ProviderDriver::SystemOne(d)) => d,
@@ -1795,7 +2373,7 @@ mod family_tests {
                         // value — no catalog model of the 43-set reaches
                         // it after slice c (kept for the contract).
                         _ => {
-                            let err = build_provider(p, Some(id), &agent_dir)
+                            let err = build_provider(p, Some(id), &agent_dir, &wire())
                                 .unwrap_err()
                                 .to_string();
                             assert!(err.contains(api), "{p}/{id}: names the wire: {err}");
@@ -1838,7 +2416,7 @@ mod family_tests {
             for m in models.as_object().unwrap().values() {
                 let id = m["id"].as_str().unwrap();
                 assert_eq!(m["api"], "anthropic-messages", "{p}/{id}");
-                let drv = build_provider(p, Some(id), &agent_dir)
+                let drv = build_provider(p, Some(id), &agent_dir, &wire())
                     .unwrap_or_else(|e| panic!("{p}/{id}: {e}"))
                     .expect("driver built");
                 let d = match drv {
@@ -1864,7 +2442,7 @@ mod family_tests {
             std::env::temp_dir().join(format!("pi-rust-e5s6b-key-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::env::remove_var("MINIMAX_API_KEY");
-        let err = build_provider("minimax", Some("MiniMax-M2.7"), &agent_dir)
+        let err = build_provider("minimax", Some("MiniMax-M2.7"), &agent_dir, &wire())
             .unwrap_err()
             .to_string();
         assert!(
@@ -1904,20 +2482,61 @@ mod family_tests {
         let tlm = json!({"off": "minimal", "high": "high"});
         let m = meta(true, Some(tlm.clone()), None);
         // level set: thinkingLevelMap wins, then identity
-        let f = openai_thinking_fields(&m, Some("high")).unwrap();
+        let f = openai_thinking_fields(&m, Some("high"), &Compat::default()).unwrap();
         assert_eq!(f, vec![("reasoning_effort".into(), json!("high"))]);
-        let f = openai_thinking_fields(&m, Some("low")).unwrap();
+        let f = openai_thinking_fields(&m, Some("low"), &Compat::default()).unwrap();
         assert_eq!(f, vec![("reasoning_effort".into(), json!("low"))]);
         // level off: the tlm `off` mapping is sent when it is a string
-        let f = openai_thinking_fields(&m, None).unwrap();
+        let f = openai_thinking_fields(&m, None, &Compat::default()).unwrap();
         assert_eq!(f, vec![("reasoning_effort".into(), json!("minimal"))]);
         // tlm off = null: no field at all
         let m2 = meta(true, Some(json!({"off": null})), None);
-        assert!(openai_thinking_fields(&m2, None).is_none());
+        assert!(openai_thinking_fields(&m2, None, &Compat::default()).is_none());
         // non-reasoning model: typed no-op
         let m3 = meta(false, Some(tlm), None);
-        assert!(openai_thinking_fields(&m3, Some("high")).is_none());
-        assert!(openai_thinking_fields(&m3, None).is_none());
+        assert!(openai_thinking_fields(&m3, Some("high"), &Compat::default()).is_none());
+        assert!(openai_thinking_fields(&m3, None, &Compat::default()).is_none());
+    }
+
+    /// E5S13 bug round 1: `Some("off")` — the level every "off" path puts
+    /// on the driver slot (`--thinking off`, `defaultThinkingLevel`, RPC/TUI
+    /// set + cycle) — must produce the OFF wire shape for every
+    /// `thinkingFormat` branch: identical to `None`, never an
+    /// enabled/adaptive thinking field.
+    #[test]
+    fn e5s13_bug_round1_off_level_is_off_for_every_format() {
+        let m = meta(true, Some(json!({"off": "none", "high": "high"})), None);
+        for fmt in [
+            "openai",
+            "openrouter",
+            "deepseek",
+            "together",
+            "baseten",
+            "zai",
+            "qwen",
+            "chat-template",
+            "qwen-chat-template",
+            "string-thinking",
+            "ant-ling",
+        ] {
+            let compat: Compat = serde_json::from_value(json!({"thinkingFormat": fmt})).unwrap();
+            let off = openai_thinking_fields(&m, Some("off"), &compat);
+            let none = openai_thinking_fields(&m, None, &compat);
+            assert_eq!(off, none, "format {fmt}: Some(\"off\") must equal None");
+        }
+        // The zai shape the review reproduced: disabled, no effort field.
+        let compat: Compat = serde_json::from_value(json!({"thinkingFormat": "zai"})).unwrap();
+        let f = openai_thinking_fields(&m, Some("off"), &compat).unwrap();
+        assert_eq!(
+            f,
+            vec![(
+                "thinking".into(),
+                json!({"type": "disabled", "clear_thinking": false})
+            )]
+        );
+        // Sanity: a real level still enables (the filter is "off"-only).
+        let f = openai_thinking_fields(&m, Some("high"), &compat).unwrap();
+        assert_eq!(f[0].1["type"], json!("enabled"));
     }
 
     #[test]

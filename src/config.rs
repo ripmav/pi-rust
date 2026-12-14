@@ -44,6 +44,46 @@ pub struct CodemodeSettings {
     pub inline_budget: Option<u64>,
 }
 
+/// Settings `retry.provider` (E5S13, upstream settings.md): the
+/// provider-request retry knobs. `timeoutMs`/`maxRetries` are not wired in
+/// v0 (the core drivers have no provider-SDK retry layer and no idle
+/// timeout — documented in docs/cli-reference.md); `maxRetryDelayMs` caps
+/// the server-requested `Retry-After` delay (0 disables the cap).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryProviderSettings {
+    /// `timeoutMs` — provider request timeout (NOT wired in v0; documented).
+    pub timeout_ms: Option<u64>,
+    /// `maxRetries` — provider-level retry attempts (NOT wired in v0; the
+    /// HTTP-level retry below is the retry; default 0).
+    pub max_retries: Option<u32>,
+    /// `maxRetryDelayMs` — maximum server-requested delay in milliseconds
+    /// (default 60000; 0 disables the limit).
+    pub max_retry_delay_ms: Option<u64>,
+}
+
+/// Settings `retry` (E5S13, upstream settings.md — the upstream
+/// `RetryPolicy`): the automatic retry for transient provider failures
+/// replaces the WP-904 single retry. Defaults are the upstream ones
+/// (`retry.enabled: true`, `maxRetries: 3`, `baseDelayMs: 2000`,
+/// `maxAgentDelayMs: 60000`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetrySettings {
+    /// `enabled` — false turns the automatic retry off (one attempt).
+    pub enabled: Option<bool>,
+    /// `maxRetries` — maximum retry attempts (0 = no retries; the initial
+    /// call never counts).
+    pub max_retries: Option<u32>,
+    /// `baseDelayMs` — initial exponential-backoff delay; per-attempt delay
+    /// is `baseDelayMs * 2^(attempt-1)`.
+    pub base_delay_ms: Option<u64>,
+    /// `maxAgentDelayMs` — cap for each computed delay (default 60000).
+    pub max_agent_delay_ms: Option<u64>,
+    /// `provider` — the provider-request knobs (upstream settings.md).
+    pub provider: Option<RetryProviderSettings>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
@@ -82,6 +122,17 @@ pub struct AgentConfig {
     /// Settings `codemode` (E5S17: the mode/inlineBudget of the core-native
     /// codemode built-in).
     pub codemode: Option<CodemodeSettings>,
+    /// Settings `retry` (E5S13: the upstream `retry.*` policy — replaces the
+    /// WP-904 single automatic retry; absent = the upstream defaults).
+    pub retry: Option<RetrySettings>,
+    /// Settings `cacheWarming` (E5S13, upstream settings.md): `off` |
+    /// `streaming` | `idle` (default `idle`) — `off` disables prompt
+    /// caching on the wire (no cache-control markers, no prompt-cache key/
+    /// retention, no session-affinity headers); the other modes keep the
+    /// caches warm on the requests of the run. The background idle-refresh
+    /// scheduler of upstream `cache-warming.ts` is not ported in v0
+    /// (documented).
+    pub cache_warming: Option<String>,
 }
 
 /// The top-level settings keys pi-rust consumes (the unknown-key
@@ -98,6 +149,8 @@ const KNOWN_SETTINGS_KEYS: &[&str] = &[
     "shellPath",
     "hideThinkingBlock",
     "codemode",
+    "retry",
+    "cacheWarming",
 ];
 
 /// E5S21: leading `~` / `~/` expansion against $HOME (upstream
@@ -195,6 +248,16 @@ pub fn load(agent_dir: &Path) -> Result<AgentConfig> {
         if !matches!(v.as_str(), "ask" | "always" | "never") {
             bail!(
                 "invalid defaultProjectTrust value '{v}' in {} (valid: ask, always, never)",
+                path.display()
+            );
+        }
+    }
+    // E5S13: the closed cacheWarming value set (same rule as the other
+    // settings errors).
+    if let Some(v) = &parsed.cache_warming {
+        if !matches!(v.as_str(), "off" | "streaming" | "idle") {
+            bail!(
+                "invalid cacheWarming value '{v}' in {} (valid: off, streaming, idle)",
                 path.display()
             );
         }
@@ -316,6 +379,14 @@ pub fn merge_project_settings(
             );
         }
     }
+    if let Some(v) = &parsed.cache_warming {
+        if !matches!(v.as_str(), "off" | "streaming" | "idle") {
+            bail!(
+                "invalid cacheWarming value '{v}' in {} (valid: off, streaming, idle)",
+                path.display()
+            );
+        }
+    }
     Ok(AgentConfig {
         default_provider: parsed.default_provider.or(cfg.default_provider),
         default_model: parsed.default_model.or(cfg.default_model),
@@ -330,7 +401,34 @@ pub fn merge_project_settings(
         shell_path: parsed.shell_path.or(cfg.shell_path),
         hide_thinking_block: parsed.hide_thinking_block.or(cfg.hide_thinking_block),
         codemode: merge_codemode(parsed.codemode, cfg.codemode),
+        retry: merge_retry(parsed.retry, cfg.retry),
+        cache_warming: parsed.cache_warming.or(cfg.cache_warming),
     })
+}
+
+/// Per-field merge for the nested `retry` setting (None field = keep the
+/// other side's value), like `compaction`.
+fn merge_retry(
+    project: Option<RetrySettings>,
+    global: Option<RetrySettings>,
+) -> Option<RetrySettings> {
+    match (project, global) {
+        (Some(p), Some(g)) => Some(RetrySettings {
+            enabled: p.enabled.or(g.enabled),
+            max_retries: p.max_retries.or(g.max_retries),
+            base_delay_ms: p.base_delay_ms.or(g.base_delay_ms),
+            max_agent_delay_ms: p.max_agent_delay_ms.or(g.max_agent_delay_ms),
+            provider: match (p.provider, g.provider) {
+                (Some(pp), Some(pg)) => Some(RetryProviderSettings {
+                    timeout_ms: pp.timeout_ms.or(pg.timeout_ms),
+                    max_retries: pp.max_retries.or(pg.max_retries),
+                    max_retry_delay_ms: pp.max_retry_delay_ms.or(pg.max_retry_delay_ms),
+                }),
+                (p, g) => p.or(g),
+            },
+        }),
+        (p, g) => p.or(g),
+    }
 }
 
 /// Per-field merge for the nested `codemode` setting (None field = keep the

@@ -239,6 +239,11 @@ pub struct Core {
     /// keepRecentTokens) — consumed by `compaction_settings` (a scenario
     /// `compact` override still wins over it).
     pub compaction_settings: Option<crate::config::CompactionSettings>,
+    /// E5S13 bug round 1: the resolved retry + cache-warming wire state
+    /// (the MERGED settings — agent dir + trusted project — via
+    /// `provider::wire_policy`), resolved once at startup and carried into
+    /// every driver build (startup + the runtime model swaps).
+    pub wire_policy: crate::provider::WirePolicy,
     /// E5S21: the settings `shellPath` (already `~`-expanded) for the bash
     /// tool.
     pub shell_path: Option<String>,
@@ -681,7 +686,13 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
         }
     };
     if let Some(owner) = ctx.models_json.owner(provider, model_id) {
-        match crate::models_json::build_driver(owner, model_id, &ctx.agent_dir, None) {
+        match crate::models_json::build_driver(
+            owner,
+            model_id,
+            &ctx.agent_dir,
+            None,
+            &ctx.wire_policy,
+        ) {
             Ok(drv) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
@@ -691,7 +702,12 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
             Err(e) => Err(format!("cannot switch to {provider}/{model_id}: {e}")),
         }
     } else if provider == crate::oauth::KIMI_CODING {
-        match crate::provider::build_provider(provider, Some(model_id), &ctx.agent_dir) {
+        match crate::provider::build_provider(
+            provider,
+            Some(model_id),
+            &ctx.agent_dir,
+            &ctx.wire_policy,
+        ) {
             Ok(Some(drv)) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
@@ -726,7 +742,12 @@ pub(crate) fn set_model_apply(ctx: &Core, provider: &str, model_id: &str) -> Res
     } else if ctx.registry().resolve(provider, model_id).is_none() {
         Err(format!("unknown model {provider}/{model_id}"))
     } else {
-        match crate::provider::build_provider(provider, Some(model_id), &ctx.agent_dir) {
+        match crate::provider::build_provider(
+            provider,
+            Some(model_id),
+            &ctx.agent_dir,
+            &ctx.wire_policy,
+        ) {
             Ok(Some(drv)) => {
                 switch(json!({"id":model_id,"provider":provider}));
                 *ctx.provider.lock().unwrap() = Some(drv);
@@ -749,6 +770,12 @@ fn apply_thinking_to_driver(ctx: &Core) {
         if let Some(d) = ctx.provider.lock().unwrap().as_ref() {
             d.set_thinking_level(Some(l));
         }
+    }
+    // E5S13: the session id rides the driver too (session-affinity headers
+    // + prompt-cache key) — the driver is swapped per model, so it is
+    // re-applied at every swap (and once at run start).
+    if let Some(d) = ctx.provider.lock().unwrap().as_ref() {
+        d.set_session_id(Some(&ctx.session.id()));
     }
 }
 
@@ -1606,6 +1633,9 @@ fn rpc_system_message(ctx: &Core) -> Value {
 }
 
 pub async fn agent_task(ctx: Arc<Core>, mut items: mpsc::UnboundedReceiver<Item>) {
+    // E5S13: the initial driver gets the session id (the swap path applies
+    // it again per model change).
+    apply_thinking_to_driver(&ctx);
     let mut index = 0u32;
     loop {
         let Some(item) = items.recv().await else {
@@ -2295,7 +2325,13 @@ async fn model_call<'a>(
                         .rt
                         .request(
                             "provider_stream",
-                            json!({"streamId":stream_id,"model":model,"messages":convo,"options":{}}),
+                            // E5S13 (E4S2 known limitation closed): the v0
+                            // stream request carries the session id; the
+                            // sidecar forwards `options` verbatim to
+                            // streamSimple (temperature/toolChoice ride the
+                            // same options when a producer exists — none in
+                            // v0, upstream's is SDK-level).
+                            json!({"streamId":stream_id,"model":model,"messages":convo,"options":{"sessionId":ctx.session.id()}}),
                         )
                         .await;
                     (rx, resp)
@@ -4971,6 +5007,7 @@ pub(crate) mod wp1216_session_reset_tests {
             tools_sync_tx,
             compact_override: None,
             compaction_settings: None,
+            wire_policy: (crate::provider::RetryPolicy::default(), true),
             shell_path: None,
             codemode_settings: None,
             active_tools: Mutex::new(None),

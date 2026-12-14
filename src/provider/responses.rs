@@ -16,6 +16,7 @@
 //! grammar/custom tools, no configuration_update items, no encrypted
 //! reasoning replay).
 use crate::model::{AssistantTurn, ModelDriver, StreamDelta, ToolCallSpec, Usage};
+use crate::provider::compat::{self, Compat, PromptCacheKeyMode};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -35,6 +36,14 @@ pub struct ResponsesDriver {
     /// (shared slot — the driver is an `Arc`, swapped per model).
     pub meta: super::ThinkingMeta,
     pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// E5S13: the resolved compat surface (catalog + models.json).
+    compat: Compat,
+    /// E5S13: the retry policy (settings `retry.*`).
+    retry: super::RetryPolicy,
+    /// E5S13: `(cache active, long retention)` — `cacheWarming` + `PI_CACHE_RETENTION`.
+    cache: (bool, bool),
+    /// E5S13: the session id (prompt-cache key).
+    session_id: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl ResponsesDriver {
@@ -47,7 +56,36 @@ impl ResponsesDriver {
             codex_account: None,
             meta: super::ThinkingMeta::default(),
             thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            compat: Compat::default(),
+            retry: super::RetryPolicy::default(),
+            cache: (true, false),
+            session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// E5S13: the resolved compat surface (called from `build_provider`).
+    pub fn with_compat(mut self, compat: Compat) -> Self {
+        self.compat = compat;
+        self
+    }
+
+    /// E5S13: the retry policy (settings `retry.*`; called from
+    /// `build_provider`).
+    pub fn with_retry(mut self, retry: super::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// E5S13: `(cache active, long retention)` from `cacheWarming` +
+    /// `PI_CACHE_RETENTION`.
+    pub fn with_cache(mut self, active: bool, long: bool) -> Self {
+        self.cache = (active, long);
+        self
+    }
+
+    /// E5S13: the session id (prompt-cache key).
+    pub fn set_session_id(&self, session_id: Option<&str>) {
+        *self.session_id.write().unwrap() = session_id.map(str::to_string);
     }
 
     /// The codex-backend variant (openai-codex provider): the ChatGPT
@@ -290,6 +328,16 @@ impl ResponsesDriver {
         mut on_delta: Box<dyn FnMut(StreamDelta) + Send + 'a>,
     ) -> Result<AssistantTurn> {
         let codex = self.codex_account.is_some();
+        // E5S13: mid-convo system messages — the flag false (default)
+        // collapses later system messages into the leading one (the codex
+        // wire carries a single `instructions` field and always collapses).
+        let collapsed;
+        let convo: &[Value] = if codex || self.compat.mid_convo_system_messages() {
+            convo
+        } else {
+            collapsed = compat::collapse_system_messages(convo);
+            &collapsed
+        };
         let (instructions, input) = self.map_input(convo, codex);
         let tools = Self::tools_from(convo);
         let level = self.thinking.read().unwrap().clone();
@@ -318,21 +366,41 @@ impl ResponsesDriver {
         if codex || level.is_some() {
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
-        let resp = super::send_with_retry(|| {
-            let mut req = self
-                .client
-                .post(self.endpoint())
-                .bearer_auth(&self.api_key)
-                .header("accept", "text/event-stream")
-                .json(&body);
-            if let Some(account) = &self.codex_account {
-                req = req
-                    .header("chatgpt-account-id", account)
-                    .header("OpenAI-Beta", "responses=experimental")
-                    .header("originator", "pi");
+        // E5S13: prompt-cache key (upstream openai-responses: the clamped
+        // session id per `promptCacheKeyMode`; the long-retention
+        // `prompt_cache_options.ttl` shape is model-dependent upstream and
+        // stays out of the v0 slice — documented).
+        if self.cache.0 {
+            let mode = self
+                .compat
+                .prompt_cache_key_mode
+                .unwrap_or(PromptCacheKeyMode::Auto);
+            let supports_key = !matches!(mode, PromptCacheKeyMode::Disabled);
+            if supports_key {
+                let session = self.session_id.read().unwrap().clone();
+                if let Some(key) = compat::clamp_prompt_cache_key(session.as_deref()) {
+                    body["prompt_cache_key"] = serde_json::json!(key);
+                }
             }
-            req
-        })
+        }
+        let resp = super::send_with_retry_with(
+            || {
+                let mut req = self
+                    .client
+                    .post(self.endpoint())
+                    .bearer_auth(&self.api_key)
+                    .header("accept", "text/event-stream")
+                    .json(&body);
+                if let Some(account) = &self.codex_account {
+                    req = req
+                        .header("chatgpt-account-id", account)
+                        .header("OpenAI-Beta", "responses=experimental")
+                        .header("originator", "pi");
+                }
+                req
+            },
+            &self.retry,
+        )
         .await
         .map_err(|f| anyhow::anyhow!("{}", f.message("openai")))?;
 

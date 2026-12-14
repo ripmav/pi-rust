@@ -25,6 +25,8 @@ pub struct SystemOneDriver {
     api_key: String,
     model: String,
     client: reqwest::Client,
+    /// E5S13: the retry policy (settings `retry.*`).
+    retry: super::RetryPolicy,
 }
 
 impl SystemOneDriver {
@@ -34,7 +36,15 @@ impl SystemOneDriver {
             api_key,
             model,
             client: reqwest::Client::new(),
+            retry: super::RetryPolicy::default(),
         }
+    }
+
+    /// E5S13: the retry policy (settings `retry.*`; called from
+    /// `build_provider`).
+    pub fn with_retry(mut self, retry: super::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// The driver's base URL (read by the in-crate dispatch table test,
@@ -87,12 +97,15 @@ impl SystemOneDriver {
             "state": {"messages": convo},
             "questions": {},
         });
-        let resp = super::send_with_retry(|| {
-            self.client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&body)
-        })
+        let resp = super::send_with_retry_with(
+            || {
+                self.client
+                    .post(&url)
+                    .bearer_auth(&self.api_key)
+                    .json(&body)
+            },
+            &self.retry,
+        )
         .await
         .map_err(|f| anyhow::anyhow!("{}", f.message("typesafe")))?;
         let text_body = resp.text().await.context("system-one response body")?;

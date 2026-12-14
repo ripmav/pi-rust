@@ -1158,6 +1158,11 @@ pub async fn run() -> Result<i32> {
     if api_key_flag.is_some() && model_id.is_none() {
         bail!("--api-key requires a model selected via --provider/--model or --models (the fake driver has no api key)");
     }
+    // E5S13 bug round 1: the retry + cache-warming wire state, resolved
+    // ONCE from the merged settings (agent dir + trusted project) — every
+    // driver build (startup here, runtime swaps via `Core::wire_policy`)
+    // carries it instead of re-reading the agent-dir file.
+    let wire = crate::provider::wire_policy(&agent_config);
     let provider: Option<ProviderDriver> =
         if let Some(owner) = models_json.owner(&provider_name, model_id.as_deref().unwrap_or("")) {
             Some(crate::models_json::build_driver(
@@ -1165,6 +1170,7 @@ pub async fn run() -> Result<i32> {
                 model_id.as_deref().unwrap(),
                 &agent_dir,
                 api_key_flag.as_deref(),
+                &wire,
             )?)
         } else if let Some(pl) = plugins.provider(&provider_name).cloned() {
             if api_key_flag.is_some() {
@@ -1182,6 +1188,7 @@ pub async fn run() -> Result<i32> {
                 model_id.as_deref(),
                 &agent_dir,
                 api_key_flag.as_deref(),
+                &wire,
             )?
         } else {
             None
@@ -1770,6 +1777,8 @@ pub async fn run() -> Result<i32> {
         // E5S21: the settings `compaction` knobs + `shellPath` (already
         // `~`-expanded) for the bash tool.
         compaction_settings: agent_config.compaction.clone(),
+        // E5S13 bug round 1: the resolved wire state (merged settings).
+        wire_policy: wire.clone(),
         shell_path: crate::config::expand_tilde(agent_config.shell_path.as_deref()),
         codemode_settings: agent_config.codemode.clone(),
         active_tools: Mutex::new(None),
@@ -3517,14 +3526,13 @@ async fn handle_rpc_line(ctx: &Arc<crate::agent::Core>, line: &str) {
                 Some("set_auto_compaction requires a boolean enabled".to_string()),
             ),
         },
-        // v0 has NO agent-level auto-retry (the provider HTTP layer has a
-        // fixed 2-attempt retry that is not toggleable or observable) — a
-        // stored flag would be a silent no-op, so these answer the typed
-        // error instead (documented in the PR body).
+        // The retry policy is settings-driven since E5S13 (settings.json
+        // `retry.*` — the upstream policy); a runtime toggle would be a
+        // silent no-op, so this answers the typed error instead.
         "set_auto_retry" => respond(
             false,
             None,
-            Some("set_auto_retry: auto-retry is not supported in v0 (no agent-level retry — provider HTTP retries are fixed)".to_string()),
+            Some("set_auto_retry: not supported in v0 — the retry policy is configured via settings.json `retry` (E5S13); runtime toggling is not supported".to_string()),
         ),
         "abort_retry" => respond(
             false,

@@ -8,6 +8,7 @@
 //! The base URL is the catalog's provider base (`https://api.mistral.ai`;
 //! the driver appends `/v1/chat/completions`).
 use crate::model::{AssistantTurn, ModelDriver, StreamDelta, ToolCallSpec, Usage};
+use crate::provider::compat::{self, Compat};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -28,6 +29,10 @@ pub struct MistralDriver {
     /// (shared slot — the driver is an `Arc`, swapped per model).
     pub meta: super::ThinkingMeta,
     pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// E5S13: the resolved compat surface (catalog + models.json).
+    compat: Compat,
+    /// E5S13: the retry policy (settings `retry.*`).
+    retry: super::RetryPolicy,
 }
 
 impl MistralDriver {
@@ -39,6 +44,8 @@ impl MistralDriver {
             client: reqwest::Client::new(),
             meta: super::ThinkingMeta::default(),
             thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            compat: Compat::default(),
+            retry: super::RetryPolicy::default(),
         }
     }
 
@@ -46,6 +53,19 @@ impl MistralDriver {
     pub fn with_thinking(mut self, meta: super::ThinkingMeta, level: Option<String>) -> Self {
         self.meta = meta;
         self.thinking = std::sync::Arc::new(std::sync::RwLock::new(level));
+        self
+    }
+
+    /// E5S13: the resolved compat surface (called from `build_provider`).
+    pub fn with_compat(mut self, compat: Compat) -> Self {
+        self.compat = compat;
+        self
+    }
+
+    /// E5S13: the retry policy (settings `retry.*`; called from
+    /// `build_provider`).
+    pub fn with_retry(mut self, retry: super::RetryPolicy) -> Self {
+        self.retry = retry;
         self
     }
 
@@ -221,6 +241,15 @@ impl MistralDriver {
         convo: &'a [Value],
         mut on_delta: Box<dyn FnMut(StreamDelta) + Send + 'a>,
     ) -> Result<AssistantTurn> {
+        // E5S13: mid-convo system messages — the flag false (default)
+        // collapses later system messages into the leading one.
+        let collapsed;
+        let convo: &[Value] = if self.compat.mid_convo_system_messages() {
+            convo
+        } else {
+            collapsed = compat::collapse_system_messages(convo);
+            &collapsed
+        };
         let tools = Self::tools_from(convo);
         let mut body =
             json!({"model":self.model,"stream":true,"messages":Self::map_messages(convo)});
@@ -240,12 +269,15 @@ impl MistralDriver {
             "{}/v1/chat/completions",
             self.base_url.trim_end_matches('/')
         );
-        let resp = super::send_with_retry(|| {
-            self.client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&body)
-        })
+        let resp = super::send_with_retry_with(
+            || {
+                self.client
+                    .post(&url)
+                    .bearer_auth(&self.api_key)
+                    .json(&body)
+            },
+            &self.retry,
+        )
         .await
         .map_err(|f| anyhow::anyhow!("{}", f.message("mistral")))?;
         let mut text = String::new();
