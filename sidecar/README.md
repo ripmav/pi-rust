@@ -47,9 +47,7 @@ cd sidecar && node smoke.mjs     # or: npm run smoke
 ## What the sidecar does
 
 - `init` (protocolVersion 6) → loads extensions with the original loader,
-  hosts the built-in codemode extension (after
-  `bindCore`, with `models: false`) on the
-  shared runtime, binds
+  binds
   `ExtensionRunner` (actions/context actions/provider actions), responds
   `success`, emits `ready` (tools with
   TypeBox schemas + `exposure?`/`defaultActive?` via the `extension.tools` → `wrapper.ts` →
@@ -63,6 +61,13 @@ cd sidecar && node smoke.mjs     # or: npm run smoke
   core provider plugins (the core does their logins, refresh and streaming,
   D15 answered 2026-11-24), and kimi-coding has been core-owned since E3S4.
   models.json is the core's (E3S1/E3S2) and the bridge never reads it.
+  Since E5S17 it hosts **no built-in extensions at all** (codemode, mcp,
+  tool-search and llama are core-native); since E5S11 it carries **no model
+  registry** — the core owns the model surface (the core-native codemode
+  `models.*` resolves classifiers/images from the frozen catalog), so the
+  runner gets no registry and a TS extension's `ctx.modelRegistry` is
+  undefined here (provider registration goes through the bridge's provider
+  actions, never a registry).
   Its role: js/ts extensions only — the final form.
 - F&F events dispatch to `runner.emit`; decision events
   (`tool_call`, `tool_result`, `context*`, `input`, `before_agent_start`,

@@ -8,21 +8,14 @@ import crypto from "node:crypto";
 
 export const log = (msg) => console.error(`[sidecar] ${msg}`);
 
-/** ModelRegistry stand-in: the v0 core never invokes providers; registration is reported only. */
-export const modelRegistryStub = {
-	getAll: () => [],
-	getAvailable: () => [],
-	find: () => undefined,
-	findOfType: () => undefined,
-	hasConfiguredAuth: () => false,
-	getError: () => undefined,
-	refresh: async () => ({}),
-	registerProvider: () => {},
-	registerNativeProvider: () => {},
-	unregisterProvider: () => {},
-	registerVirtualModel: () => {},
-	unregisterVirtualModel: () => {},
-};
+// E5S11: the `modelRegistryStub` is REMOVED — the core owns the model
+// registry (the core-native codemode `models.classify()`/
+// `models.generateImages()` + the catalog resolution run in the Rust core).
+// The sidecar hosts no ModelRuntime (D11/E4S2), so the ExtensionRunner gets
+// no registry: a TS extension's `ctx.modelRegistry` is undefined here — the
+// model surface (catalog, classifiers, image generation) is reached through
+// the core, not the sidecar. Provider registration is unaffected: the
+// runner's registration paths go through the bridge's `providerActions`.
 
 export function createDialogManager({ output, uiMethods, defaultTimeoutMs, sendRequest }) {
 	const supported = new Set(uiMethods ?? []);

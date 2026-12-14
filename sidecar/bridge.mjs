@@ -8,7 +8,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createSessionView } from "./session.mjs";
-import { createDialogManager, createPaneHost, createBridgeActions, modelRegistryStub, log } from "./api.mjs";
+import { createDialogManager, createPaneHost, createBridgeActions, log } from "./api.mjs";
 
 // WP-1008: node's ESM loader takes file:// URLs for absolute paths
 // (windows drive letters parse as unknown schemes otherwise).
@@ -452,7 +452,12 @@ export async function runBridge({ extensionDirs, agentDir }) {
 		extensions = exts;
 		loaded.errors.forEach((e) => log(`extension load error ${e.path}: ${e.error}`));
 		session = createSessionView(cwd);
-		runner = new ca.ExtensionRunner(extensions, loaded.runtime, cwd, session.sessionManager, modelRegistryStub);
+		// E5S11: no model registry here — the core owns it (the core-native
+	// codemode `models.*` runs in Rust); the sidecar hosts no ModelRuntime
+	// (D11/E4S2). The runner's provider-registration paths go through the
+	// bridge's `providerActions` (below), never the registry argument; a TS
+	// extension's `ctx.modelRegistry` is undefined in the sidecar.
+	runner = new ca.ExtensionRunner(extensions, loaded.runtime, cwd, session.sessionManager, undefined);
 
 		// E3S5: the built-in mcp extension is REMOVED — the sidecar hosts no
 		// MCP servers (the core is the single source of truth for MCP, D13).

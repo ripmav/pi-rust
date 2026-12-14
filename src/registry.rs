@@ -50,6 +50,12 @@ pub struct Model {
     /// catalogs and in models.json extras (default None).
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub model_type: Option<String>,
+    /// Upstream `Model.output` — the model's output modalities (the catalog
+    /// carries it for the image models, e.g. ["image", "text"]). E5S11:
+    /// `models.generateImages()` picks the request `modalities` from it.
+    /// Absent everywhere else (default empty, not serialized back).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
     /// E5S13: the upstream `compat` flag set (models-configuration.md
     /// §Compatibility) — the generated catalog carries the per-model
     /// defaults; models.json entries override per field (resolved in
@@ -241,5 +247,109 @@ mod tests {
             provs.contains(&"anthropic") && provs.contains(&"openai") && provs.contains(&"groq")
         );
         assert!(!r.models_of("anthropic").is_empty());
+    }
+
+    /// E5S11 (acceptance 3): the frozen snapshot carries the classifier and
+    /// image model roles — counted the same way as the bundled-count pin
+    /// (unique `provider/id` keys over `catalog/data/*.json`): 73
+    /// classifiers (typesafe, openrouter, vercel-ai-gateway, opencode,
+    /// cloudflare-workers-ai, github-copilot) and 72 image models (all
+    /// openrouter) survive the registry's per-`provider/id` dedupe (the
+    /// build.rs merge, last group wins). The audit's dynamic upstream counts
+    /// were 81/74; the frozen 2026-11-16 snapshot carries 74/72 classifier/
+    /// image entries, and 6 ids ride two api groups — `openai/gpt-6-luna`
+    /// (classifier + chat: the chat twin wins the merge, so the registry
+    /// exposes it as chat) and 5 `openrouter` ids (chat + image: the image
+    /// group is last, so they keep the image role).
+    #[test]
+    fn classifier_and_image_roles_match_the_snapshot() {
+        // Mirror the build.rs merge exactly: name-sorted files, group/entry
+        // order as parsed, LAST occurrence of a `provider/id` key wins.
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(data_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                !name.starts_with('.') && p.extension().is_some_and(|e| e == "json")
+            })
+            .collect();
+        files.sort();
+        let mut last_type: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for path in files {
+            let provider = path.file_stem().unwrap().to_string_lossy().to_string();
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for models in v.as_object().unwrap().values() {
+                for e in models.as_object().unwrap().values() {
+                    let id = e
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    last_type.insert(
+                        format!("{provider}/{id}"),
+                        e.get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string),
+                    );
+                }
+            }
+        }
+        let classifier = last_type
+            .values()
+            .filter(|t| t.as_deref() == Some("classifier"))
+            .count();
+        let image = last_type
+            .values()
+            .filter(|t| t.as_deref() == Some("image"))
+            .count();
+        let r = ModelRegistry::bundled();
+        let of_type = |t: &str| {
+            r.all_models()
+                .filter(|m| m.model_type.as_deref() == Some(t))
+                .count()
+        };
+        assert_eq!(of_type("classifier"), classifier);
+        assert_eq!(of_type("image"), image);
+        // The pinned snapshot counts (the audit's frozen-catalog row, after
+        // the per-`provider/id` dedupe — see the doc comment).
+        assert_eq!(classifier, 73, "classifier entries in the frozen catalog");
+        assert_eq!(image, 72, "image entries in the frozen catalog");
+        // The gpt-6-luna classifier entry is shadowed by its chat twin in the
+        // merge — the registry exposes it as chat (the documented dedupe).
+        assert_eq!(
+            r.resolve("openai", "gpt-6-luna")
+                .and_then(|m| m.model_type.as_deref()),
+            Some("chat")
+        );
+    }
+
+    /// E5S11: the registry resolves the classifier/image entries the
+    /// codemode `models.classify()`/`models.generateImages()` seams consume
+    /// (the `ctx.modelRegistry` resolution): the flagship classifier
+    /// (`typesafe/jev-latest`, typesafe-system-one wire) and an image model
+    /// (`openrouter/google/gemini-2.5-flash-image`, openrouter-images wire
+    /// with the output modalities the request `modalities` read from).
+    #[test]
+    fn resolves_classifier_and_image_entries() {
+        let r = ModelRegistry::bundled();
+        let jev = r.resolve("typesafe", "jev-latest").expect("jev-latest");
+        assert_eq!(jev.model_type.as_deref(), Some("classifier"));
+        assert_eq!(jev.api, "typesafe-system-one");
+        assert_eq!(jev.base_url.as_deref(), Some("https://api.typesafe.ai/v1/"));
+        let painter = r
+            .resolve("openrouter", "google/gemini-2.5-flash-image")
+            .expect("gemini-2.5-flash-image");
+        assert_eq!(painter.model_type.as_deref(), Some("image"));
+        assert_eq!(painter.api, "openrouter-images");
+        assert_eq!(
+            painter.output,
+            vec!["image".to_string(), "text".to_string()]
+        );
+        // A chat model carries no output modalities (the field stays empty).
+        let chat = r
+            .resolve("anthropic", "claude-fable-5")
+            .expect("claude-fable-5");
+        assert!(chat.output.is_empty());
     }
 }

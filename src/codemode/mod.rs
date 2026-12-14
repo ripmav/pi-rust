@@ -192,8 +192,8 @@ const DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The inpu
 
 /// Upstream `describeGlobals`, adjusted for pi-rust: the discovery globals
 /// (`searchTools`/`describeTool`/`describeNamespace`) are not ported (E5S17
-/// scope), and `models` exposes the catalog with classifiers/image generation
-/// tracked as E5S11.
+/// scope); `models` exposes the catalog plus the E5S11 classifier/image
+/// wires.
 fn describe_globals(models: bool) -> String {
     let mut lines = vec![
         "Globals:".to_string(),
@@ -203,7 +203,7 @@ fn describe_globals(models: bool) -> String {
     ];
     if models {
         lines.push(format!(
-            "- `models`: the model catalog (`getModelsOfType`/`getAvailableOfType`/`getModelOfType`). Classifiers and image generation are not available yet (E5S11). See {CODEMODE_DOCS_PATH}."
+            "- `models`: the model catalog (`getModelsOfType`/`getAvailableOfType`/`getModelOfType`) plus `classify(model, {{ state, questions }})` and `generateImages(model, {{ input }})`. See {CODEMODE_DOCS_PATH}."
         ));
     }
     lines.join("\n")

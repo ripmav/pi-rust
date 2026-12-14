@@ -187,6 +187,9 @@ pub fn load(agent_dir: &Path) -> std::result::Result<ModelsJson, ModelsJsonError
                 context_window: m.context_window.or(Some(128_000)),
                 // models.json extras are chat models (ModelRaw has no type).
                 model_type: Some("chat".to_string()),
+                // models.json extras carry no output modalities (E5S11:
+                // only the catalog's image models do).
+                output: Vec::new(),
                 max_tokens: m.max_tokens.or(Some(16_384)),
                 thinking_level_map: m.thinking_level_map.clone(),
                 // E5S13: model-level over provider-level per field.
