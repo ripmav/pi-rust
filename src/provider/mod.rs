@@ -671,6 +671,17 @@ where
 /// (auth.json → env) at every api-key seam; it is never written to
 /// auth.json. Providers without an api-key seam (amazon-bedrock's env
 /// credentials, plugin drivers) ignore the override.
+///
+/// E5S7 fix-round-2 RESIDUAL (documented, not fixed): this catalog path
+/// builds drivers from the BUNDLED catalog (`ThinkingMeta::for_model`, no
+/// sampling data attached) — it never consults the EFFECTIVE registry, so
+/// a `modelOverrides` entry targeting a bundled-catalog model (an
+/// override-only provider, or a non-gateway shadowing provider whose id
+/// `owner()` declines) merges into the registry but is still ignored on
+/// the WIRE (the models.json `build_driver` path DOES honor the override
+/// layer — E5S7 fix round 2). Closing this needs the effective registry
+/// threaded through the catalog dispatch (E5S6/E5S13 driver machinery) —
+/// structural, flagged for the orchestrator instead of forced.
 pub fn build_provider_keyed(
     name: &str,
     model: Option<&str>,
@@ -1163,6 +1174,31 @@ impl ProviderFailure {
             ),
         }
     }
+}
+
+/// E5S7: true when the models.json header chain carries an explicit
+/// `authorization` entry (case-insensitive) — the driver's default auth
+/// header then yields to it instead of duplicating it (upstream
+/// `withConfiguredAuth`: the configured Authorization wins).
+pub(crate) fn has_explicit_authorization(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"))
+}
+
+/// E5S7: apply the models.json header chain (resolved values) to a request
+/// builder — every entry rides the request (header names/values that are
+/// not valid HTTP header syntax fail at request build, typed).
+pub(crate) fn apply_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        req = req.header(name.as_str(), value.as_str());
+    }
+    req
 }
 
 /// Send a provider request with the policy-driven automatic retry (E5S13 —

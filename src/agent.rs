@@ -372,17 +372,25 @@ impl Core {
     /// WP-1401/E3S1: the effective model registry — the bundled catalog
     /// merged with the core-native models.json models + provider plugin
     /// models (cost, contextWindow, input modality, set_model validation).
+    /// E5S7: the models.json `modelOverrides` layer applies on top
+    /// (upstream `applyModelOverride` — the topmost user-config layer),
+    /// and gateway-provider ids take the models.json entry in place of a
+    /// colliding bundled one (`ModelsJson::effective_registry` — E5S7 bug
+    /// round 1 LOW 7, matching `owner()`'s E5S6 wire precedence).
     /// Lazily built on first use: without extras the shared bundled `Arc` is
-    /// kept (no clone); the merged copy exists only when extras exist.
+    /// kept (no clone); the merged copy exists only when extras (or
+    /// overrides) exist.
     pub fn registry(&self) -> &crate::registry::ModelRegistry {
         self.registry_slot
             .get_or_init(|| {
-                let mut extra = self.models_json.core_models();
-                extra.extend(self.plugins.all_models());
-                if extra.is_empty() {
+                let plugin_models = self.plugins.all_models();
+                if self.models_json.core_models().is_empty()
+                    && plugin_models.is_empty()
+                    && !self.models_json.has_model_overrides()
+                {
                     crate::registry::ModelRegistry::bundled_arc()
                 } else {
-                    Arc::new(crate::registry::ModelRegistry::bundled().merged_with(&extra))
+                    Arc::new(self.models_json.effective_registry(&plugin_models))
                 }
             })
             .as_ref()
@@ -2299,6 +2307,23 @@ async fn model_call<'a>(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    // E5S7: the model's `inputLimits` (frozen catalog + models.json +
+    // modelOverrides) — request-size + image caps, enforced at this single
+    // seam every driver call passes through (typed errors, never a crash).
+    // E5S7 bug round 1 (LOW 8, accepted residual — documented): limits
+    // resolve from the EFFECTIVE registry only; extension-registered
+    // (sidecar) models are not in it and the bridge protocol carries no
+    // limit data, so caps never apply to them (plugin models ARE covered —
+    // `plugins.all_models()` rides the effective registry). Structural v0
+    // shape: enforcing sidecar-model caps needs the extension protocol to
+    // advertise limits first — flagged for the record, not a fix-round bug.
+    if let Some(limits) = ctx
+        .registry()
+        .resolve(&p, &mid)
+        .and_then(|m| m.input_limits.as_ref())
+    {
+        crate::models_json::enforce_input_limits(limits, &convo).map_err(|e| e.to_string())?;
+    }
     // WP-1401: a core-native models.json model is always served by the
     // core driver (D11) — E3S2: the sidecar no longer advertises or routes
     // models.json providers, this guard also covers the name-collision case

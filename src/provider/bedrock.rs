@@ -29,6 +29,12 @@ pub struct BedrockDriver {
     pub thinking: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     /// E5S13: the retry policy (settings `retry.*`).
     retry: super::RetryPolicy,
+    /// E5S7: the models.json header chain (resolved values). The wire is
+    /// SigV4-authenticated — the chain rides the request but is NOT part
+    /// of the signature (unsigned extra headers are valid SigV4); the
+    /// Authorization header itself is SigV4-owned (models.json `authHeader`
+    /// is a typed rejection on this wire, see `models_json::build_driver`).
+    extra_headers: std::collections::BTreeMap<String, String>,
 }
 
 impl BedrockDriver {
@@ -50,7 +56,23 @@ impl BedrockDriver {
             meta: super::ThinkingMeta::default(),
             thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
             retry: super::RetryPolicy::default(),
+            extra_headers: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// E5S7: the models.json header chain (unsigned extra headers ride the
+    /// request; the SigV4 Authorization header is never touched).
+    pub fn with_headers(mut self, headers: std::collections::BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    /// E5S7: override the region-derived endpoint (the models.json
+    /// provider `baseUrl` — the mock/e2e seam; signing still runs against
+    /// the declared region/host).
+    pub fn with_base_url(mut self, base_url: String) -> Self {
+        self.base_url = base_url;
+        self
     }
 
     /// E5S13: the retry policy (settings `retry.*`; called from
@@ -307,6 +329,9 @@ impl BedrockDriver {
                 for (k, v) in &auth_headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
+                // E5S7: the models.json header chain (unsigned — see the
+                // field docs; never an Authorization entry: SigV4-owned).
+                req = super::apply_extra_headers(req, &self.extra_headers);
                 req.body(payload.clone())
             },
             &self.retry,
@@ -560,7 +585,7 @@ impl ModelDriver for BedrockDriver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::provider::mock;
 
@@ -639,7 +664,9 @@ mod tests {
     }
 
     /// Build a raw AWS event stream from (event type, JSON payload) pairs.
-    fn event_stream(events: &[(&str, &str)]) -> Vec<u8> {
+    /// E5S7: `pub(crate)` — the models.json per-family e2e tests build the
+    /// bedrock wire with it.
+    pub(crate) fn event_stream(events: &[(&str, &str)]) -> Vec<u8> {
         let mut out = Vec::new();
         for (etype, payload) in events {
             let mut headers = Vec::new();
@@ -767,7 +794,9 @@ mod tests {
     /// Build a full HTTP response with the binary event-stream body. The
     /// test payloads are valid UTF-8 (NULs are legal), so a String transport
     /// is lossless.
-    fn raw_response(body: &[u8]) -> Vec<u8> {
+    /// E5S7: `pub(crate)` — the models.json per-family e2e tests build the
+    /// bedrock wire response with it.
+    pub(crate) fn raw_response(body: &[u8]) -> Vec<u8> {
         // Byte-exact: totals >= 128 contain raw high bytes, so no String
         // transport (from_utf8_lossy would corrupt the framing).
         let mut out = format!(

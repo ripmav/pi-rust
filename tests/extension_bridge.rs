@@ -4666,8 +4666,10 @@ fn models_json_core_native_sidecar_healthy_still_native() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// WP-1401 / E3S1: other api types on models.json providers are a typed
-/// "not core-native yet" error — no crash, no provider call.
+/// WP-1401 / E3S1 (E5S7 re-pin): an api the core has no driver for is a
+/// typed error — no crash, no provider call. E5S7: `anthropic-messages`
+/// (and the other SUPPORTED_APIS families) ARE core-native now — the
+/// rejection covers the remainders (an unknown api id).
 #[test]
 fn models_json_non_native_api_is_typed_error() {
     let tmp = std::env::temp_dir().join(format!("pi-rust-wp1401a-{}", std::process::id()));
@@ -4678,7 +4680,7 @@ fn models_json_non_native_api_is_typed_error() {
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
         agent_dir.join("models.json"),
-        r#"{"providers":{"anthro":{"name":"Anthro","baseUrl":"http://127.0.0.1:1","api":"anthropic-messages","apiKey":"k","models":[{"id":"m1"}]}}}
+        r#"{"providers":{"weird":{"name":"Weird","baseUrl":"http://127.0.0.1:1","api":"some-future-api","apiKey":"k","models":[{"id":"m1"}]}}}
 "#,
     )
     .unwrap();
@@ -4688,7 +4690,7 @@ fn models_json_non_native_api_is_typed_error() {
         // keep the run fast and hermetic with a dead node binary.
         .env("PI_RUST_NODE", "/nonexistent/pi-rust-e3s1-node")
         .arg("--provider")
-        .arg("anthro")
+        .arg("weird")
         .arg("--model")
         .arg("m1")
         .arg("--prompt")
@@ -4704,7 +4706,7 @@ fn models_json_non_native_api_is_typed_error() {
         "a typed startup error is exit 1\n{stderr}"
     );
     assert!(
-        stderr.contains("not core-native yet"),
+        stderr.contains("which the core cannot stream"),
         "typed api rejection missing\n{stderr}"
     );
     assert!(

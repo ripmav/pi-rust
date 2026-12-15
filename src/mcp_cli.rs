@@ -148,11 +148,28 @@ impl Drop for ConfigLock {
     }
 }
 
+/// Whether an `open(create_new)` error on the lock file means "another process
+/// holds it" (retry) rather than a real failure. On Windows a racing
+/// `create_new`/open surfaces as ERROR_ACCESS_DENIED (5) or
+/// ERROR_SHARING_VIOLATION (32) instead of ERROR_FILE_EXISTS — os error 5 was
+/// the `e5s9_mcp_add_concurrent_no_lost_entries` Windows CI failure.
+fn is_lock_contention(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    if cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32)) {
+        return true;
+    }
+    false
+}
+
 /// Takes the `mcp.json.lock` lock file across the whole read-modify-write
 /// (bug round 1: 20 concurrent `pi mcp add` runs lost 5 entries — the
 /// read-modify-write had no locking). std-only advisory lock: `create_new`
 /// on the lock file, brief retry, then a typed error. A lock file older
-/// than 30 s is stale (its holder crashed) and is stolen.
+/// than 30 s is stale (its holder crashed) and is stolen. A racing create
+/// on Windows can surface as ACCESS_DENIED/SHARING_VIOLATION — those are
+/// contention too (see `is_lock_contention`), not failures.
 fn lock_config(path: &Path) -> Result<ConfigLock, String> {
     let lock = sidecar_name(path, ".lock");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -163,7 +180,7 @@ fn lock_config(path: &Path) -> Result<ConfigLock, String> {
             .open(&lock)
         {
             Ok(_) => return Ok(ConfigLock(lock)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(e) if is_lock_contention(&e) => {
                 let stale = std::fs::metadata(&lock)
                     .and_then(|m| m.modified())
                     .ok()

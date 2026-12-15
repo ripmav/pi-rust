@@ -44,6 +44,9 @@ pub struct ResponsesDriver {
     cache: (bool, bool),
     /// E5S13: the session id (prompt-cache key).
     session_id: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// E5S7: the models.json header chain (resolved values); an explicit
+    /// `authorization` entry replaces the driver's default bearer.
+    extra_headers: std::collections::BTreeMap<String, String>,
 }
 
 impl ResponsesDriver {
@@ -60,7 +63,15 @@ impl ResponsesDriver {
             retry: super::RetryPolicy::default(),
             cache: (true, false),
             session_id: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            extra_headers: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// E5S7: the models.json header chain (resolved values ride the
+    /// request; an explicit `authorization` entry replaces the bearer).
+    pub fn with_headers(mut self, headers: std::collections::BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
     }
 
     /// E5S13: the resolved compat surface (called from `build_provider`).
@@ -388,9 +399,14 @@ impl ResponsesDriver {
                 let mut req = self
                     .client
                     .post(self.endpoint())
-                    .bearer_auth(&self.api_key)
                     .header("accept", "text/event-stream")
                     .json(&body);
+                // E5S7: an explicit `authorization` header (authHeader)
+                // replaces the default bearer instead of duplicating it.
+                if !super::has_explicit_authorization(&self.extra_headers) {
+                    req = req.bearer_auth(&self.api_key);
+                }
+                req = super::apply_extra_headers(req, &self.extra_headers);
                 if let Some(account) = &self.codex_account {
                     req = req
                         .header("chatgpt-account-id", account)

@@ -160,7 +160,10 @@ pub struct Compat {
 impl Compat {
     /// Per-field override merge: `over` wins where set, `base` fills the
     /// rest (upstream `getCompat`: model values override provider values per
-    /// field).
+    /// field). The nested `chat_template_*` objects merge per key —
+    /// upstream `mergeCompat` does `{...baseValue, ...overrideValue}` for
+    /// them (E5S7 bug round 1 LOW 5: wholesale replacement silently dropped
+    /// the base's keys inside the object).
     pub fn merge(base: Option<&Compat>, over: Option<&Compat>) -> Compat {
         macro_rules! pick {
             ($get:expr) => {
@@ -185,8 +188,14 @@ impl Compat {
             supports_finish_reason: pick!(|c: &Compat| c.supports_finish_reason),
             supports_temperature: pick!(|c: &Compat| c.supports_temperature),
             force_adaptive_thinking: pick!(|c: &Compat| c.force_adaptive_thinking),
-            chat_template_kwargs: pick!(|c: &Compat| c.chat_template_kwargs.clone()),
-            chat_template_args: pick!(|c: &Compat| c.chat_template_args.clone()),
+            chat_template_kwargs: merge_json_object(
+                base.and_then(|c| c.chat_template_kwargs.as_ref()),
+                over.and_then(|c| c.chat_template_kwargs.as_ref()),
+            ),
+            chat_template_args: merge_json_object(
+                base.and_then(|c| c.chat_template_args.as_ref()),
+                over.and_then(|c| c.chat_template_args.as_ref()),
+            ),
         }
     }
 
@@ -207,6 +216,28 @@ impl Compat {
 /// Upstream `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH`
 /// (`openai-prompt-cache.ts`): the cache key is the session id, clamped.
 pub const PROMPT_CACHE_KEY_MAX_CHARS: usize = 64;
+
+/// E5S7 bug round 1 (LOW 5): the nested-object merge of `Compat::merge` —
+/// upstream `mergeCompat` spreads the two values per key
+/// (`{...baseValue, ...overrideValue}`) for its nested compat fields.
+/// Both sides objects → per-key union (the override wins shared keys);
+/// otherwise `over` wins where set, else `base` (the per-field rule —
+/// upstream's top-level `{...base, ...override}` spread has the same shape
+/// for non-object values).
+fn merge_json_object(base: Option<&Value>, over: Option<&Value>) -> Option<Value> {
+    match (base, over) {
+        (Some(b), Some(o)) if b.is_object() && o.is_object() => {
+            let mut out = b.as_object().cloned().unwrap_or_default();
+            if let Some(om) = o.as_object() {
+                for (k, v) in om {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Some(Value::Object(out))
+        }
+        _ => over.or(base).cloned(),
+    }
+}
 
 /// Clamp the session id the way upstream `clampOpenAIPromptCacheKey` does
 /// (first 64 chars; `None` stays `None`).
@@ -239,9 +270,14 @@ pub fn affinity_headers(
 
 /// Resolve the effective compat for `(provider, model)`: the bundled
 /// catalog entry's `compat` as base, overlaid per field by the models.json
-/// provider-level `compat`, then the models.json model-level `compat`
-/// (upstream layering). A missing/malformed models.json contributes nothing
-/// (the E3S1 rule — the run continues with the catalog).
+/// provider-level `compat`, then the models.json model-level `compat`,
+/// then the models.json `modelOverrides` compat (upstream layering —
+/// `applyModelOverride` merges `override.compat` on top of the model's;
+/// E5S7 bug round 1 MED 3: the override layer was missing here, so
+/// `modelOverrides.compat` never reached any wire — the registry's merged
+/// `Model.compat` is data the drivers never read). A missing/malformed
+/// models.json contributes nothing (the E3S1 rule — the run continues with
+/// the catalog).
 pub fn resolve(provider: &str, model: &str, agent_dir: &std::path::Path) -> Compat {
     let base = crate::registry::ModelRegistry::bundled()
         .resolve(provider, model)
@@ -249,8 +285,14 @@ pub fn resolve(provider: &str, model: &str, agent_dir: &std::path::Path) -> Comp
     let mj = crate::models_json::load(agent_dir).unwrap_or_default();
     let prov_compat = mj.provider(provider).and_then(|p| p.compat.as_ref());
     let model_compat = mj.model(provider, model).and_then(|m| m.compat.as_ref());
+    let override_compat = mj
+        .provider(provider)
+        .and_then(|p| p.model_overrides.as_ref())
+        .and_then(|o| o.get(model))
+        .and_then(|o| o.compat.as_ref());
     let catalog_plus_provider = Compat::merge(base, prov_compat);
-    Compat::merge(Some(&catalog_plus_provider), model_compat)
+    let with_model = Compat::merge(Some(&catalog_plus_provider), model_compat);
+    Compat::merge(Some(&with_model), override_compat)
 }
 
 /// Fold every system message's text into the leading system message
@@ -303,6 +345,84 @@ mod tests {
         let merged = Compat::merge(Some(&layer1), Some(&model));
         assert_eq!(merged.thinking_format, Some(ThinkingFormat::Zai));
         assert_eq!(merged.supports_strict_mode, Some(false));
+    }
+
+    /// E5S7 bug round 1 (LOW 5a) regression: the nested `chat_template_*`
+    /// compat objects merge per key (upstream `mergeCompat`'s
+    /// `{...baseValue, ...overrideValue}` — one level: the named object's
+    /// top-level keys merge; a shared key's value replaces wholesale).
+    /// Before the fix the WHOLE object was replaced when the override set
+    /// it, silently dropping the base's other keys.
+    #[test]
+    fn merge_chat_template_objects_merge_per_key() {
+        let base: Compat = serde_json::from_value(json!({
+            "chatTemplateKwargs": {"enable_thinking": true, "preserve_thinking": false}
+        }))
+        .unwrap();
+        let over: Compat = serde_json::from_value(json!({
+            "chatTemplateKwargs": {"preserve_thinking": true}
+        }))
+        .unwrap();
+        let merged = Compat::merge(Some(&base), Some(&over));
+        let kwargs = merged.chat_template_kwargs.unwrap();
+        // The base's `enable_thinking` survives; the shared key takes the
+        // override's value (upstream spread: one level, wholesale per key).
+        assert_eq!(kwargs["enable_thinking"], json!(true));
+        assert_eq!(kwargs["preserve_thinking"], json!(true));
+        // One side missing → the other rides unchanged.
+        let only_over = Compat::merge(None, Some(&over));
+        assert_eq!(
+            only_over.chat_template_kwargs,
+            Some(json!({"preserve_thinking": true}))
+        );
+        let only_base = Compat::merge(Some(&base), None);
+        assert_eq!(
+            only_base.chat_template_kwargs,
+            Some(json!({"enable_thinking": true, "preserve_thinking": false}))
+        );
+    }
+
+    /// E5S7 bug round 1 (MED 3) regression: `modelOverrides.compat` is the
+    /// topmost layer of `resolve` — it reaches the wire (before the fix the
+    /// override's compat never landed in any driver: the registry's merged
+    /// `Model.compat` is data the drivers never read).
+    #[test]
+    fn resolve_overlays_model_overrides_compat_on_top() {
+        let d = std::env::temp_dir().join(format!(
+            "pi-rust-compat-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{
+  "providers": {
+    "p": {
+      "baseUrl": "http://x",
+      "api": "openai-completions",
+      "compat": { "thinkingFormat": "openai", "supportsStrictMode": true },
+      "models": [{ "id": "m1", "compat": { "thinkingFormat": "zai" } }],
+      "modelOverrides": {
+        "m1": { "compat": { "thinkingFormat": "deepseek", "supportsStrictMode": false } },
+        "other": { "compat": { "thinkingFormat": "qwen" } }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        // The override wins over the model + provider + catalog layers.
+        let c = resolve("p", "m1", &d);
+        assert_eq!(c.thinking_format, Some(ThinkingFormat::Deepseek));
+        assert_eq!(c.supports_strict_mode, Some(false));
+        // An override for a different id does not leak in: m2 has no
+        // model-level compat, so the provider layer stands (no override
+        // entry for m2 either).
+        let c_other = resolve("p", "m2", &d);
+        assert_eq!(c_other.thinking_format, Some(ThinkingFormat::Openai));
+        assert_eq!(c_other.supports_strict_mode, Some(true));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -19,9 +19,106 @@ pub struct Cost {
     pub cache_read: f64,
     #[serde(default)]
     pub cache_write: f64,
+    /// E5S7: upstream `cost.tiers` — request-wide pricing tiers
+    /// (models-configuration.md): the highest matching `inputTokensAbove`
+    /// threshold applies to the full request (upstream `calculateCost`,
+    /// `packages/ai/src/models.ts`). The generated catalog carries them
+    /// (e.g. `claude-haiku-5-5`); models.json entries may set them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<CostTier>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+/// Upstream `cost.tiers[]` entry: use these rates when the total request
+/// input exceeds `inputTokensAbove` (all four rates required upstream).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTier {
+    pub input_tokens_above: u64,
+    #[serde(default)]
+    pub input: f64,
+    #[serde(default)]
+    pub output: f64,
+    #[serde(default)]
+    pub cache_read: f64,
+    #[serde(default)]
+    pub cache_write: f64,
+}
+
+impl Cost {
+    /// The effective rates for one request (upstream `calculateCost` tier
+    /// selection): `request_input_tokens` is the request-wide input
+    /// (input + cacheRead + cacheWrite); the tier with the highest
+    /// `inputTokensAbove` strictly below it wins (ties: the first entry);
+    /// no match = the base rates.
+    pub fn rates_for(&self, request_input_tokens: u64) -> Cost {
+        let mut matched: i64 = -1;
+        let mut rates: Option<CostTier> = None;
+        for tier in &self.tiers {
+            let threshold = tier.input_tokens_above as i64;
+            if request_input_tokens as i64 > threshold && threshold > matched {
+                rates = Some(tier.clone());
+                matched = threshold;
+            }
+        }
+        match rates {
+            Some(t) => Cost {
+                input: t.input,
+                output: t.output,
+                cache_read: t.cache_read,
+                cache_write: t.cache_write,
+                tiers: Vec::new(),
+            },
+            None => self.clone(),
+        }
+    }
+}
+
+/// Upstream `inputLimits` (models-configuration.md §Input limits):
+/// request-size + image caps per model. The generated catalog carries
+/// per-model limits; models.json entries and `modelOverrides` may set them.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputLimits {
+    /// Maximum serialized provider request size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<ImageLimits>,
+}
+
+/// Upstream `inputLimits.images`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageLimits {
+    /// Cache-safe resize profile applied before a new image enters
+    /// conversation history (pi-rust v0: parsed + validated; enforcement
+    /// needs an image codec — no std-first dependency exists yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize: Option<ImageResize>,
+    /// Maximum images accepted in one provider message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_message: Option<u64>,
+    /// Maximum images accepted across one provider request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_request: Option<u64>,
+}
+
+/// Upstream `inputLimits.images.resize`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageResize {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u64>,
+    /// Maximum base64-encoded payload size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpeg_quality: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
@@ -74,6 +171,25 @@ pub struct Model {
     /// present in the generated catalog; set by models.json entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_params: Option<serde_json::Value>,
+    /// E5S7: upstream `samplingParamsByThinkingLevel` — per-level sampling
+    /// params merged over `samplingParams` when that thinking level is
+    /// active (models-configuration.md; E5S2's level seam). models.json
+    /// entries + `modelOverrides` only; the generated catalog carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params_by_thinking_level: Option<serde_json::Value>,
+    /// E5S7: upstream `inputLimits` — request-size + image caps
+    /// (models-configuration.md §Input limits). The generated catalog
+    /// carries per-model limits (enforced at the `model_call` seam);
+    /// models.json entries and `modelOverrides` may set them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<InputLimits>,
+    /// E5S7: upstream model `headers` — request headers (values resolve
+    /// like `apiKey`; `!command` is a typed rejection — D12). The generated
+    /// catalog carries them for a few providers (e.g. github-copilot);
+    /// models.json entries + `modelOverrides` may set them. Consumed by
+    /// `models_json::build_driver` (the header chain rides the driver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
 }
 
 /// Upstream `promptCache` (models-configuration.md): best-effort prompt
@@ -130,6 +246,13 @@ impl ModelRegistry {
         self.by_key.get(&format!("{provider}/{id}"))
     }
 
+    /// E5S7: mutable access by `provider/id` key — the models.json
+    /// `modelOverrides` layer applies over the effective registry
+    /// (upstream `applyModelOverride`, provider-composer.ts).
+    pub fn get_model_mut(&mut self, key: &str) -> Option<&mut Model> {
+        self.by_key.get_mut(key)
+    }
+
     /// Every distinct provider in the catalog, sorted.
     pub fn providers(&self) -> Vec<&str> {
         let mut v: Vec<&str> = self.by_key.values().map(|m| m.provider.as_str()).collect();
@@ -165,6 +288,18 @@ impl ModelRegistry {
                 .or_insert(m.clone());
         }
         ModelRegistry { by_key }
+    }
+
+    /// E5S7 bug round 1 (LOW 7): replacement insert — the entry REPLACES
+    /// any entry under the same `provider/id` key (upstream
+    /// `applyModelsJson`: `models[existingIndex] = model`). Used for the
+    /// gateway-provider ids where `ModelsJson::owner` gives the wire to
+    /// the models.json entry (E5S6 precedence over a colliding bundled
+    /// id): the effective registry must match the wire owner — cost,
+    /// compaction window, `inputLimits` and set_model validation all
+    /// resolve here (`ModelsJson::effective_registry`).
+    pub fn set_model(&mut self, m: Model) {
+        self.by_key.insert(format!("{}/{}", m.provider, m.id), m);
     }
 }
 
@@ -247,6 +382,34 @@ mod tests {
             provs.contains(&"anthropic") && provs.contains(&"openai") && provs.contains(&"groq")
         );
         assert!(!r.models_of("anthropic").is_empty());
+    }
+
+    /// E5S7 bug round 1 (LOW 7): `set_model` REPLACES the entry under a
+    /// key (the gateway-collision rule of `ModelsJson::effective_registry`
+    /// — upstream `applyModelsJson`'s `models[existingIndex] = model`).
+    #[test]
+    fn set_model_replaces_an_existing_entry() {
+        let mut reg = ModelRegistry::bundled().merged_with(&[]);
+        let bundled_cw = reg.resolve("opencode", "beam-free").unwrap().context_window;
+        let mut repl = reg.resolve("opencode", "beam-free").unwrap().clone();
+        repl.context_window = Some(4242);
+        reg.set_model(repl);
+        assert_eq!(
+            reg.resolve("opencode", "beam-free").unwrap().context_window,
+            Some(4242)
+        );
+        // A fresh key inserts like any map insert.
+        let mut fresh = Model {
+            id: "brand-new".into(),
+            api: "openai-completions".into(),
+            provider: "opencode".into(),
+            ..Default::default()
+        };
+        fresh.context_window = Some(1);
+        reg.set_model(fresh);
+        assert!(reg.resolve("opencode", "brand-new").is_some());
+        // The bundled value is distinct (the replacement is observable).
+        assert_ne!(bundled_cw, Some(4242));
     }
 
     /// E5S11 (acceptance 3): the frozen snapshot carries the classifier and

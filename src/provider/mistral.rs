@@ -33,6 +33,9 @@ pub struct MistralDriver {
     compat: Compat,
     /// E5S13: the retry policy (settings `retry.*`).
     retry: super::RetryPolicy,
+    /// E5S7: the models.json header chain (resolved values); an explicit
+    /// `authorization` entry replaces the driver's default bearer.
+    extra_headers: std::collections::BTreeMap<String, String>,
 }
 
 impl MistralDriver {
@@ -46,7 +49,15 @@ impl MistralDriver {
             thinking: std::sync::Arc::new(std::sync::RwLock::new(None)),
             compat: Compat::default(),
             retry: super::RetryPolicy::default(),
+            extra_headers: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// E5S7: the models.json header chain (resolved values ride the
+    /// request; an explicit `authorization` entry replaces the bearer).
+    pub fn with_headers(mut self, headers: std::collections::BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
     }
 
     /// E5S2: attach the catalog thinking metadata + the current level.
@@ -271,10 +282,15 @@ impl MistralDriver {
         );
         let resp = super::send_with_retry_with(
             || {
-                self.client
-                    .post(&url)
-                    .bearer_auth(&self.api_key)
-                    .json(&body)
+                let req = self.client.post(&url).json(&body);
+                // E5S7: an explicit `authorization` header (authHeader)
+                // replaces the default bearer instead of duplicating it.
+                let req = if super::has_explicit_authorization(&self.extra_headers) {
+                    req
+                } else {
+                    req.bearer_auth(&self.api_key)
+                };
+                super::apply_extra_headers(req, &self.extra_headers)
             },
             &self.retry,
         )
