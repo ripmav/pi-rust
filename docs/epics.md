@@ -19,6 +19,7 @@ From M12 on, the plan lives in this file; M1–M11 history stays in
 - **M15 — Provider Plugin Platform (core-native API libraries)** → E4
 - **M16 — Upstream parity (backlog)** → E5
 - **M17 — Port upstream pi improvements into pi-rust** → E6
+- **M18 — p4 server architecture** → E7
 
 ---
 
@@ -163,6 +164,14 @@ Implementation tasks: [odd/tasks/m16-upstream-parity.md](odd/tasks/m16-upstream-
 **Lower priority / noted, not scheduled:** `markdown.showLinkUrls` (L-M — config key + markdown.rs gate + /settings entry), editor `@`-file completion (L-M — doesn't exist at all yet), transcript-render bench (only if a problem is measured), Windows shell-lookup caching (issue absent by design — pi-rust never spawns `where.exe`), the radius easter egg (cosmetic).
 
 **Sequencing:** E6S1/E6S4/E6S7 are small, self-contained (good first slices). E6S3 is mechanical but touches the catalog + docs. E6S2/E6S5/E6S6 are independent. E6S2 needs the adoption decision before work starts.
+
+---
+
+## Milestone 18 — p4 server architecture
+
+### Epic E7 — p4: port the server-based Pi architecture into pi-rust
+
+**Why:** `p4` is the new upstream app — it arrived after the pin `64a15f4` and replaces `p3`. It is a server-based architecture instead of pi-rust's current single-process CLI: a per-user **background server** (bootstrapped on Chord), a **supervisor** that auto-restarts it, **one worker per session**, command↔server talk over a **private Unix socket** (trust boundary = the OS user; no HTTP, no token), a **plugin** system, the **`p4` command**, and a **web page**. This epic tracks bringing that architecture to pi-rust. **Backlog only for now** — the story breakdown follows a scoping pass that decides how much of p4's surface pi-rust needs and what it already covers differently.
 
 ---
 
