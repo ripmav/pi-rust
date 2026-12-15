@@ -19,6 +19,8 @@ From M12 on, the plan lives in this file; M1–M11 history stays in
 - **M15 — Provider Plugin Platform (core-native API libraries)** → E4
 - **M16 — Upstream parity (backlog)** → E5
 - **M17 — Port upstream pi improvements into pi-rust** → E6
+- **M18 — p4 server architecture** → E7
+
 - **M19 — TUI menu/picker parity (backlog)** → E8
 
 ---
@@ -179,6 +181,14 @@ Implementation tasks: [odd/tasks/m16-upstream-parity.md](odd/tasks/m16-upstream-
 | **E8S2** Best-match preselect on prefix filter | Typing a prefix lands on the best-matching command instead of always the first row | Prefix filtering preselects the upstream best match (`editor.ts` `getBestAutocompleteMatchIndex` ~`:2200-2244`, applied in `applyAutocompleteSuggestions`); pi-rust currently resets `sel=0` on every input change (`src/tui/mod.rs` `refresh_slash` — kept deliberate in #263 as the filter-reset parity); the filter reset stays for non-matching input | open |
 
 Mouse-wheel parity for the slash menu is an unverified candidate (upstream `SelectList.handleMouse` moves the selection on wheel — `select-list.ts:112-119`; pi-rust's wheel scrolls the transcript) — a story is added here if confirmed.
+
+---
+
+## Milestone 18 — p4 server architecture
+
+### Epic E7 — p4: port the server-based Pi architecture into pi-rust
+
+**Why:** `p4` is the new upstream app — it arrived after the pin `64a15f4` and replaces `p3`. It is a server-based architecture instead of pi-rust's current single-process CLI: a per-user **background server** (bootstrapped on Chord), a **supervisor** that auto-restarts it, **one worker per session**, command↔server talk over a **private Unix socket** (trust boundary = the OS user; no HTTP, no token), a **plugin** system, the **`p4` command**, and a **web page**. This epic tracks bringing that architecture to pi-rust. **Backlog only for now** — the story breakdown follows a scoping pass that decides how much of p4's surface pi-rust needs and what it already covers differently.
 
 ---
 
