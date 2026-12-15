@@ -1,11 +1,13 @@
 # E5S7 models.json full field parity + endpoint breadth (WP16)
 
 Test files: `src/models_json.rs` (in-crate — the homes of the field unit
-tests and the per-family e2e), `tests/extension_bridge.rs` (the re-pinned
+tests and the per-family e2e; also ALL fix-round-2 tests), `tests/extension_bridge.rs` (the re-pinned
 E3S1 typed-rejection test), `src/registry.rs` + `src/model.rs` (the
 `cost.tiers` data surface — pinned from the `models_json` tests),
 `src/provider/compat.rs` + `src/provider/openai.rs` (the fix-round-1
-regressions — compat layering/merges, the by-level sampling seam)
+regressions — compat layering/merges, the by-level sampling seam),
+`src/provider/mod.rs` (fix-round-2: the documented catalog-path residual
+comment — no test there)
 Issue: E5S7 (`docs/epics.md` — models.json full field parity + endpoint
 breadth; branch `feat/e5s7-models-json`, PR pending)
 
@@ -80,3 +82,32 @@ Each finding verified against the pinned upstream first; all 8 confirmed
 Fix-round checks: `cargo test --workspace` green (1117 passed), `cargo fmt`
 clean, `cargo clippy --all-targets` — no new warnings vs the base
 (38 = 38; the `agent.rs:13` orphaned-doc-comment warning pre-exists).
+
+## Fix round 2 (WP16 bug re-review — 3 LOW + 1 scope observation)
+
+All 7 fix-round-1 fixes re-verified correct; the re-review returned 3 LOW
+bugs + 1 scope observation. All 4 confirmed against the code and fixed
+(the scope one as a quick/safe fix; its catalog-path sibling documented as
+a residual).
+
+| ID   | Finding                                                                                     | Fix                                                                                                                              | Regression test                                                                                       |
+| ---- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| R2-01 | LOW — gateway-collision duplicate ids: a gateway provider listing the same id twice → `effective_registry`'s `set_model` loop applied both (LAST won in the registry) while the wire (`owner()`/`model()`/`build_driver` — `find`: FIRST) ran the first — re-creating the LOW 7 misalignment | dedupe `gateway_entries` by provider/id keeping the FIRST occurrence (`BTreeSet` seen-filter), mirroring `owner()`'s `find` | `models_json::tests::e5s7_gateway_duplicate_id_resolves_to_first_occurrence` (both entries reach the merge; wire == registry == first) |
+| R2-02 | LOW — per-level sampling merge on a non-object override: `{"samplingParamsByThinkingLevel": {"low": null}}` wiped a base `{"low": {...}}` (`merge_objects`' replace arm); upstream's spread of a non-object contributes nothing — the base survives | `merge_sampling_params_by_level`: only object values merge (`.filter(\|v\| v.is_object())`); a non-object level with no base stays absent (wire-equivalent to upstream's `{}`) | `models_json::tests::e5s7_model_overrides_sampling_by_level_non_object_keeps_base` (null/number/string levels keep the base / stay absent; object levels still merge) |
+| R2-03 | LOW (test-only) — the MED-2 regression's X-Trace negative case was not hermetic: the sibling bedrock e2e test sets `AWS_ACCESS_KEY_ID`+`AWS_SECRET_ACCESS_KEY` in-process (parallel `cargo test`) → `build_driver` returns `Ok` → `unwrap_err()` panics (deterministic in an AWS-credentialed shell) | `remove_var` both vars before the X-Trace case (mirror the sibling's `remove_var` hermeticism); `e5s7_bedrock_without_env_credentials_is_typed` hardened the same way at its start | the two bedrock rejection tests, verified green WITH the AWS creds set in the shell env |
+| R2-04 | scope — `modelOverrides` wire-gap: `reasoning`/`thinkingLevelMap`/`maxTokens`/`samplingParams`/`samplingParamsByThinkingLevel` merged into the registry by `apply_model_override`, but `build_driver` read them from the RAW entry — an override for them was silently ignored on the wire (binding Scope 1: `modelOverrides` honored; same class as MED 3) | `build_driver` applies the provider's override for the model id to the entry (the SAME `apply_model_override` the registry uses — wire/registry merges cannot diverge) and reads the five fields from the result; `compat` still layers via `compat::resolve` (MED 3); unlisted models keep the registry's "unknown ids ignored" rule | `models_json::tests::e5s7_model_overrides_thinking_and_sampling_on_the_wire` (entry carries NO thinking/sampling data; the mock wire shows the override's `reasoning_effort` + by-level `temperature` merged over its `samplingParams` per key) |
+
+Residual (R2-04 sibling, documented — `src/provider/mod.rs`
+`build_provider_keyed` doc comment): the CATALOG path builds drivers from
+the BUNDLED registry (`ThinkingMeta::for_model`, no sampling data attached)
+and never consults the effective registry — a `modelOverrides` entry
+targeting a bundled-catalog model (an override-only provider, or a
+non-gateway shadowing provider whose id `owner()` declines) still does not
+ride the wire. Closing it needs the effective registry threaded through the
+catalog dispatch (E5S6/E5S13 driver machinery) — structural, flagged for
+the orchestrator, not forced.
+
+Fix-round checks: `cargo test --workspace` green (1120 passed, 2 ignored),
+`cargo fmt` clean, `cargo clippy --all-targets` — ZERO warnings mentioning
+the touched files (`src/models_json.rs`, `src/provider/mod.rs`; every
+warning in the full output pre-exists in other files).
