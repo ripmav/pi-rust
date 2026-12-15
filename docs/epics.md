@@ -18,7 +18,7 @@ From M12 on, the plan lives in this file; M1–M11 history stays in
 - **M14 — core-native model providers** → E3
 - **M15 — Provider Plugin Platform (core-native API libraries)** → E4
 - **M16 — Upstream parity (backlog)** → E5
-- **M17 — Upstream changes since pin 64a15f4** → E6
+- **M17 — Port upstream pi improvements into pi-rust** → E6
 
 ---
 
@@ -144,11 +144,11 @@ Implementation tasks: [odd/tasks/m16-upstream-parity.md](odd/tasks/m16-upstream-
 
 ---
 
-## Milestone 17 — Upstream changes since pin 64a15f4
+## Milestone 17 — Port upstream pi improvements into pi-rust
 
-### Epic E6 — Post-pin upstream porting (the most valuable changes since 64a15f4)
+### Epic E6 — Port the most valuable upstream pi improvements into pi-rust
 
-**Why:** the upstream pin is `64a15f4` (2026-11-16); upstream `earendil-works/pi` has moved on (1.10.0 + unreleased). The 2026-12-14 comparison ([parity/2026-12-14-upstream-earendil-pi.md](parity/2026-12-14-upstream-earendil-pi.md)) and a pi-rust cross-check identified which post-pin changes reach pi-rust. Several are **N/A by architecture** and stay unscheduled: no async OAuth refresh ⇒ no #11692 exit race and no `ModelRuntime.dispose()` target; frozen catalog ⇒ no dynamic-runtime surface; no mermaid renderer; no update check until E5S8; no MCP-OAuth callback server until E3S6. This epic ports the genuinely missing/partial, user-impacting ones — ranked by value, not audit area.
+**Why:** `pi-rust` is a Rust reimplementation of the upstream TypeScript project `earendil-works/pi`, kept in sync by periodically porting its changes over. The last sync point (the "pin") is upstream commit `64a15f4` (2026-11-16); upstream has since moved on (1.10.0 + unreleased). The 2026-12-14 comparison ([parity/2026-12-14-upstream-earendil-pi.md](parity/2026-12-14-upstream-earendil-pi.md)) and a pi-rust cross-check identified which post-pin changes reach pi-rust. Several are **N/A by architecture** and stay unscheduled: no async OAuth refresh ⇒ no #11692 exit race and no `ModelRuntime.dispose()` target; frozen catalog ⇒ no dynamic-runtime surface; no mermaid renderer; no update check until E5S8; no MCP-OAuth callback server until E3S6. This epic ports the genuinely missing/partial, user-impacting ones — ranked by value, not audit area.
 
 | Story | I want | Acceptance | Status |
 |---|---|---|---|
