@@ -373,21 +373,24 @@ impl Core {
     /// merged with the core-native models.json models + provider plugin
     /// models (cost, contextWindow, input modality, set_model validation).
     /// E5S7: the models.json `modelOverrides` layer applies on top
-    /// (upstream `applyModelOverride` — the topmost user-config layer).
+    /// (upstream `applyModelOverride` — the topmost user-config layer),
+    /// and gateway-provider ids take the models.json entry in place of a
+    /// colliding bundled one (`ModelsJson::effective_registry` — E5S7 bug
+    /// round 1 LOW 7, matching `owner()`'s E5S6 wire precedence).
     /// Lazily built on first use: without extras the shared bundled `Arc` is
     /// kept (no clone); the merged copy exists only when extras (or
     /// overrides) exist.
     pub fn registry(&self) -> &crate::registry::ModelRegistry {
         self.registry_slot
             .get_or_init(|| {
-                let mut extra = self.models_json.core_models();
-                extra.extend(self.plugins.all_models());
-                if extra.is_empty() && !self.models_json.has_model_overrides() {
+                let plugin_models = self.plugins.all_models();
+                if self.models_json.core_models().is_empty()
+                    && plugin_models.is_empty()
+                    && !self.models_json.has_model_overrides()
+                {
                     crate::registry::ModelRegistry::bundled_arc()
                 } else {
-                    let mut merged = crate::registry::ModelRegistry::bundled().merged_with(&extra);
-                    self.models_json.apply_model_overrides(&mut merged);
-                    Arc::new(merged)
+                    Arc::new(self.models_json.effective_registry(&plugin_models))
                 }
             })
             .as_ref()

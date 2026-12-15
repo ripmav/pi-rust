@@ -585,6 +585,39 @@ impl ModelsJson {
             }
         }
     }
+
+    /// E5S7: the effective registry — the bundled catalog + the core-native
+    /// models.json models + the provider-plugin models, with the merge
+    /// rules `Core::registry` documents:
+    /// - an extra never replaces a bundled entry (`merged_with`'s
+    ///   `or_insert` — the E2S1 limit), EXCEPT
+    /// - **gateway-provider ids** (E5S7 bug round 1, LOW 7): the models.json
+    ///   entry owns the wire (`owner()` gives it precedence over a colliding
+    ///   bundled id — E5S6), so it REPLACES the bundled entry here too
+    ///   (upstream `applyModelsJson`: `models[existingIndex] = model`).
+    ///   Without it, `inputLimits`/`cost.tiers`/`contextWindow` on a
+    ///   colliding gateway id (e.g. `opencode/beam-free`) silently resolved
+    ///   from the BUNDLED entry while the wire ran the models.json entry —
+    ///   contradicting the precedence the docs claim. The replacement
+    ///   applies to the models.json entries only (collected before the
+    ///   plugin models join the extras).
+    /// - the `modelOverrides` layer applies on top (upstream order:
+    ///   `applyModelsJson` upserts first, `applyModelOverride` after).
+    pub fn effective_registry(&self, plugin_models: &[crate::registry::Model]) -> ModelRegistry {
+        let mut extra = self.core_models();
+        let gateway_entries: Vec<crate::registry::Model> = extra
+            .iter()
+            .filter(|m| crate::provider::is_gateway_provider(&m.provider))
+            .cloned()
+            .collect();
+        extra.extend_from_slice(plugin_models);
+        let mut merged = ModelRegistry::bundled().merged_with(&extra);
+        for m in gateway_entries {
+            merged.set_model(m);
+        }
+        self.apply_model_overrides(&mut merged);
+        merged
+    }
 }
 
 /// Upstream `applyModelOverride` (provider-composer.ts): the per-field
@@ -1122,9 +1155,9 @@ pub fn resolve_template(value: &str) -> Result<String> {
                             // value is falsy → unset → the typed resolve
                             // error (an empty CI var must not ride an empty
                             // `Bearer `/header onto the wire).
-                            _ => bail!(
-                                "env var {name} is not set (an empty value counts as unset)"
-                            ),
+                            _ => {
+                                bail!("env var {name} is not set (an empty value counts as unset)")
+                            }
                         }
                         i = end + 1;
                     }
@@ -1572,6 +1605,82 @@ mod tests {
         assert_eq!(sbl["high"]["temperature"], serde_json::json!(0.9));
         // Unknown level keys are dropped (upstream's fixed level list).
         assert!(sbl.get("weird").is_none());
+    }
+
+    /// E5S7 bug round 1 (LOW 7) regression: a gateway-provider id colliding
+    /// with the bundled catalog — the models.json entry REPLACES the
+    /// bundled entry in the effective registry (matching `owner()`, which
+    /// gives the wire to the models.json entry — E5S6). Before the fix the
+    /// wire ran the models.json entry while cost/contextWindow/inputLimits
+    /// silently resolved from the BUNDLED one. Upstream `applyModelsJson`
+    /// replaces the colliding entry (`models[existingIndex] = model`); the
+    /// `modelOverrides` layer applies on top of the replacement (upstream
+    /// order).
+    #[test]
+    fn e5s7_gateway_collision_entry_replaces_bundled_in_effective_registry() {
+        // The collision is real (owner_rules pins it): the bundled catalog
+        // carries opencode/beam-free.
+        assert!(ModelRegistry::bundled()
+            .resolve("opencode", "beam-free")
+            .is_some());
+        let d = tmpdir();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{
+  "providers": {
+    "opencode": {
+      "baseUrl": "http://gw",
+      "api": "openai-completions",
+      "models": [{
+        "id": "beam-free",
+        "contextWindow": 12345,
+        "cost": {"input": 7},
+        "inputLimits": {"maxRequestBytes": 999}
+      }],
+      "modelOverrides": {
+        "beam-free": {"contextWindow": 54321}
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mj = load(&d).unwrap();
+        // The wire owner is the models.json entry (E5S6 — unchanged).
+        assert!(mj.owner("opencode", "beam-free").is_some());
+        let reg = mj.effective_registry(&[]);
+        let m = reg.resolve("opencode", "beam-free").unwrap();
+        // The models.json entry's metadata now applies (LOW 7) — the
+        // override's contextWindow won over the entry's (merge order).
+        assert_eq!(m.context_window, Some(54321));
+        assert_eq!(m.cost.input, 7.0);
+        assert_eq!(
+            m.input_limits.as_ref().and_then(|l| l.max_request_bytes),
+            Some(999)
+        );
+        // A non-colliding id on the gateway name is unaffected.
+        assert!(reg.resolve("opencode", "no-such-id").is_none());
+        // A NON-gateway builtin collision keeps the bundled entry (E2S1 —
+        // the owner() rule: not core-native, so not in the merge at all).
+        let d2 = tmpdir();
+        std::fs::write(
+            d2.join("models.json"),
+            r#"{
+  "providers": {
+    "openai": {
+      "baseUrl": "http://proxy",
+      "api": "openai-completions",
+      "models": [{"id": "gpt-4o", "contextWindow": 1}]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mj2 = load(&d2).unwrap();
+        assert!(mj2.owner("openai", "gpt-4o").is_none());
+        let reg2 = mj2.effective_registry(&[]);
+        let m2 = reg2.resolve("openai", "gpt-4o").unwrap();
+        assert_ne!(m2.context_window, Some(1), "bundled entry kept (E2S1)");
     }
 
     /// E5S7: `enforce_input_limits` — the request-size + image caps are

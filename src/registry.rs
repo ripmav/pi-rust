@@ -289,6 +289,18 @@ impl ModelRegistry {
         }
         ModelRegistry { by_key }
     }
+
+    /// E5S7 bug round 1 (LOW 7): replacement insert — the entry REPLACES
+    /// any entry under the same `provider/id` key (upstream
+    /// `applyModelsJson`: `models[existingIndex] = model`). Used for the
+    /// gateway-provider ids where `ModelsJson::owner` gives the wire to
+    /// the models.json entry (E5S6 precedence over a colliding bundled
+    /// id): the effective registry must match the wire owner — cost,
+    /// compaction window, `inputLimits` and set_model validation all
+    /// resolve here (`ModelsJson::effective_registry`).
+    pub fn set_model(&mut self, m: Model) {
+        self.by_key.insert(format!("{}/{}", m.provider, m.id), m);
+    }
 }
 
 #[cfg(test)]
@@ -370,6 +382,34 @@ mod tests {
             provs.contains(&"anthropic") && provs.contains(&"openai") && provs.contains(&"groq")
         );
         assert!(!r.models_of("anthropic").is_empty());
+    }
+
+    /// E5S7 bug round 1 (LOW 7): `set_model` REPLACES the entry under a
+    /// key (the gateway-collision rule of `ModelsJson::effective_registry`
+    /// — upstream `applyModelsJson`'s `models[existingIndex] = model`).
+    #[test]
+    fn set_model_replaces_an_existing_entry() {
+        let mut reg = ModelRegistry::bundled().merged_with(&[]);
+        let bundled_cw = reg.resolve("opencode", "beam-free").unwrap().context_window;
+        let mut repl = reg.resolve("opencode", "beam-free").unwrap().clone();
+        repl.context_window = Some(4242);
+        reg.set_model(repl);
+        assert_eq!(
+            reg.resolve("opencode", "beam-free").unwrap().context_window,
+            Some(4242)
+        );
+        // A fresh key inserts like any map insert.
+        let mut fresh = Model {
+            id: "brand-new".into(),
+            api: "openai-completions".into(),
+            provider: "opencode".into(),
+            ..Default::default()
+        };
+        fresh.context_window = Some(1);
+        reg.set_model(fresh);
+        assert!(reg.resolve("opencode", "brand-new").is_some());
+        // The bundled value is distinct (the replacement is observable).
+        assert_ne!(bundled_cw, Some(4242));
     }
 
     /// E5S11 (acceptance 3): the frozen snapshot carries the classifier and
