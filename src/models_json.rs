@@ -972,17 +972,41 @@ pub fn build_driver(
         .map(|v| v == "long")
         .unwrap_or(false);
     let compat = crate::provider::compat::resolve(&prov.id, model_id, agent_dir);
+    // E5S7 bug round 2 (scope): the `modelOverrides` layer rides the wire
+    // too. `apply_model_override` merges `reasoning`/`thinkingLevelMap`/
+    // `maxTokens`/`samplingParams`/`samplingParamsByThinkingLevel` into the
+    // effective registry, but this builder read them from the RAW entry —
+    // an override for them was silently ignored on the wire (the same
+    // class as MED 3's compat fix). The entry IS the registry's source for
+    // this model, so re-applying this provider's override for the id here
+    // mirrors the registry merge exactly (same function, same order); only
+    // the five thinking/sampling fields are consumed from the result (the
+    // other merged fields — name/cost/inputLimits/... — are registry-
+    // surface, and `compat` layers via `compat::resolve` above — MED 3).
+    // An unlisted model (entry None — unreachable behind `owner()` on the
+    // production paths) keeps the registry's "unknown ids are ignored"
+    // rule: no override applied.
+    let mut eff = entry.cloned().unwrap_or_default();
+    if entry.is_some() {
+        if let Some(ov) = prov
+            .model_overrides
+            .as_ref()
+            .and_then(|o| o.get(model_id))
+        {
+            apply_model_override(&mut eff, ov);
+        }
+    }
     // E5S13 fix: the models.json entry's thinking metadata rides the
     // driver too (a models.json model with `reasoning: true` +
     // `thinkingLevelMap` streams its thinking level — the entry was
     // previously dropped, a silent no-op).
     let meta = crate::provider::ThinkingMeta {
-        reasoning: entry.map(|m| m.reasoning).unwrap_or(false),
-        level_map: entry.and_then(|m| m.thinking_level_map.clone()),
-        max_tokens: entry.and_then(|m| m.max_tokens),
+        reasoning: eff.reasoning,
+        level_map: eff.thinking_level_map.clone(),
+        max_tokens: eff.max_tokens,
     };
-    let sampling_params = entry.and_then(|m| m.sampling_params.clone());
-    let sampling_by_level = entry.and_then(|m| m.sampling_params_by_thinking_level.clone());
+    let sampling_params = eff.sampling_params.clone();
+    let sampling_by_level = eff.sampling_params_by_thinking_level.clone();
     let model = model_id.to_string();
     Ok(match api {
         "openai-completions" => ProviderDriver::OpenAi(Arc::new(
@@ -2250,6 +2274,71 @@ mod tests {
         // The "high" level params won over the base samplingParams.
         assert_eq!(body["temperature"], serde_json::json!(0.9));
         assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
+    }
+
+    /// E5S7 bug round 2 (scope) regression: the `modelOverrides`
+    /// thinking/sampling fields ride the wire. `build_driver` used to read
+    /// `reasoning`/`thinkingLevelMap`/`maxTokens`/`samplingParams`/
+    /// `samplingParamsByThinkingLevel` from the raw models.json entry —
+    /// an override for them was merged into the effective registry but
+    /// silently ignored on the wire. The entry now rides the driver with
+    /// the provider's override applied (the same `apply_model_override`
+    /// the registry uses). Here the entry carries NO thinking/sampling
+    /// data at all — everything asserted below comes from the override.
+    /// (`maxTokens` rides the same path; the openai-completions wire does
+    /// not surface it — the anthropic thinking budget consumes it.)
+    #[tokio::test]
+    async fn e5s7_model_overrides_thinking_and_sampling_on_the_wire() {
+        let d = tmpdir();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let sse = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"ovr-ok\"}}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n";
+        let base =
+            crate::provider::mock::start_mock(crate::provider::mock::sse_response(sse), tx).await;
+        let prov = Provider {
+            id: "ovr".into(),
+            base_url: Some(base),
+            api: Some("openai-completions".into()),
+            api_key: Some("k".into()),
+            models: vec![Model {
+                id: "m1".into(),
+                api: "openai-completions".into(),
+                provider: "ovr".into(),
+                ..Default::default()
+            }],
+            model_overrides: Some(
+                [(
+                    "m1".to_string(),
+                    ModelOverride {
+                        reasoning: Some(true),
+                        thinking_level_map: Some(serde_json::json!({"high": "high"})),
+                        sampling_params: Some(serde_json::json!({"temperature": 0.5, "top_p": 0.8})),
+                        sampling_params_by_thinking_level: Some(
+                            serde_json::json!({"high": {"temperature": 0.9}}),
+                        ),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let drv = build_driver(&prov, "m1", &d, None, &wire()).unwrap();
+        drv.set_thinking_level(Some("high"));
+        drv.complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            Box::new(|_: crate::model::StreamDelta| {}),
+        )
+        .await
+        .expect("stream");
+        let rec = rx.recv().await.unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
+        // The override's reasoning + thinkingLevelMap ride (E5S13 surface).
+        assert_eq!(body["reasoning_effort"], serde_json::json!("high"), "{body}");
+        // The override's by-level params ride at the active level, merged
+        // per key over the override's samplingParams (top_p survives).
+        assert_eq!(body["temperature"], serde_json::json!(0.9), "{body}");
+        assert_eq!(body["top_p"], serde_json::json!(0.8), "{body}");
     }
 
     fn json_http_response(body: &str) -> String {

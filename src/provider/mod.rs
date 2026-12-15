@@ -671,6 +671,17 @@ where
 /// (auth.json → env) at every api-key seam; it is never written to
 /// auth.json. Providers without an api-key seam (amazon-bedrock's env
 /// credentials, plugin drivers) ignore the override.
+///
+/// E5S7 fix-round-2 RESIDUAL (documented, not fixed): this catalog path
+/// builds drivers from the BUNDLED catalog (`ThinkingMeta::for_model`, no
+/// sampling data attached) — it never consults the EFFECTIVE registry, so
+/// a `modelOverrides` entry targeting a bundled-catalog model (an
+/// override-only provider, or a non-gateway shadowing provider whose id
+/// `owner()` declines) merges into the registry but is still ignored on
+/// the WIRE (the models.json `build_driver` path DOES honor the override
+/// layer — E5S7 fix round 2). Closing this needs the effective registry
+/// threaded through the catalog dispatch (E5S6/E5S13 driver machinery) —
+/// structural, flagged for the orchestrator instead of forced.
 pub fn build_provider_keyed(
     name: &str,
     model: Option<&str>,
