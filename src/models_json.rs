@@ -2486,7 +2486,12 @@ mod tests {
     /// the missing var (no crash, no silent no-auth).
     #[test]
     fn e5s7_bedrock_without_env_credentials_is_typed() {
-        // The credentials are absent in the test env (never set here).
+        // Hermetic (E5S7 bug round 2, LOW 3): the AWS env creds are
+        // removed explicitly — a sibling bedrock e2e test sets them
+        // in-process and cargo runs tests in parallel, so the "absent
+        // credentials" precondition must be enforced, not assumed.
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
         let prov = Provider {
             id: "br".into(),
             base_url: Some("http://x".into()),
@@ -2569,7 +2574,14 @@ mod tests {
         assert!(e.contains("SigV4-owned"), "{e}");
         // A non-Authorization header chain still builds (no false positive)
         // — it fails on the (absent) AWS env credentials instead, proving
-        // the chain itself rode through.
+        // the chain itself rode through. Hermetic (E5S7 bug round 2,
+        // LOW 3): the AWS env creds are removed here — a sibling bedrock
+        // e2e test sets them in-process and cargo runs tests in parallel,
+        // so the "absent credentials" precondition must be enforced,
+        // not assumed (with them set, build_driver returns Ok and the
+        // unwrap_err below would panic).
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
         let e = build_driver(
             &mk([("X-Trace".to_string(), "t".to_string())].into()),
             "m1",
