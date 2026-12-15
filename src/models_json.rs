@@ -52,7 +52,7 @@ use crate::provider::{OpenAiDriver, ProviderDriver};
 use crate::registry::{Cost, InputLimits, Model, ModelRegistry, PromptCache};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -605,9 +605,19 @@ impl ModelsJson {
     ///   `applyModelsJson` upserts first, `applyModelOverride` after).
     pub fn effective_registry(&self, plugin_models: &[crate::registry::Model]) -> ModelRegistry {
         let mut extra = self.core_models();
+        // E5S7 bug round 2 (LOW): dedupe by provider/id keeping the FIRST
+        // occurrence. The wire side (`owner()`, `ModelsJson::model()`,
+        // `build_driver`'s entry lookup) all use `find` — first wins. A
+        // gateway provider whose `models` array lists a duplicate id would
+        // otherwise reach the `set_model` loop twice (array order: last
+        // wins in the registry) — re-creating exactly the wire/registry
+        // misalignment LOW 7 eliminated (no load-time duplicate validation
+        // exists; the trigger is a misconfig).
+        let mut seen = BTreeSet::new();
         let gateway_entries: Vec<crate::registry::Model> = extra
             .iter()
             .filter(|m| crate::provider::is_gateway_provider(&m.provider))
+            .filter(|m| seen.insert(format!("{}/{}", m.provider, m.id)))
             .cloned()
             .collect();
         extra.extend_from_slice(plugin_models);
@@ -1681,6 +1691,52 @@ mod tests {
         let reg2 = mj2.effective_registry(&[]);
         let m2 = reg2.resolve("openai", "gpt-4o").unwrap();
         assert_ne!(m2.context_window, Some(1), "bundled entry kept (E2S1)");
+    }
+
+    /// E5S7 bug round 2 (LOW) regression: a gateway provider whose `models`
+    /// array lists the SAME id twice — the effective registry must resolve
+    /// the FIRST occurrence, matching the wire (`owner()`/`model()`/
+    /// `build_driver` all use `find` — first wins). Before the fix the
+    /// `set_model` loop applied both entries in array order (last won in
+    /// the registry) while the wire ran the first — the wire/registry
+    /// misalignment LOW 7 eliminated, re-created for duplicate ids. No
+    /// load-time duplicate validation exists (the trigger is a misconfig).
+    #[test]
+    fn e5s7_gateway_duplicate_id_resolves_to_first_occurrence() {
+        let d = tmpdir();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{
+  "providers": {
+    "opencode": {
+      "baseUrl": "http://gw",
+      "api": "openai-completions",
+      "models": [
+        {"id": "beam-free", "contextWindow": 111, "cost": {"input": 1}},
+        {"id": "beam-free", "contextWindow": 222, "cost": {"input": 2}}
+      ]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mj = load(&d).unwrap();
+        // The input shape reaches the merge with BOTH entries ...
+        assert_eq!(
+            mj.core_models()
+                .iter()
+                .filter(|m| m.id == "beam-free")
+                .count(),
+            2
+        );
+        // ... and the wire side is the FIRST (find).
+        let wire_entry = mj.model("opencode", "beam-free").unwrap();
+        assert_eq!(wire_entry.context_window, Some(111));
+        // The effective registry agrees with the wire (first wins).
+        let reg = mj.effective_registry(&[]);
+        let m = reg.resolve("opencode", "beam-free").unwrap();
+        assert_eq!(m.context_window, Some(111));
+        assert_eq!(m.cost.input, 1.0);
     }
 
     /// E5S7: `enforce_input_limits` — the request-size + image caps are
