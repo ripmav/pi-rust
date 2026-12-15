@@ -785,6 +785,10 @@ fn merge_objects(
 /// over the base's SAME-LEVEL params (`merged[level] = {...base?.[level],
 /// ...params}`). Upstream iterates the fixed level list — an unknown level
 /// key in the override is dropped (parity); every base level survives.
+/// A NON-object override value for a level contributes nothing (the JS
+/// spread of a non-object is empty — E5S7 bug round 2 LOW): the base's
+/// same-level params survive, and a level with no base stays absent
+/// (wire-equivalent to upstream's `{}` — no params either way).
 fn merge_sampling_params_by_level(
     base: Option<&serde_json::Value>,
     over: &serde_json::Value,
@@ -803,7 +807,13 @@ fn merge_sampling_params_by_level(
         return over.clone();
     };
     for level in LEVELS {
-        if let Some(params) = om.get(*level) {
+        // E5S7 bug round 2 (LOW): only OBJECT values merge. The
+        // `merge_objects` replace arm (`_ => over.clone()`) used to
+        // REPLACE the level with a non-object override value
+        // (`{"low": null}` wiped a base `{"low": {...}}`), while
+        // upstream's spread of a non-object contributes nothing —
+        // the base survives.
+        if let Some(params) = om.get(*level).filter(|v| v.is_object()) {
             let merged_level = match outm.get(*level) {
                 Some(b) => merge_objects(Some(b), Some(params)),
                 _ => params.clone(),
@@ -1615,6 +1625,64 @@ mod tests {
         assert_eq!(sbl["high"]["temperature"], serde_json::json!(0.9));
         // Unknown level keys are dropped (upstream's fixed level list).
         assert!(sbl.get("weird").is_none());
+    }
+
+    /// E5S7 bug round 2 (LOW) regression: a NON-object value for a level in
+    /// the override's `samplingParamsByThinkingLevel` contributes nothing
+    /// (upstream spreads it — `merged[level] = {...base?.[level], ...null}`
+    /// — a non-object spread is empty): the base's same-level params
+    /// SURVIVE. Before the fix `merge_objects`' replace arm wiped them
+    /// (`{"low": null}` over `{"low": {...}}` → no params for that level;
+    /// upstream would send the base's). A non-object level with no base
+    /// stays absent (wire-equivalent to upstream's `{}` — no params either
+    /// way); object levels still merge/insert as before.
+    #[test]
+    fn e5s7_model_overrides_sampling_by_level_non_object_keeps_base() {
+        let d = tmpdir();
+        std::fs::write(
+            d.join("models.json"),
+            r#"{
+  "providers": {
+    "lvl3": {
+      "baseUrl": "http://x",
+      "api": "openai-completions",
+      "models": [{
+        "id": "m1",
+        "samplingParamsByThinkingLevel": {
+          "low": {"temperature": 0.1, "top_p": 0.8},
+          "off": {"temperature": 0.2}
+        }
+      }],
+      "modelOverrides": {
+        "m1": {
+          "samplingParamsByThinkingLevel": {
+            "low": null,
+            "high": 5,
+            "medium": "x",
+            "max": {"temperature": 0.7}
+          }
+        }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mj = load(&d).unwrap();
+        let mut registry = ModelRegistry::bundled().merged_with(&mj.core_models());
+        mj.apply_model_overrides(&mut registry);
+        let m = registry.resolve("lvl3", "m1").unwrap();
+        let sbl = m.sampling_params_by_thinking_level.as_ref().unwrap();
+        // The null-overridden level KEEPS the base's params.
+        assert_eq!(sbl["low"]["temperature"], serde_json::json!(0.1));
+        assert_eq!(sbl["low"]["top_p"], serde_json::json!(0.8));
+        // A base level the override does not touch survives.
+        assert_eq!(sbl["off"]["temperature"], serde_json::json!(0.2));
+        // Non-object levels with no base stay absent (upstream: `{}`).
+        assert!(sbl.get("high").is_none(), "{sbl}");
+        assert!(sbl.get("medium").is_none(), "{sbl}");
+        // Object levels still merge/insert as before.
+        assert_eq!(sbl["max"]["temperature"], serde_json::json!(0.7));
     }
 
     /// E5S7 bug round 1 (LOW 7) regression: a gateway-provider id colliding
