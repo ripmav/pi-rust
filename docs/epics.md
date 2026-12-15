@@ -18,6 +18,7 @@ From M12 on, the plan lives in this file; M1–M11 history stays in
 - **M14 — core-native model providers** → E3
 - **M15 — Provider Plugin Platform (core-native API libraries)** → E4
 - **M16 — Upstream parity (backlog)** → E5
+- **M17 — Upstream changes since pin 64a15f4** → E6
 - **M19 — TUI menu/picker parity (backlog)** → E8
 
 ---
@@ -143,6 +144,26 @@ Implementation tasks: [odd/tasks/m16-upstream-parity.md](odd/tasks/m16-upstream-
 | **E5S21** Settings parity beyond the effective fields (usability audit 2026-12-03 §P2-4; proposal 2.F) | `settings.json` fields that users already set in pi actually work (or are loudly rejected, not silently ignored) | `sessionDir` is consumed (session files land under it, CLI `--session-dir` parity); unknown keys produce a one-time diagnostic naming the key (instead of silent ignore); the next fields are chosen from upstream's most-used (compaction knobs, `retry`, shell) and wired; `docs/cli-reference.md`/README settings section updated (`defaultTools` stays with E5S4); **env-var checkbox (audit §P2-7):** the `PI_*` process markers (`AI_AGENT`, `PI_CODING_AGENT`) + bash-tool session env injection (`PI_SESSION_ID/FILE/PROVIDER/MODEL/REASONING_LEVEL`) | done (the E5S21 slice) — PR #225: `sessionDir` consumed (flat layout; `/resume` + `--list-sessions` aware; `--session-dir` flag = E5S12), unknown keys → one-time stderr diagnostic naming the key, `compaction` knobs wired (incl. `enabled: false`), `shellPath` wired to the bash tool, `hideThinkingBlock` wired to the TUI start state, `PI_CODING_AGENT`/`AI_AGENT` markers + bash-tool `PI_SESSION_*`/`PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` injection (parent values stripped, upstream bash.ts semantics); `retry.*` stays with E5S13, the remaining upstream fields stay out |
 
 ---
+
+## Milestone 17 — Upstream changes since pin 64a15f4
+
+### Epic E6 — Post-pin upstream porting (the most valuable changes since 64a15f4)
+
+**Why:** the upstream pin is `64a15f4` (2026-11-16); upstream `earendil-works/pi` has moved on (1.10.0 + unreleased). The 2026-12-14 comparison ([parity/2026-12-14-upstream-earendil-pi.md](parity/2026-12-14-upstream-earendil-pi.md)) and a pi-rust cross-check identified which post-pin changes reach pi-rust. Several are **N/A by architecture** and stay unscheduled: no async OAuth refresh ⇒ no #11692 exit race and no `ModelRuntime.dispose()` target; frozen catalog ⇒ no dynamic-runtime surface; no mermaid renderer; no update check until E5S8; no MCP-OAuth callback server until E3S6. This epic ports the genuinely missing/partial, user-impacting ones — ranked by value, not audit area.
+
+| Story | I want | Acceptance | Status |
+|---|---|---|---|
+| **E6S1** git/npm non-interactive hardening in bash/powershell (upstream #11264) | An agent run never hangs on a git/npm/ssh credential prompt | `bash()`/`powershell()` set `GIT_TERMINAL_PROMPT=0` + `GIT_SSH_COMMAND="ssh -oBatchMode=yes"` + the npm non-interactive env; a clone/pull/login that needs credentials fails with a typed hint instead of prompting via `/dev/tty`; regression test | open |
+| **E6S2** OSC 7577 program-resume — privilege-escalation prevention | A resumed terminal can't be handed more privilege than the original run | **Decision needed first: does pi-rust adopt program-resume at all?** If yes: `OSC7577_TOKEN` is stripped from every child env (sidecar, bash, ext peers); a resume command repeats the restriction flags (`--tools`/`--no-extensions`/`-e`/`--skill`/`--system-prompt`); reports are `SHA-256(body‖token)`-signed; e2e | open |
+| **E6S3** Catalog re-pin — GPT-6.3 Astra + post-pin catalog additions | The frozen catalog carries the current upstream models | Re-pin per [catalog/README.md](catalog/README.md) §Re-pin + bump the pin; `gpt-6.3-astra` present on `openai` + `openai-codex`; the reachable-provider count + docs updated; suite green | open |
+| **E6S4** File tools stop stripping a leading `@` (upstream Unicode-path fix) | A file literally named `@x` can be read/written/edited | `resolve_read_path` no longer strips a leading `@`; the golden test `write_at_prefix_stripped_input_path_echoed` is updated; a `@`-named file round-trips. (The U+3000 half is already effectively fine — pi-rust does no space-trimming.) | open |
+| **E6S5** project-trust prompt reports `kind=permission` (OSC 7501) | The trust prompt is a terminal-integrated permission event | `run_trust_prompt` emits OSC 7501 `kind=permission` around the pre-TUI picker; test | open |
+| **E6S6** llama.cpp thinking levels from the chat template | Local llama models honor their chat-template thinking levels | `src/provider/llama.rs` parses the chat-template thinking map (e.g. Qwen3.8 low/medium/xhigh); a llama model at level L sends the mapped wire params; test. (Optionally the `model-kind.ts` classifier/decision routing.) | open |
+| **E6S7** Windows: `powershell` sets `POWERSHELL_TELEMETRY_OPTOUT=1` | Faster + telemetry-free pwsh spawns on Windows | the `#[cfg(windows)]` powershell spawn sets `POWERSHELL_TELEMETRY_OPTOUT=1`; test | open |
+
+**Lower priority / noted, not scheduled:** `markdown.showLinkUrls` (L-M — config key + markdown.rs gate + /settings entry), editor `@`-file completion (L-M — doesn't exist at all yet), transcript-render bench (only if a problem is measured), Windows shell-lookup caching (issue absent by design — pi-rust never spawns `where.exe`), the radius easter egg (cosmetic).
+
+**Sequencing:** E6S1/E6S4/E6S7 are small, self-contained (good first slices). E6S3 is mechanical but touches the catalog + docs. E6S2/E6S5/E6S6 are independent. E6S2 needs the adoption decision before work starts.
 
 ## Milestone 19 — TUI menu/picker parity (backlog)
 
