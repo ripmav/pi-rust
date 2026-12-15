@@ -1252,6 +1252,27 @@ mod tests {
         d
     }
 
+    /// E5S7 fix round 3 (LOW, test-only): `std::env` is process-global and
+    /// `cargo test` runs the tests in parallel threads — the three bedrock
+    /// tests share `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (the e2e
+    /// test SETS them, the rejection tests require them ABSENT), so their
+    /// set_var/remove_var/build_driver regions race in both directions (the
+    /// e2e `set_var` landing in a rejection test's remove→build gap →
+    /// `unwrap_err()` panics; a rejection test's `remove_var` landing
+    /// between the e2e test's `set_var` and its build → the e2e build fails
+    /// on absent credentials). This mutex serializes those regions; each
+    /// test holds its guard to the end of its body, so the remove-at-start
+    /// hermeticism still covers a panic that leaked the vars.
+    static AWS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Lock [`AWS_ENV_LOCK`], recovering from a poisoned lock: the guarded
+    /// resource is the env-var state, not the lock — a sibling test that
+    /// panicked while holding it must not cascade a "poisoned lock" panic
+    /// into the other bedrock tests.
+    fn lock_aws_env() -> std::sync::MutexGuard<'static, ()> {
+        AWS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     const SOLHEIM: &str = r#"{
   // solheim case (JSONC, BOM-free here)
   "providers": {
@@ -2364,6 +2385,11 @@ mod tests {
         expect_text: &str,
         env: &[(&str, &str)],
     ) {
+        // E5S7 fix round 3 (LOW, test-only): only the bedrock family passes
+        // env vars (the AWS credential seam); the guard serializes the
+        // set_var/build/remove regions against the bedrock rejection
+        // tests' remove_var/build regions and drops at the end of the body.
+        let _env_guard = (!env.is_empty()).then(lock_aws_env);
         for (k, v) in env {
             std::env::set_var(k, v);
         }
@@ -2577,6 +2603,11 @@ mod tests {
     /// the missing var (no crash, no silent no-auth).
     #[test]
     fn e5s7_bedrock_without_env_credentials_is_typed() {
+        // E5S7 fix round 3 (LOW, test-only): hold the env lock for the
+        // whole body — every set_var/remove_var/build_driver region below
+        // (including the mid-test pair) must be serialized against the
+        // sibling bedrock e2e test, which sets the same vars in-process.
+        let _guard = lock_aws_env();
         // Hermetic (E5S7 bug round 2, LOW 3): the AWS env creds are
         // removed explicitly — a sibling bedrock e2e test sets them
         // in-process and cargo runs tests in parallel, so the "absent
@@ -2626,6 +2657,12 @@ mod tests {
     /// no env vars needed).
     #[test]
     fn e5s7_bedrock_explicit_authorization_header_is_typed() {
+        // E5S7 fix round 3 (LOW, test-only): hold the env lock for the
+        // whole body — the X-Trace case's remove→build region must be
+        // serialized against the sibling bedrock e2e test (the two
+        // Authorization-rejection cases bail before the env reads, but
+        // guard-to-end-of-body is the simplest invariant).
+        let _guard = lock_aws_env();
         let mk = |headers: std::collections::BTreeMap<String, String>| Provider {
             id: "br".into(),
             base_url: Some("http://x".into()),

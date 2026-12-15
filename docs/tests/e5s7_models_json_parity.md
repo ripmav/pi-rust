@@ -111,3 +111,15 @@ Fix-round checks: `cargo test --workspace` green (1120 passed, 2 ignored),
 `cargo fmt` clean, `cargo clippy --all-targets` — ZERO warnings mentioning
 the touched files (`src/models_json.rs`, `src/provider/mod.rs`; every
 warning in the full output pre-exists in other files).
+
+## Fix round 3 (WP16 final re-review — 1 LOW, test-only)
+
+All production fixes + the scope fix verified correct; the final re-review
+returned 1 LOW bug (test-only). Confirmed and fixed.
+
+| ID   | Finding                                                                                     | Fix                                                                                                                              | Regression test                                                                                       |
+| ---- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| R3-01 | LOW (test-only) — R2-03's hermetic fix left the three bedrock tests racing on the shared `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` vars under parallel `cargo test` (`std::env` is process-global), in BOTH directions: the e2e test's `set_var` landing in a rejection test's remove→build gap → `build_driver` `Ok` → `unwrap_err()` panics; a rejection test's `remove_var` landing between the e2e test's `set_var` and its build → the e2e build fails on absent credentials → panics | test-module-only serialization: a shared `static AWS_ENV_LOCK: std::sync::Mutex<()>` (poison-recovering `lock_aws_env` helper) held to the end of each test body — `e2e_family` locks when `env` is non-empty (only the bedrock family), both rejection tests lock at their start; the R2-03 remove-at-start hermeticism is kept (covers a panic that leaked the vars). No production code touched | the same three tests (`e5s7_e2e_bedrock_converse_stream_family`, `e5s7_bedrock_without_env_credentials_is_typed`, `e5s7_bedrock_explicit_authorization_header_is_typed`), run together with default `--test-threads` — no interleaving possible |
+
+Fix-round checks: `cargo test --workspace` green, `cargo fmt` clean,
+`cargo clippy --all-targets` — no new warnings.
