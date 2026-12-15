@@ -988,11 +988,7 @@ pub fn build_driver(
     // rule: no override applied.
     let mut eff = entry.cloned().unwrap_or_default();
     if entry.is_some() {
-        if let Some(ov) = prov
-            .model_overrides
-            .as_ref()
-            .and_then(|o| o.get(model_id))
-        {
+        if let Some(ov) = prov.model_overrides.as_ref().and_then(|o| o.get(model_id)) {
             apply_model_override(&mut eff, ov);
         }
     }
@@ -2311,7 +2307,9 @@ mod tests {
                     ModelOverride {
                         reasoning: Some(true),
                         thinking_level_map: Some(serde_json::json!({"high": "high"})),
-                        sampling_params: Some(serde_json::json!({"temperature": 0.5, "top_p": 0.8})),
+                        sampling_params: Some(
+                            serde_json::json!({"temperature": 0.5, "top_p": 0.8}),
+                        ),
                         sampling_params_by_thinking_level: Some(
                             serde_json::json!({"high": {"temperature": 0.9}}),
                         ),
@@ -2334,7 +2332,11 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_str(rec.split("---").nth(1).unwrap()).unwrap();
         // The override's reasoning + thinkingLevelMap ride (E5S13 surface).
-        assert_eq!(body["reasoning_effort"], serde_json::json!("high"), "{body}");
+        assert_eq!(
+            body["reasoning_effort"],
+            serde_json::json!("high"),
+            "{body}"
+        );
         // The override's by-level params ride at the active level, merged
         // per key over the override's samplingParams (top_p survives).
         assert_eq!(body["temperature"], serde_json::json!(0.9), "{body}");
