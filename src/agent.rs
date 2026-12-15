@@ -2310,6 +2310,13 @@ async fn model_call<'a>(
     // E5S7: the model's `inputLimits` (frozen catalog + models.json +
     // modelOverrides) — request-size + image caps, enforced at this single
     // seam every driver call passes through (typed errors, never a crash).
+    // E5S7 bug round 1 (LOW 8, accepted residual — documented): limits
+    // resolve from the EFFECTIVE registry only; extension-registered
+    // (sidecar) models are not in it and the bridge protocol carries no
+    // limit data, so caps never apply to them (plugin models ARE covered —
+    // `plugins.all_models()` rides the effective registry). Structural v0
+    // shape: enforcing sidecar-model caps needs the extension protocol to
+    // advertise limits first — flagged for the record, not a fix-round bug.
     if let Some(limits) = ctx
         .registry()
         .resolve(&p, &mid)
