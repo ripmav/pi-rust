@@ -16,6 +16,9 @@ pub mod commands;
 pub mod completion;
 pub mod dialog;
 pub mod keybindings;
+/// WP-263 (#263): the shared list visible-window helper (slash menu +
+/// picker) — upstream `SelectList.getVisibleRange`.
+pub mod list_window;
 pub mod markdown;
 pub mod pane;
 pub mod picker;
