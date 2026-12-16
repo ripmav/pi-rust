@@ -18,6 +18,7 @@ From M12 on, the plan lives in this file; M1–M11 history stays in
 - **M14 — core-native model providers** → E3
 - **M15 — Provider Plugin Platform (core-native API libraries)** → E4
 - **M16 — Upstream parity (backlog)** → E5
+- **M19 — TUI menu/picker parity (backlog)** → E8
 
 ---
 
@@ -140,6 +141,23 @@ Implementation tasks: [odd/tasks/m16-upstream-parity.md](odd/tasks/m16-upstream-
 | **E5S19** `ext new` from an installed release (usability audit 2026-12-03 §P2-2; proposal 2.D) | Rust extension authoring works without cloning the pi-rust repo | `pi-rust ext new <name>` from an installed release binary scaffolds a crate whose `pi-ext` dependency resolves without a checkout — the release tarball ships the `pi-ext/` sources (+ lock) next to the binary and the scaffold points at them; the scaffolded `cargo test` harness passes from the install prefix; `docs/ext-authoring.md` documents the release path (publishing `pi-ext` to crates.io is a distribution decision, not scope of this story) | done |
 | **E5S20** Status bar: token stats + context usage (usability audit 2026-12-03 §P2-3; proposal 2.E) | The daily "how full is my context?" signal in the TUI | The status bar (or an adjacent line) shows prompt/completion token totals and context-window usage (e.g. `ctx 38k/200k · 19%`) computed from the session (compaction-aware, upstream `footer.ts` semantics), updated per turn; fake-model runs show zeros; no new dependency | done — PR #224 (upstream footer stats parts: `↑/↓/R/W` nonzero-only + `CH%` + `$cost` + `ctx tokens/window · pct%`; compaction-aware projection + `estimateContextTokens` anchor; fake shows `ctx 0/0`; divergences: no git branch / color coding / post-compaction-unknown percent) |
 | **E5S21** Settings parity beyond the effective fields (usability audit 2026-12-03 §P2-4; proposal 2.F) | `settings.json` fields that users already set in pi actually work (or are loudly rejected, not silently ignored) | `sessionDir` is consumed (session files land under it, CLI `--session-dir` parity); unknown keys produce a one-time diagnostic naming the key (instead of silent ignore); the next fields are chosen from upstream's most-used (compaction knobs, `retry`, shell) and wired; `docs/cli-reference.md`/README settings section updated (`defaultTools` stays with E5S4); **env-var checkbox (audit §P2-7):** the `PI_*` process markers (`AI_AGENT`, `PI_CODING_AGENT`) + bash-tool session env injection (`PI_SESSION_ID/FILE/PROVIDER/MODEL/REASONING_LEVEL`) | done (the E5S21 slice) — PR #225: `sessionDir` consumed (flat layout; `/resume` + `--list-sessions` aware; `--session-dir` flag = E5S12), unknown keys → one-time stderr diagnostic naming the key, `compaction` knobs wired (incl. `enabled: false`), `shellPath` wired to the bash tool, `hideThinkingBlock` wired to the TUI start state, `PI_CODING_AGENT`/`AI_AGENT` markers + bash-tool `PI_SESSION_*`/`PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` injection (parent values stripped, upstream bash.ts semantics); `retry.*` stays with E5S13, the remaining upstream fields stay out |
+
+---
+
+## Milestone 19 — TUI menu/picker parity (backlog)
+
+> **Numbering note:** M17/M18 and E6/E7 are introduced by the open PR #261 — this milestone and epic skip those numbers to avoid collision.
+
+### Epic E8 — TUI menu/picker parity gaps
+
+**Why:** the slash-menu scroll/wrap fix (Issue #263, branch `fix/tui-slash-menu-scroll`) ported the upstream `SelectList` viewport semantics (centred + clamped visible window, pageUp/pageDown) into the slash menu and the shared `Picker`. The audit behind that fix found further user-impacting gaps in the same components — deliberately NOT fixed there, tracked here.
+
+| Story | I want | Acceptance | Status |
+|---|---|---|---|
+| **E8S1** Position indicator when the window is clipped | I see where I am in a longer list while the menu/picker window follows my selection | The slash menu + `Picker` render the upstream position line `  (n/total)` whenever the visible window does not cover the whole list (upstream `select-list.ts:100-106`); it stays hidden when the list fits the window; render + unit test per component | open |
+| **E8S2** Best-match preselect on prefix filter | Typing a prefix lands on the best-matching command instead of always the first row | Prefix filtering preselects the upstream best match (`editor.ts` `getBestAutocompleteMatchIndex` ~`:2200-2244`, applied in `applyAutocompleteSuggestions`); pi-rust currently resets `sel=0` on every input change (`src/tui/mod.rs` `refresh_slash` — kept deliberate in #263 as the filter-reset parity); the filter reset stays for non-matching input | open |
+
+Mouse-wheel parity for the slash menu is an unverified candidate (upstream `SelectList.handleMouse` moves the selection on wheel — `select-list.ts:112-119`; pi-rust's wheel scrolls the transcript) — a story is added here if confirmed.
 
 ---
 
