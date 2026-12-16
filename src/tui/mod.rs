@@ -32,6 +32,12 @@ use crossterm::event::{
 };
 use std::cell::Cell;
 
+/// WP-263 (#263): the slash menu's visible height — pi-rust's
+/// intentional choice (upstream's `autocompleteMaxVisible` default is 5).
+/// One place for all three spots: the render window, `layout_dims` and
+/// `render_to`.
+const SLASH_MENU_ROWS: usize = 8;
+
 /// WP-609: which picker is open (routes the selection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PickerKind {
@@ -1500,6 +1506,22 @@ impl TuiApp {
                     }
                     return None;
                 }
+                // WP-263 (#263): pageUp/pageDown — a clamped one-page jump
+                // (NO wrap), page size = the visible rows (upstream
+                // `getSelectPageIndex`, keybindings.ts:327-339; the same
+                // semantics as the Picker's page handling).
+                if kb.matches(&k, "tui.select.pageUp") {
+                    if let Some((_, sel)) = &mut self.slash {
+                        *sel = sel.saturating_sub(SLASH_MENU_ROWS);
+                    }
+                    return None;
+                }
+                if kb.matches(&k, "tui.select.pageDown") {
+                    if let Some((items, sel)) = &mut self.slash {
+                        *sel = (*sel + SLASH_MENU_ROWS).min(items.len() - 1);
+                    }
+                    return None;
+                }
                 if kb.matches(&k, "tui.select.confirm") {
                     if let Some((items, sel)) = &self.slash {
                         let name = items.get(*sel).map(|c| c.name.clone());
@@ -1963,11 +1985,12 @@ impl TuiApp {
         // while an `editor` dialog runs in the pane).
         let input_rows = self.input.matches('\n').count() + 1;
         let editor_chrome = if self.editor_session.is_some() { 2 } else { 0 };
-        // WP-608: the slash menu (up to 8 rows) grows the input pane.
+        // WP-608: the slash menu (up to `SLASH_MENU_ROWS` rows) grows the
+        // input pane.
         let menu_rows = self
             .slash
             .as_ref()
-            .map(|(items, _)| items.len().min(8))
+            .map(|(items, _)| items.len().min(SLASH_MENU_ROWS))
             .unwrap_or(0);
         let input_h =
             (input_rows + editor_chrome + menu_rows).min(h.saturating_sub(status_h).max(1));
@@ -2166,7 +2189,7 @@ impl TuiApp {
         let menu_rows = self
             .slash
             .as_ref()
-            .map(|(items, _)| items.len().min(8))
+            .map(|(items, _)| items.len().min(SLASH_MENU_ROWS))
             .unwrap_or(0);
 
         let chunks = Layout::default()
@@ -2247,8 +2270,12 @@ impl TuiApp {
                 pane.push(Line::from(Span::styled(es.title.clone(), accent_bold)));
             }
             // WP-608: the slash menu (selected row in the accent role).
+            // WP-263 (#263): the window follows the selection (centred +
+            // clamped — upstream `SelectList.getVisibleRange`), height
+            // `SLASH_MENU_ROWS`; the selection is always inside it.
             if let Some((items, sel)) = &self.slash {
-                for (i, c) in items.iter().take(8).enumerate() {
+                let (start, end) = list_window::visible_range(*sel, items.len(), SLASH_MENU_ROWS);
+                for (i, c) in items.iter().enumerate().take(end).skip(start) {
                     let row = format!(
                         " /{} {}  {}",
                         c.name,
@@ -2848,6 +2875,144 @@ mod tests {
         )));
         assert!(app.slash.is_none());
         assert_eq!(app.input, "/se");
+    }
+
+    /// WP-263 (#263): the rendered row carrying `needle` — the fg of its
+    /// first non-blank cell (menu rows are single-styled spans; the
+    /// selection renders in the accent role, the rest muted).
+    fn slash_row_fg(app: &TuiApp, needle: &str) -> Option<ratatui::style::Color> {
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, app.size.0, app.size.1));
+        app.render_to(&mut buf, Rect::new(0, 0, app.size.0, app.size.1));
+        let w = app.size.0 as usize;
+        for row in buf.content.chunks(w) {
+            let text: String = row.iter().map(|c| c.symbol().to_string()).collect();
+            if !text.contains(needle) {
+                continue;
+            }
+            return row.iter().find(|c| c.symbol() != " ").map(|c| c.fg);
+        }
+        None
+    }
+
+    fn key_event(code: crossterm::event::KeyCode) -> TermEvent {
+        TermEvent::Key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::NONE,
+        ))
+    }
+
+    /// WP-263 (#263): the slash menu window follows the selection — 8×Down
+    /// (entry 8, `bug`: the first entry past the old fixed `take(8)`
+    /// window of indices 0–7) scrolls it into view and highlights it;
+    /// Enter then completes the *visible* selection (the
+    /// invisible-completion hazard is gone). NB: the issue text says
+    /// "9×Down → index 8", but from sel=0 nine Downs land on index 9 —
+    /// the code is the reference (noted in the WP-263 report).
+    #[test]
+    fn wp263_slash_menu_window_follows_selection() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        type_str(&mut app, "/");
+        let items = app.slash.as_ref().expect("menu open on /").0.clone();
+        assert_eq!(
+            items.len(),
+            26,
+            "the built-in set is the menu (no templates/extensions)"
+        );
+        for _ in 0..8 {
+            app.handle_key(key_event(crossterm::event::KeyCode::Down));
+        }
+        assert_eq!(app.slash.as_ref().unwrap().1, 8, "8×Down lands on entry 8");
+        let rendered = app.render_string();
+        assert!(
+            rendered.contains("/bug "),
+            "entry 8 is rendered (the window scrolled): {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("/settings"),
+            "entry 0 scrolled out of the window: {rendered:?}"
+        );
+        // The highlight: the selection row carries the accent fg, the
+        // neighbouring visible row stays muted.
+        assert_eq!(
+            slash_row_fg(&app, "/bug "),
+            Some(app.theme.color("accent")),
+            "selection highlighted"
+        );
+        assert_eq!(
+            slash_row_fg(&app, "/copy "),
+            Some(app.theme.color("muted")),
+            "neighbour row muted"
+        );
+        // Enter-hazard regression: Enter completes the visible selection.
+        app.handle_key(enter());
+        assert_eq!(app.input, "/bug ", "Enter completes the visible selection");
+        assert!(app.slash.is_none(), "menu closed after completion");
+    }
+
+    /// WP-263 (#263): Up on entry 0 wraps to the last entry — and the
+    /// wrap is now *visible* (the window pins at the list end, the last
+    /// row highlighted; before the fix the highlight vanished).
+    #[test]
+    fn wp263_slash_menu_up_wraps_visibly() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        type_str(&mut app, "/");
+        app.handle_key(key_event(crossterm::event::KeyCode::Up));
+        assert_eq!(
+            app.slash.as_ref().unwrap().1,
+            25,
+            "Up on entry 0 wraps to the last entry"
+        );
+        let rendered = app.render_string();
+        assert!(
+            rendered.contains("/mcp "),
+            "the last entry is visible: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("/settings"),
+            "the first entries scrolled out: {rendered:?}"
+        );
+        assert_eq!(
+            slash_row_fg(&app, "/mcp "),
+            Some(app.theme.color("accent")),
+            "the wrapped selection is highlighted"
+        );
+    }
+
+    /// WP-263 (#263): pageUp/pageDown move by one visible page (8),
+    /// clamped at both ends — no wrap (upstream `getSelectPageIndex`).
+    #[test]
+    fn wp263_slash_menu_page_keys_jump_and_clamp() {
+        let mut app = TuiApp::new("m", "cwd", "s");
+        type_str(&mut app, "/");
+        macro_rules! sel {
+            () => {
+                app.slash.as_ref().unwrap().1
+            };
+        }
+        app.handle_key(key_event(crossterm::event::KeyCode::PageDown));
+        assert_eq!(sel!(), 8, "page size = the visible rows");
+        app.handle_key(key_event(crossterm::event::KeyCode::PageDown));
+        assert_eq!(sel!(), 16);
+        app.handle_key(key_event(crossterm::event::KeyCode::PageDown));
+        assert_eq!(sel!(), 24);
+        app.handle_key(key_event(crossterm::event::KeyCode::PageDown));
+        assert_eq!(sel!(), 25, "page down clamps at the end (no wrap)");
+        app.handle_key(key_event(crossterm::event::KeyCode::PageUp));
+        assert_eq!(sel!(), 17);
+        app.handle_key(key_event(crossterm::event::KeyCode::PageUp));
+        assert_eq!(sel!(), 9);
+        app.handle_key(key_event(crossterm::event::KeyCode::PageUp));
+        assert_eq!(sel!(), 1);
+        app.handle_key(key_event(crossterm::event::KeyCode::PageUp));
+        assert_eq!(sel!(), 0, "page up clamps at the start (no wrap)");
+        // The window followed the jumps back to the list start.
+        let rendered = app.render_string();
+        assert!(rendered.contains("/settings"), "{rendered:?}");
+        assert_eq!(
+            slash_row_fg(&app, "/settings"),
+            Some(app.theme.color("accent")),
+            "sel 0 highlighted after the page-up run"
+        );
     }
 
     /// The upstream submit flow: the first Enter completes the open menu,
