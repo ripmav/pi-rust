@@ -14,7 +14,21 @@ defaults:
 on:
   push:
     branches: [main]
+    # Docs-only changesets touch no code — skip the whole pipeline for them
+    # (user rule 2026-12-16: docs commits must not run the tests). Mixed
+    # changes (docs + code) run everything exactly as before. The README
+    # smoke stays covered: fresh-clone runs on every code PR against the
+    # merged tree, so a docs-merged README breakage is caught by the next
+    # code PR.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '*.md'
 
 env:
   UPSTREAM_SHA: "64a15f4bee63d761d5398bf4126ea63abef0dc98"
