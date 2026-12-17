@@ -68,7 +68,10 @@
 //! supervisor POLLS the E7S1 channel itself — a `ping` exchange against
 //! the data dir's `server.sock` ([`crate::server::exchange`]). A `ping`
 //! answer = the child SERVED (its store open, its channel bound — p4's
-//! "listening"). A child that DIES before serving: on the FIRST start
+//! "listening"), and the supervisor says so (`the server serves (pid
+//! N)` — the line the e2e gates its crash kill on, so the kill can
+//! never land inside the probe window and read as a first-start death).
+//! A child that DIES before serving: on the FIRST start
 //! the supervisor REFUSES and ends with the child's exit code (p4: "the
 //! supervisor ends with its exit code instead of trying again for
 //! ever" — a busy port, a held lock, a broken data dir); on a RESTART
@@ -100,7 +103,9 @@
 //! **Logging (lean deviation):** p4 writes the server log + supervisor
 //! lines to `logs/server.log` in the state dir and keeps a `start.json`
 //! failure record; the lean equivalent prints supervisor lines to stderr
-//! (the spawner captures them) and lets `serve`'s own corelog stand.
+//! (the spawner captures them — the lifecycle lines: `the server starts
+//! (pid N)`, `the server serves (pid N)`, the restart/refusal reasons)
+//! and lets `serve`'s own corelog stand.
 //! The log-file layout + the start-failure state file are follow-ups
 //! (E7S5/E7S6) — the refusal still names its reason (stderr + the exit
 //! code).
@@ -242,7 +247,7 @@ fn retry_wait(tries: usize) -> Duration {
 /// How one `serve` start ended (p4's `Ended`, lean): the exit code (1
 /// for a signal death — p4's `exit ?? 1`), whether the child SERVED
 /// (answered a `ping` on the channel), and how long it ran.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Ended {
     /// The child's exit code (1 when it died on a signal).
     pub code: i32,
@@ -250,6 +255,10 @@ pub struct Ended {
     pub served: bool,
     /// How long the child ran (the settled-run test).
     pub ran: Duration,
+    /// The p4 `exit N` / `signal S` wording for the log line (a signal
+    /// death reports its name, not a code — the lean parity of p4's
+    /// `ended.signal === null ? ... : ...`).
+    pub how: String,
 }
 
 /// What follows a start (p4's `Next`, lean): end the supervision, start
@@ -289,7 +298,7 @@ impl Starts {
     /// `ran` (the p4 `Starts.next` order: the RESTART_EXIT ask FIRST,
     /// then the clean stop / first-start refusal, then the crash
     /// backoff, then the failed-restart retries).
-    pub fn next(&mut self, ended: Ended) -> Action {
+    pub fn next(&mut self, ended: &Ended) -> Action {
         if ended.served {
             self.served = true;
             self.failed = 0;
@@ -332,13 +341,35 @@ impl Starts {
         Action::Wait(
             wait,
             format!(
-                "the server died before it served (exit {}); starting it again in {} s ({} of {})",
-                ended.code,
+                "the server died before it served ({}); starting it again in {} s ({} of {})",
+                ended.how,
                 wait.as_secs(),
                 self.failed,
                 FAILED_START_TRIES
             ),
         )
+    }
+}
+
+/// The p4 `exit N` / `signal S` wording for one start's end (the log
+/// line's tail — a signal death names the signal, not a code).
+fn ended_how(status: &ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exit {code}"),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                match status.signal() {
+                    Some(sig) => format!("signal {sig}"),
+                    None => "exit unknown".to_string(),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                "signal".to_string()
+            }
+        }
     }
 }
 
@@ -619,18 +650,25 @@ fn run_supervision(parsed: SuperviseArgs, state: Arc<SupervisorState>) -> Result
         // the channel (the lean "listening" — no child-side protocol,
         // `serve` unmodified).
         match start_check(&data_dir, &mut child, &state) {
-            StartCheck::Served => {}
+            StartCheck::Served => {
+                // The served confirmation (the e2e's deterministic gate
+                // before it kills the child — the start-check's own
+                // proof, p4's "listening" line's lean twin).
+                say(&format!("the server serves (pid {})", child.id()));
+            }
             StartCheck::Died(status) => {
                 let ended = Ended {
                     code: status.code().unwrap_or(1),
                     served: false,
                     ran: started.elapsed(),
+                    how: ended_how(&status),
                 };
-                match starts.next(ended) {
+                match starts.next(&ended) {
                     Action::End(code) => {
                         if code != 0 {
                             say(&format!(
-                                "the server did not come up (exit {code}) — refusing to start a build that will not start"
+                                "the server did not come up ({}) — refusing to start a build that will not start",
+                                ended.how
                             ));
                         }
                         return Ok(code);
@@ -683,8 +721,9 @@ fn run_supervision(parsed: SuperviseArgs, state: Arc<SupervisorState>) -> Result
             code: status.code().unwrap_or(1),
             served: true,
             ran: started.elapsed(),
+            how: ended_how(&status),
         };
-        match starts.next(ended) {
+        match starts.next(&ended) {
             Action::End(code) => return Ok(code),
             Action::RestartNow => {
                 say("the server asked to restart (RESTART_EXIT) — starting it again at once");
@@ -766,11 +805,11 @@ fn start_check(data_dir: &Path, child: &mut Child, state: &SupervisorState) -> S
             Err(e) => return StartCheck::Failed(anyhow::anyhow!(e)),
         }
         match exchange(&path, &request, PROBE_TIMEOUT) {
-            Ok(Exchange::Answered(response)) if response.success => return StartCheck::Served,
             // NobodyHeld (not bound yet / stale), TimedOut (a silent
             // holder — exotic), an error (a transient connect failure):
             // none of these is "served" — keep polling until the
             // deadline or the child's death.
+            Ok(Exchange::Answered(response)) if response.success => return StartCheck::Served,
             _ => {}
         }
         if Instant::now() >= deadline {
@@ -869,6 +908,17 @@ async fn wait_for_shutdown_signal(state: Arc<SupervisorState>) {
 mod tests {
     use super::*;
 
+    /// A test `Ended` (the log wording is the production path's job —
+    /// the decision tests assert the code/wait, not the message).
+    fn ended_of(code: i32, served: bool, ran: Duration) -> Ended {
+        Ended {
+            code,
+            served,
+            ran,
+            how: format!("exit {code}"),
+        }
+    }
+
     /// The story's schedule: 1, 2, 4, 8, 16 s — then the cap holds.
     #[test]
     fn the_backoff_schedule_is_1_2_4_8_16_and_caps() {
@@ -885,40 +935,24 @@ mod tests {
     fn restart_exit_restarts_at_once_and_resets_the_schedule() {
         let mut starts = Starts::new();
         // A served start that crashes: the backoff moves on (1 s).
-        let crash = Ended {
-            code: 1,
-            served: true,
-            ran: Duration::from_secs(2),
-        };
-        assert!(matches!(starts.next(crash), Action::Wait(..)));
+        let crash = ended_of(1, true, Duration::from_secs(2));
+        assert!(matches!(starts.next(&crash), Action::Wait(..)));
         // RESTART_EXIT (75 — p4 `files.ts:515`): started again AT ONCE,
         // and the schedule resets (the NEXT crash waits 1 s again, not
         // 2 s).
-        let ask = Ended {
-            code: RESTART_EXIT,
-            served: true,
-            ran: Duration::from_secs(3),
-        };
-        assert_eq!(starts.next(ask), Action::RestartNow);
-        let crash2 = Ended {
-            code: 1,
-            served: true,
-            ran: Duration::from_secs(2),
-        };
+        let ask = ended_of(RESTART_EXIT, true, Duration::from_secs(3));
+        assert_eq!(starts.next(&ask), Action::RestartNow);
+        let crash2 = ended_of(1, true, Duration::from_secs(2));
         assert_eq!(
-            wait_of(&mut starts, crash2),
+            wait_of(&mut starts, &crash2),
             Duration::from_secs(1),
             "the schedule reset"
         );
         // RESTART_EXIT wins even before a start served (p4 checks it
         // first).
         let mut fresh = Starts::new();
-        let early = Ended {
-            code: RESTART_EXIT,
-            served: false,
-            ran: Duration::from_secs(0),
-        };
-        assert_eq!(fresh.next(early), Action::RestartNow);
+        let early = ended_of(RESTART_EXIT, false, Duration::from_secs(0));
+        assert_eq!(fresh.next(&early), Action::RestartNow);
     }
 
     /// The start-check refusal: a FIRST start that dies before serving
@@ -927,29 +961,17 @@ mod tests {
     #[test]
     fn a_first_start_that_dies_before_serving_is_refused() {
         let mut starts = Starts::new();
-        let died = Ended {
-            code: 1,
-            served: false,
-            ran: Duration::from_millis(50),
-        };
-        assert_eq!(starts.next(died), Action::End(1));
+        let died = ended_of(1, false, Duration::from_millis(50));
+        assert_eq!(starts.next(&died), Action::End(1));
         // A clean exit before serving also ends (exit 0 — a stop).
         let mut starts2 = Starts::new();
-        let clean = Ended {
-            code: 0,
-            served: false,
-            ran: Duration::from_secs(1),
-        };
-        assert_eq!(starts2.next(clean), Action::End(0));
+        let clean = ended_of(0, false, Duration::from_secs(1));
+        assert_eq!(starts2.next(&clean), Action::End(0));
         // And a served start exiting 0 is a clean stop (the p4 "exit 0
         // is a stop").
         let mut starts3 = Starts::new();
-        let stopped = Ended {
-            code: 0,
-            served: true,
-            ran: Duration::from_secs(10),
-        };
-        assert_eq!(starts3.next(stopped), Action::End(0));
+        let stopped = ended_of(0, true, Duration::from_secs(10));
+        assert_eq!(starts3.next(&stopped), Action::End(0));
     }
 
     /// The failed-restart retries (p4's `TRIES` = 5): 1, 2, 4, 8, 16 s
@@ -965,20 +987,12 @@ mod tests {
         let mut starts = Starts::new();
         // One start served (a crash — code 0 + served would end clean);
         // the refusal path no longer applies to later starts.
-        starts.next(Ended {
-            code: 1,
-            served: true,
-            ran: Duration::from_secs(1),
-        });
+        starts.next(&ended_of(1, true, Duration::from_secs(1)));
         // Now restarts that die before serving retry on the TRIES
         // schedule.
-        let died = || Ended {
-            code: 1,
-            served: false,
-            ran: Duration::from_millis(30),
-        };
+        let died = || ended_of(1, false, Duration::from_millis(30));
         for tries in 1..=FAILED_START_TRIES {
-            match starts.next(died()) {
+            match starts.next(&died()) {
                 Action::Wait(wait, why) => {
                     assert_eq!(wait, retry_wait(tries), "try {tries}");
                     assert!(
@@ -990,17 +1004,13 @@ mod tests {
             }
         }
         // The 6th failure gives up (with the child's code).
-        assert_eq!(starts.next(died()), Action::End(1));
+        assert_eq!(starts.next(&died()), Action::End(1));
         // A start that serves clears the failed count (a later failed
         // restart starts over at try 1 — not continuing at try 2).
         let mut starts2 = Starts::new();
-        starts2.next(Ended {
-            code: 1,
-            served: true,
-            ran: Duration::from_secs(1),
-        });
+        starts2.next(&ended_of(1, true, Duration::from_secs(1)));
         assert!(matches!(
-            starts2.next(died()),
+            starts2.next(&died()),
             Action::Wait(w, _) if w == Duration::from_secs(1)
         ));
     }
@@ -1011,25 +1021,13 @@ mod tests {
     #[test]
     fn the_settled_run_resets_the_crash_backoff() {
         let mut starts = Starts::new();
-        let short = Ended {
-            code: 1,
-            served: true,
-            ran: Duration::from_secs(5),
-        };
-        assert_eq!(wait_of(&mut starts, short), Duration::from_secs(1));
-        let short2 = Ended {
-            code: 1,
-            served: true,
-            ran: Duration::from_secs(5),
-        };
-        assert_eq!(wait_of(&mut starts, short2), Duration::from_secs(2));
+        let short = ended_of(1, true, Duration::from_secs(5));
+        assert_eq!(wait_of(&mut starts, &short), Duration::from_secs(1));
+        let short2 = ended_of(1, true, Duration::from_secs(5));
+        assert_eq!(wait_of(&mut starts, &short2), Duration::from_secs(2));
         // A settled run: the schedule resets to 1 s.
-        let settled = Ended {
-            code: 1,
-            served: true,
-            ran: SETTLED_RUN,
-        };
-        assert_eq!(wait_of(&mut starts, settled), Duration::from_secs(1));
+        let settled = ended_of(1, true, SETTLED_RUN);
+        assert_eq!(wait_of(&mut starts, &settled), Duration::from_secs(1));
     }
 
     /// `RESTART_EXIT` = 75 — the p4 value (`files.ts:515`); the story
@@ -1125,7 +1123,7 @@ mod tests {
     // The test helpers (the Wait arms carry a log line the tests do not
     // assert on — the wait duration is the contract).
 
-    fn wait_of(starts: &mut Starts, ended: Ended) -> Duration {
+    fn wait_of(starts: &mut Starts, ended: &Ended) -> Duration {
         match starts.next(ended) {
             Action::Wait(wait, _) => wait,
             other => panic!("expected a wait, got {other:?}"),
