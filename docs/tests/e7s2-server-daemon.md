@@ -42,8 +42,9 @@ Notes:
   channel bind — milliseconds, but a loaded runner gets the full budget)
   and fails fast on the child's own death (`try_wait` — a startup crash
   does not cost the full budget); every assertion after "ready" runs
-  against a server that ANSWERED (its signal handler is registered before
-  the first answer, so the SIGTERM test is race-free). The POSIX stale
+  against a server that ANSWERED (its signal handler is registered within
+  microseconds of startup — long before any SIGTERM the test can send,
+  which follows a full status round-trip). The POSIX stale
   take-over waits out the E7S1 threshold (`stale_after` 1 s) inside the
   ready budget. A Drop guard kills + reaps every child and removes every
   dir — no orphans across a panic.
