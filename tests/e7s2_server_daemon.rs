@@ -29,7 +29,7 @@
 use pi_rust::server::{exchange, socket_path, Exchange, Request};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_pi-rust");
@@ -57,11 +57,31 @@ struct ServeChild {
     child: Child,
     data_dir: PathBuf,
     agent_dir: PathBuf,
+    /// The child was reaped explicitly (`reap`/`kill_and_reap`) — the
+    /// Drop guard then skips its own kill/wait (re-killing an already
+    /// reaped pid races with pid reuse).
+    exited: bool,
 }
 
 impl ServeChild {
     fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Hard-kills the still-running child and reaps it (the explicit
+    /// hard-kill path); marks it exited so the Drop guard does not
+    /// re-kill/re-wait the pid.
+    fn kill_and_reap(&mut self) {
+        self.child.kill().expect("kill the serve child");
+        self.reap();
+    }
+
+    /// Waits for the child to exit and marks it exited (the graceful
+    /// path — the signal already ended it); returns the exit status.
+    fn reap(&mut self) -> ExitStatus {
+        let status = self.child.wait().expect("wait for the serve child");
+        self.exited = true;
+        status
     }
 
     /// Waits until `status` answers (the server is ready); returns the
@@ -104,8 +124,13 @@ impl ServeChild {
 
 impl Drop for ServeChild {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // A child the test already reaped is NOT re-killed/re-waited —
+        // its pid may have been reused in the window (the pid-reuse
+        // race); the dirs are still the guard's to remove.
+        if !self.exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         let _ = std::fs::remove_dir_all(&self.data_dir);
         let _ = std::fs::remove_dir_all(&self.agent_dir);
     }
@@ -157,6 +182,7 @@ fn spawn_serve_in(data_dir: &Path, agent_dir: &Path, with_sessions: usize) -> Se
         child,
         data_dir: data_dir.to_path_buf(),
         agent_dir: agent_dir.to_path_buf(),
+        exited: false,
     }
 }
 
@@ -282,9 +308,9 @@ fn e2e_killed_server_lock_is_cleaned_up() {
         "the running server holds the socket file at {}",
         path.display()
     );
-    // Kill (no handlers run — the hard-kill path).
-    server.child.kill().unwrap();
-    server.child.wait().unwrap();
+    // Kill (no handlers run — the hard-kill path; the helper marks the
+    // child exited so the Drop guard does not re-kill the pid).
+    server.kill_and_reap();
     #[cfg(unix)]
     assert!(
         path.exists(),
@@ -318,7 +344,7 @@ fn e2e_sigterm_releases_the_lock() {
         .status()
         .expect("spawn kill -TERM");
     assert!(kill.success(), "kill -TERM reached the child");
-    let status = server.child.wait().unwrap();
+    let status = server.reap();
     assert!(
         status.success(),
         "the graceful shutdown exits clean (got {status})"
