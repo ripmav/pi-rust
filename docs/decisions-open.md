@@ -5,7 +5,13 @@ then. `Status` is `open` until the user answers; as soon as an answer arrives th
 becomes `answered — in progress` with the answer quoted, before any other work. Once the
 answer is recorded (ADR, story, tenet or `AGENTS.md`), the row is deleted in that change.
 
-No open decisions.
+| ID | Status | Decision | Options | Assumed until decided | Blocks |
+|---|---|---|---|---|---|
+| D27 | open | E7S2's channel command set: only the story-named `status`, or also a `ping` liveness echo + a defined status payload? | (a) minimal: `ping` + `status` (daemon identity, pid, uptime, data dir, store path, session count); (b) `status` only; (c) already the full control surface | (a) — `ping` + `status`; `start/stop/restart/list/paths` stay in E7S5 (the stories' own split) | E7S2, E7S5 |
+| D28 | open | „The pi-rust core becomes the managed work object" — how lean is the daemon's hold? | (a) lean: the daemon holds the session store (JSONL v3, D26b) + the agent-dir as managed objects and reports them in `status`; the session/worker lifecycle stays in E7S4; (b) the daemon already spawns/manages sessions | (a) — lean hold; worker spawning stays in E7S4 (D26a) | E7S2, E7S4 |
+| D29 | open | `serve` lifecycle: a foreground process or self-daemonizing? | (a) foreground — the e2e spawns it as a managed child; backgrounding/detaching comes with E7S3 (supervisor, like the p4 split); (b) `serve` daemonizes itself in E7S2 | (a) — foreground in E7S2; backgrounding/detaching = E7S3 | E7S2, E7S3 |
+
+Raised 2026-12-17 with the E7S2 implementation (user instruction: proceed with the defaults, option (b); the rows stay open for confirmation or correction — the assumed column is what the code does meanwhile).
 
 Also open but non-blocking: the server-command name/branding (`pi-rust serve` vs a separate `p4`-style binary) is a UX choice for E7S5.
 
