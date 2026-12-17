@@ -959,6 +959,43 @@ fn tui_slash_command_roundtrip() {
     );
 }
 
+/// WP-263 (#263): the slash menu's window follows the selection under a
+/// real PTY: `/` → 9×Down → the entry at the new selection is visible +
+/// highlighted (the accent fg decoded off the stream) → back to entry 1,
+/// Up → the LAST entry (`mcp`) is visible (the wrap is no longer
+/// invisible). Linux-only per the repo rule (the PTY scenarios hang on
+/// the macOS runners; the headless suite covers the other platforms).
+#[test]
+fn tui_slash_menu_scroll() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipping: PTY acceptance is Linux-only (WP-263)");
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("pi-rust-tui-slashscroll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // The harness lives in a real file (no embedded code in source — AGENTS.md rule):
+    let harness = repo().join("tests/harness/slash_scroll.py");
+
+    let out = Command::new("python3")
+        .args([
+            harness.display().to_string().as_str(),
+            repo().display().to_string().as_str(),
+            tmp.display().to_string().as_str(),
+            tmp.join("agent-dir").display().to_string().as_str(),
+        ])
+        .output()
+        .expect("running slash-scroll pty harness");
+    let screen = String::from_utf8_lossy(&out.stderr).to_string();
+    let code = out.status.code().unwrap_or(-1);
+    assert_eq!(
+        code, 0,
+        "pty slash-scroll harness failed (scroll/wrap/highlight missing). Screen:\n{screen}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// E5S9 acceptance 3 (smoke): `/mcp` in the TUI prints the server status
 /// report (the v0 slice of the upstream manager — state, transport,
 /// exposure per configured server). The agent dir pre-configures one

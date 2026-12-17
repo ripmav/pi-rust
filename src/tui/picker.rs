@@ -8,6 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::tui::keybindings::KeybindingManager;
+use crate::tui::list_window;
 
 /// One selectable row: what the user sees, what the caller gets back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +141,13 @@ impl Picker {
             out.push(Line::from(Span::styled("  (no matches)", muted)));
             return out;
         }
-        for (i, item) in v.iter().take(MAX_VISIBLE).enumerate() {
+        // WP-263 (#263): the window follows the selection (the shared
+        // `visible_range` — upstream SelectList.getVisibleRange); the
+        // navigation semantics (wrap + clamped pages) are unchanged. This
+        // fixes the model/session/fork/tree pickers + trust selector at
+        // once (selection beyond row 8 was invisible before).
+        let (start, end) = list_window::visible_range(self.sel, v.len(), MAX_VISIBLE);
+        for (i, item) in v.iter().enumerate().take(end).skip(start) {
             let style = if i == self.sel { selected } else { rest };
             let marker = if i == self.sel { "▸ " } else { "  " };
             out.push(Line::from(Span::styled(
@@ -207,14 +214,68 @@ mod tests {
         let mut p = Picker::new("t", items(12));
         p.handle_key(&key(KeyCode::Up), &kb());
         assert_eq!(p.sel, 11, "up on 0 wraps to the last row");
+        // WP-263 (#263): the rendered window follows the selection — the
+        // wrapped selection (11) is visible, the early rows scrolled out.
+        let text: Vec<String> = p
+            .render_rows(Style::default(), Style::default(), Style::default())
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(
+            text.iter().any(|t| t.contains("▸ 11/")),
+            "the wrapped selection is rendered: {text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("item-04")),
+            "window pinned at the list end (start = len - MAX_VISIBLE): {text:?}"
+        );
+        assert!(
+            !text.iter().any(|t| t.contains("item-00")),
+            "the early rows scrolled out: {text:?}"
+        );
         p.handle_key(&key(KeyCode::Down), &kb());
         assert_eq!(p.sel, 0);
+        let text: Vec<String> = p
+            .render_rows(Style::default(), Style::default(), Style::default())
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(
+            text.iter().any(|t| t.contains("▸ 0/")),
+            "sel 0 rendered: {text:?}"
+        );
+        assert!(
+            !text.iter().any(|t| t.contains("item-11")),
+            "window back at the list start: {text:?}"
+        );
         p.handle_key(&key(KeyCode::PageDown), &kb());
         assert_eq!(p.sel, 8);
         p.handle_key(&key(KeyCode::PageDown), &kb());
         assert_eq!(p.sel, 11, "page down clamps at the end");
+        let text: Vec<String> = p
+            .render_rows(Style::default(), Style::default(), Style::default())
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(
+            text.iter().any(|t| t.contains("▸ 11/")),
+            "the clamped selection is rendered: {text:?}"
+        );
         p.handle_key(&key(KeyCode::PageUp), &kb());
         assert_eq!(p.sel, 3);
+        let text: Vec<String> = p
+            .render_rows(Style::default(), Style::default(), Style::default())
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(
+            text.iter().any(|t| t.contains("▸ 3/")),
+            "the page-up selection is rendered: {text:?}"
+        );
+        assert!(
+            !text.iter().any(|t| t.contains("item-08")),
+            "window back near the list start: {text:?}"
+        );
     }
 
     #[test]
