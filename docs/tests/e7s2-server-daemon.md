@@ -21,14 +21,19 @@ decided; scoping report `docs/parity/2026-12-15-p4-scoping.md`; branch
 | S-09 | Unit: the lock-error path + the graceful release      | `src/server_cli.rs` `mod tests` — a taken channel; a second take; a served channel that is stopped + released | the second take sees `Take::Held` and the serve-path refusal message names the data dir ("already runs"); stop → the serve loop ends → release removes the lock (POSIX: the socket file is gone; Windows: the pipe's name is free for the next take) | `a_second_serve_sees_the_held_channel` + `the_graceful_shutdown_releases_the_lock` |
 | S-10 | Unit: the argument parsing                            | `parse_serve_args` / `parse_status_args`                                                               | serve: `--data-dir`/`--agent-dir`/`--session-dir` captured; status: `--data-dir`/`--json`; `--help` → the help sentinel; an unknown argument and a missing value are typed errors | `the_argument_parsing_covers_the_surface`          |
 | S-11 | The CLI help stays byte-exact                         | `tests/cli_help.rs` (existing) — `pi-rust --help` vs the `docs/cli-reference.md` fence                  | the `serve`/`status` subcommand rows are in both, byte for byte (the USAGE + the fence updated in lockstep)                                 | `cli_reference_matches_help_output` (existing)     |
+| S-12 | Unit: overlapping store roots don't double the count | `src/server_cli.rs` `mod tests` — the serve() root construction (`listing_roots` + the daemon's `dedup_store_roots`) with a custom `sessionDir` pointing at the default root (the same path; a trailing-slash variant; a symlink to it, POSIX) — plus a genuinely different root and a non-existent root | one root survives each overlap (the default first — the primary `store_path`), `session_count` = the real number (2, not 4); a distinct root is kept (2 + 1 = 3 — no over-dedup); a non-existent root keeps its original spelling (the listing skips it — the count is unaffected) | `overlapping_store_roots_do_not_double_the_session_count` |
 
 Notes:
 
 - **Windows runtime verification**: the Windows-specific surface of this
   story is minimal — the graceful-shutdown waiter (`tokio::signal::ctrl_c`,
   the "signal" feature already enabled) + the S-09 Windows branch, both on
-  the E7S1-verified pipe API. The `cargo check/clippy
-  --target x86_64-pc-windows-msvc` cross-check is NOT repeatable on this
+  the E7S1-verified pipe API. A ctrl-c registration *error* must not read
+  as the shutdown signal: the waiter `.expect`s it (mirroring the POSIX
+  `.expect` posture — a contained stopper-task panic; the daemon keeps
+  serving) instead of swallowing it as if ctrl-c had arrived. The `cargo
+  check/clippy --target x86_64-pc-windows-msvc` cross-check is NOT
+  repeatable on this
   aarch64 host (aws-lc-sys's C build needs a Windows-capable toolchain —
   the BASE commit fails the same way, verified; a pre-existing host
   limitation, not an E7S2 regression). CI's Windows runner is the first
@@ -47,7 +52,9 @@ Notes:
   which follows a full status round-trip). The POSIX stale
   take-over waits out the E7S1 threshold (`stale_after` 1 s) inside the
   ready budget. A Drop guard kills + reaps every child and removes every
-  dir — no orphans across a panic.
+  dir — no orphans across a panic (a child a test already reaped is
+  marked `exited` — the guard does not re-kill/re-wait the pid, closing
+  the pid-reuse window).
 - **`--data-dir` on both subcommands**: the test/dev knob the e2e drives
   (a managed run never touches the real home dir); without it, both use
   the provisional platform data dir (E7S1 — provisional until E7S6 maps
@@ -68,3 +75,14 @@ Notes:
   header line per session file (the `session_io.rs` shape) as a data
   fixture; the unit suite writes through the real v3 writer
   (`Session::create`). No embedded code anywhere (the AGENTS.md rule).
+- **The store-root dedup is daemon-scoped (follow-up carried)**: the
+  daemon dedups its OWN store roots (`dedup_store_roots` in
+  `src/server_cli.rs` — canonicalize + first-wins, so a `sessionDir`
+  overlapping the default `<agent_dir>/sessions` cannot double
+  `session_count`; S-12). The shared accessors (`cli::listing_roots` /
+  `session::list_roots`) deliberately keep their no-dedup behavior — an
+  accessor-level dedup would also fix the duplicate listing in
+  `--list-sessions`/the TUI picker (and cover overlaps the daemon's
+  construction cannot see, e.g. a custom root enclosing the default), so
+  it is a separate follow-up ticket, not a silent E7S2 edit (the PR
+  residual carries it to the user).
