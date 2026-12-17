@@ -283,16 +283,23 @@ fn handle_connection(stream: UnixStream, handler: Arc<dyn Fn(Request) -> Respons
             // Over the cap (the read stopped at the limit with no newline):
             // a typed error answer (best effort — the truncated line
             // carries no parseable id) and the connection closes; the
-            // server survives.
-            let _ = writer.write_all(
-                Response::err(
-                    "?",
-                    "?",
-                    format!("the request line exceeds the {MAX_LINE_BYTES}-byte cap"),
+            // server survives. The answer is `\n`-terminated like every
+            // other line (fix-round-2 #1 — an unterminated line is EOF to
+            // the crate's own clients: `request` would report the holder
+            // as gone and `exchange` would misreport a LIVE holder as
+            // NobodyHeld; the Windows path terminates its overflow answer
+            // the same way).
+            let _ = writer
+                .write_all(
+                    Response::err(
+                        "?",
+                        "?",
+                        format!("the request line exceeds the {MAX_LINE_BYTES}-byte cap"),
+                    )
+                    .to_line()
+                    .as_bytes(),
                 )
-                .to_line()
-                .as_bytes(),
-            );
+                .and_then(|()| writer.write_all(b"\n"));
             break;
         }
         if line.trim_matches(['\r', '\n']).is_empty() {
@@ -542,6 +549,18 @@ fn check_socket_path_length(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The takeover threshold's margin beyond `stale_wait` (fix-round-2 #3):
+/// a legitimate guard hold spans the WHOLE stale wait plus the 50 ms probe
+/// cycle and the remove/rename/stat tail (~60 ms), so with a tight-margin
+/// policy (`stale_wait < guard_wait ≤ stale_wait + ~60 ms`) a second
+/// taker's age-based takeover could still steal the guard mid-hold — the
+/// original #4 failure mode. The takeover threshold is therefore
+/// `max(guard_wait, stale_wait + margin)`: a crashed holder's guard is
+/// only taken over once it is older than ANY legitimate hold could be.
+/// (The `guard_wait > stale_wait` validation stays — it is the policy's
+/// own invariant; this margin is what the threshold applies.)
+const GUARD_TAKEOVER_MARGIN: Duration = Duration::from_millis(500);
+
 /// The take guard: a `create_new` lockfile beside the socket
 /// (`.server.sock.guard`), held for the probe + the possible stale wait +
 /// the rename (p4's guard, stdlib-only instead of Chord's `processLock`).
@@ -567,6 +586,14 @@ impl TakeGuard {
                 .unwrap_or(SOCKET_NAME)
         ));
         let deadline = Instant::now() + policy.guard_wait;
+        // Fix-round-2 #3: the takeover threshold clears any legitimate
+        // hold — max(guard_wait, stale_wait + the margin), not
+        // guard_wait alone (a tight-margin policy could otherwise be
+        // age-taken over mid-hold, between its stale-wait end and its
+        // guard drop — the #4 race).
+        let takeover_after = policy
+            .guard_wait
+            .max(policy.stale_wait + GUARD_TAKEOVER_MARGIN);
         loop {
             match OpenOptions::new()
                 .write(true)
@@ -592,9 +619,11 @@ impl TakeGuard {
                             path.display()
                         );
                     }
-                    // A guard older than the wait is a crashed holder's — take it over.
+                    // A guard older than the takeover threshold is a crashed
+                    // holder's — take it over (fix-round-2 #3: the threshold
+                    // clears any legitimate hold, not just guard_wait).
                     if file_age(&guard_path)
-                        .map(|age| age > policy.guard_wait)
+                        .map(|age| age > takeover_after)
                         .unwrap_or(false)
                     {
                         let _ = std::fs::remove_file(&guard_path);
@@ -995,6 +1024,103 @@ mod tests {
     }
 
     #[test]
+    fn guard_takeover_waits_out_the_margin_beyond_stale_wait() {
+        // Fix-round-2 #3: the takeover threshold is
+        // max(guard_wait, stale_wait + GUARD_TAKEOVER_MARGIN) — a guard
+        // younger than ANY legitimate hold (the stale wait + the probe
+        // cycle + the remove/rename tail) is NOT taken over, even under a
+        // tight-margin policy (guard_wait just above stale_wait — the
+        // policy the test above calls the valid edge). The valid-edge test
+        // itself stays untouched: the threshold only matters with a stale
+        // guard file + a concurrent taker, which that test does not create.
+        let dir = temp_dir("guard-margin");
+        let guard_path = socket_path(&dir).with_file_name(".server.sock.guard");
+        let policy = LockPolicy {
+            stale_after: Duration::ZERO,
+            stale_wait: Duration::from_millis(10),
+            guard_wait: Duration::from_millis(20),
+        };
+        let guard = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&guard_path)
+            .unwrap();
+        // Aged 300 ms: older than guard_wait (20 ms), YOUNGER than the
+        // threshold (10 ms + the 500 ms margin = 510 ms) — a legitimate
+        // hold could still span it. The take fails (the guard_wait
+        // deadline passes without a takeover) and the file SURVIVES.
+        guard
+            .set_modified(std::time::SystemTime::now() - Duration::from_millis(300))
+            .unwrap();
+        drop(guard);
+        let err = ServerChannel::take_with(&dir, &policy).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("stayed held"),
+            "the young guard is not taken over: {err:#}"
+        );
+        assert!(guard_path.exists(), "the young guard survives the take");
+        // Aged past the threshold (600 ms > 510 ms): a crashed holder's
+        // guard — taken over, the take proceeds.
+        let guard = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&guard_path)
+            .unwrap();
+        guard
+            .set_modified(std::time::SystemTime::now() - Duration::from_millis(600))
+            .unwrap();
+        drop(guard);
+        let Take::Taken(channel) = ServerChannel::take_with(&dir, &policy).unwrap() else {
+            panic!("the old guard is taken over");
+        };
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn take_guard_drop_removes_only_its_own_token() {
+        // Fix-round-2 #5 (matrix T-07): the drop guard — the drop removes
+        // the guard file ONLY while its token still matches, so an
+        // age-takeover's old holder cannot remove the NEW holder's guard
+        // file. Deterministic in-module (the fields are private, `mod
+        // tests` is the same module): construct TakeGuard directly, no
+        // threads — the mismatch branch (the fix's actual point) AND the
+        // matching twin (the normal path every take test exercises
+        // indirectly).
+        let dir = temp_dir("guard-token");
+        let guard_path = socket_path(&dir).with_file_name(".server.sock.guard");
+        // The mismatch: the file at the path carries a FOREIGN token (the
+        // new holder's) — our drop must leave it alone.
+        std::fs::write(&guard_path, b"4242 foreign-token\n").unwrap();
+        let foreign = TakeGuard {
+            file: std::fs::OpenOptions::new()
+                .write(true)
+                .open(&guard_path)
+                .unwrap(),
+            path: guard_path.clone(),
+            token: "own-token".to_string(),
+        };
+        drop(foreign);
+        assert!(
+            guard_path.exists(),
+            "a foreign-token guard survives our drop (the age-takeover case)"
+        );
+        // The matching twin: the file carries OUR token — the drop removes
+        // it.
+        std::fs::write(&guard_path, b"4242 own-token\n").unwrap();
+        let own = TakeGuard {
+            file: std::fs::OpenOptions::new()
+                .write(true)
+                .open(&guard_path)
+                .unwrap(),
+            path: guard_path.clone(),
+            token: "own-token".to_string(),
+        };
+        drop(own);
+        assert!(!guard_path.exists(), "our own guard is removed on drop");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn release_removes_only_its_own_file() {
         let dir = temp_dir("release");
         let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
@@ -1104,6 +1230,14 @@ mod tests {
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             assert!(line.contains("cap"), "the overflow is answered: {line}");
+            // Fix-round-2 #1: the answer is NDJSON-TERMINATED — an
+            // unterminated line only surfaces at EOF to a raw reader; the
+            // crate's own clients (read_line/exchange) need the `\n` to
+            // see a typed error instead of "the holder went away".
+            assert!(
+                line.ends_with('\n'),
+                "the cap answer is terminated: {line:?}"
+            );
             // The server survived: a fresh client is served.
             match exchange(
                 &path,
