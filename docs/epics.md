@@ -177,7 +177,7 @@ Implementation tasks: [odd/tasks/m16-upstream-parity.md](odd/tasks/m16-upstream-
 
 | Story | I want | Acceptance | Status |
 |---|---|---|---|
-| **E7S1** Socket channel | The command and the server talk over a private socket, not HTTP | a rust unix-socket (POSIX) + named pipe (Windows) in the data dir; trust = OS user (0700 dir), no token; `server.sock`/`supervisor.sock` double as locks; e2e connect/ask/answer | open |
+| **E7S1** Socket channel | The command and the server talk over a private socket, not HTTP | a rust unix-socket (POSIX) + named pipe (Windows) in the data dir; trust = OS user (0700 dir), no token; `server.sock`/`supervisor.sock` double as locks; e2e connect/ask/answer | done (PR #269) |
 | **E7S2** Server daemon | A background server process pi-rust can manage | a rust-native daemon (D25) on a lean rust-native equivalent, not a Chord/Durable rebuild (D24); takes the socket lock, holds the store, exposes status/command over the channel; the pi-rust core becomes the managed work object; e2e `serve` in background, `status` answers | open |
 | **E7S3** Supervisor | The server restarts itself after a crash | detached, leads a process group, exponential backoff (1/2/4/8/16 s), `RESTART_EXIT`, a start-check that refuses a build which will not start; e2e crash → restart | open |
 | **E7S4** Worker per session | One isolated worker per session | the pi-rust agent runtime runs as a forked worker process (D26a), IPC to the server, idle-stop, a crash boundary; e2e two sessions = two workers, one crashes, the other keeps running | open |
