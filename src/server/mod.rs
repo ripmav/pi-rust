@@ -71,10 +71,7 @@ pub const DATA_DIR_NAME: &str = "pi-rust";
 /// Windows channels are named pipes whose name is a fixed-length hash of
 /// the socket path, so the limit does not apply there.
 #[cfg(unix)]
-pub const MAX_SOCKET_PATH_BYTES: usize = if cfg!(any(
-    target_os = "linux",
-    target_os = "android"
-)) {
+pub const MAX_SOCKET_PATH_BYTES: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
     108
 } else {
     103
@@ -112,7 +109,11 @@ pub fn provisional_data_dir() -> Result<PathBuf> {
 /// touching process env): Linux XDG (`$XDG_CONFIG_HOME` or `~/.config`),
 /// macOS `~/Library/Application Support`, Windows `%LOCALAPPDATA%` (or
 /// `~/AppData/Local`), each with [`DATA_DIR_NAME`] appended.
-fn data_dir_from(home: &Path, xdg_config_home: Option<PathBuf>, local_appdata: Option<PathBuf>) -> PathBuf {
+fn data_dir_from(
+    home: &Path,
+    xdg_config_home: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+) -> PathBuf {
     let base = if cfg!(windows) {
         local_appdata.unwrap_or_else(|| home.join("AppData").join("Local"))
     } else if cfg!(target_os = "macos") {
@@ -141,7 +142,11 @@ mod tests {
         // The host's branch decides the base; each branch's inputs are honored.
         if cfg!(windows) {
             assert_eq!(
-                data_dir_from(home, None, Some(Path::new(r"C:\Users\u\AppData\Local").into())),
+                data_dir_from(
+                    home,
+                    None,
+                    Some(Path::new(r"C:\Users\u\AppData\Local").into())
+                ),
                 Path::new(r"C:\Users\u\AppData\Local\pi-rust")
             );
             assert_eq!(
@@ -151,7 +156,9 @@ mod tests {
         } else if cfg!(target_os = "macos") {
             assert_eq!(
                 data_dir_from(home, None, None),
-                home.join("Library").join("Application Support").join("pi-rust")
+                home.join("Library")
+                    .join("Application Support")
+                    .join("pi-rust")
             );
         } else {
             assert_eq!(
@@ -186,7 +193,8 @@ mod tests {
 
     #[test]
     fn ensure_data_dir_is_private_and_idempotent() {
-        let dir = std::env::temp_dir().join(format!("pi-rust-e7s1-datadir-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("pi-rust-e7s1-datadir-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&dir);
         ensure_data_dir(&dir).unwrap();
         ensure_data_dir(&dir).unwrap(); // idempotent

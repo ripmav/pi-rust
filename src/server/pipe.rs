@@ -53,11 +53,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX,
 };
-use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, SetNamedPipeHandleState,
     WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::server::framing::{request_from_line, Response};
 use crate::server::{ensure_data_dir, socket_path};
@@ -135,10 +135,10 @@ impl ServerChannel {
                 wname.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,    // one instance: connections are served one at a time
-                65536, 
+                1, // one instance: connections are served one at a time
                 65536,
-                0,    // no default time-out: the holder blocks (stop cancels)
+                65536,
+                0, // no default time-out: the holder blocks (stop cancels)
                 ptr::null(),
             )
         };
@@ -156,9 +156,9 @@ impl ServerChannel {
         // takes a wrong channel).
         match last_error() {
             ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY | ERROR_ALREADY_EXISTS => Ok(Take::Held),
-            err => bail!(
-                "creating the first instance of the pipe {name} failed (Win32 error {err})"
-            ),
+            err => {
+                bail!("creating the first instance of the pipe {name} failed (Win32 error {err})")
+            }
         }
     }
 
@@ -171,7 +171,11 @@ impl ServerChannel {
     /// The pipe's name (`\\.\pipe\pi-rust-server-<hash>`).
     pub fn pipe_name(&self) -> String {
         String::from_utf16_lossy(
-            &self.wname[..self.wname.iter().position(|&c| c == 0).unwrap_or(self.wname.len())],
+            &self.wname[..self
+                .wname
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(self.wname.len())],
         )
     }
 
@@ -405,7 +409,11 @@ impl ChannelClient {
             } else {
                 io::ErrorKind::Other
             };
-            return Err(io::Error::new(kind, format!("connecting to the pipe {name} (Win32 error {err})")).into());
+            return Err(io::Error::new(
+                kind,
+                format!("connecting to the pipe {name} (Win32 error {err})"),
+            )
+            .into());
         }
     }
 
@@ -512,11 +520,7 @@ fn write_line(pipe: PipeHandle, bytes: &[u8], deadline: Instant) -> Result<()> {
             return Err(io::Error::from_raw_os_error(err as i32).into());
         }
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "the pipe wrote no bytes",
-            )
-            .into());
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "the pipe wrote no bytes").into());
         }
         written += n as usize;
     }
@@ -600,8 +604,9 @@ pub fn exchange(path: &Path, req: &crate::server::Request, timeout: Duration) ->
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            let response = crate::server::framing::response_from_line(&String::from_utf8_lossy(&line))
-                .with_context(|| format!("{name} answered no response line"))?;
+            let response =
+                crate::server::framing::response_from_line(&String::from_utf8_lossy(&line))
+                    .with_context(|| format!("{name} answered no response line"))?;
             unsafe { CloseHandle(pipe) };
             return Ok(Exchange::Answered(response));
         }
@@ -669,7 +674,11 @@ mod tests {
     use serde_json::json;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pi-e7s1w-{}-{}", tag, &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let d = std::env::temp_dir().join(format!(
+            "pi-e7s1w-{}-{}",
+            tag,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -721,16 +730,28 @@ mod tests {
             s.spawn(|| channel.serve(ping_handler).expect("serve"));
             let mut client = ChannelClient::connect(&path).unwrap();
             let r = client
-                .request(&crate::server::Request::new("ping", json!({"n": 41})), Duration::from_secs(5))
+                .request(
+                    &crate::server::Request::new("ping", json!({"n": 41})),
+                    Duration::from_secs(5),
+                )
                 .unwrap();
             assert!(r.success);
             assert_eq!(r.data, Some(json!({"pong": 41})));
             let r2 = client
-                .request(&crate::server::Request::new("boom", json!({})), Duration::from_secs(5))
+                .request(
+                    &crate::server::Request::new("boom", json!({})),
+                    Duration::from_secs(5),
+                )
                 .unwrap();
             assert!(!r2.success);
             client.disconnect();
-            match exchange(&path, &crate::server::Request::new("nope", json!({})), Duration::from_secs(5)).unwrap() {
+            match exchange(
+                &path,
+                &crate::server::Request::new("nope", json!({})),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            {
                 Exchange::Answered(r) => {
                     assert!(!r.success);
                     assert!(r.error.unwrap().contains("unknown command"));
@@ -740,7 +761,13 @@ mod tests {
             channel.stop();
         });
         // After stop the name is free again (the handle closed).
-        match exchange(&path, &crate::server::Request::new("ping", json!({})), Duration::from_millis(300)).unwrap() {
+        match exchange(
+            &path,
+            &crate::server::Request::new("ping", json!({})),
+            Duration::from_millis(300),
+        )
+        .unwrap()
+        {
             Exchange::NobodyHeld | Exchange::TimedOut => {}
             other => panic!("the stopped server must not answer: {other:?}"),
         }
@@ -752,7 +779,13 @@ mod tests {
     fn exchange_without_a_holder_is_nobody() {
         let dir = temp_dir("nobody");
         let path = socket_path(&dir);
-        match exchange(&path, &crate::server::Request::new("ping", json!({})), Duration::from_millis(200)).unwrap() {
+        match exchange(
+            &path,
+            &crate::server::Request::new("ping", json!({})),
+            Duration::from_millis(200),
+        )
+        .unwrap()
+        {
             Exchange::NobodyHeld => {}
             other => panic!("expected NobodyHeld, got {other:?}"),
         }
