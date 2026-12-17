@@ -37,7 +37,7 @@
 //! | `data_dir`      | string     | the private data dir holding `server.sock`        |
 //! | `agent_dir`     | string     | the managed agent dir                             |
 //! | `store_path`    | string     | the primary session-store root (`store_roots[0]`, the default `<agent_dir>/sessions`) |
-//! | `store_roots`   | string[]   | every session-store root scanned (default + a settings/flag `sessionDir`) |
+//! | `store_roots`   | string[]   | every session-store root scanned (default + a settings/flag `sessionDir`; overlapping roots deduped — see `dedup_store_roots`) |
 //! | `session_count` | number     | session files under the roots (JSONL v3, D26b)    |
 //!
 //! **Data dir (PROVISIONAL until E7S6):** without `--data-dir`, the
@@ -210,7 +210,15 @@ pub async fn serve(args: &[String]) -> Result<i32> {
                 .filter(|v| !v.is_empty())
         })
         .or_else(|| agent_config.session_dir.clone());
-    let store_roots = crate::cli::listing_roots(&agent_dir, session_dir.as_deref());
+    // The daemon's own dedup: overlapping roots (a custom `sessionDir`
+    // pointing at the default `<agent_dir>/sessions` — the same path, a
+    // trailing-slash variant, or a symlink to it) would collect the same
+    // session files twice and `session_count` would report 2× the real
+    // number (see `dedup_store_roots`).
+    let store_roots = dedup_store_roots(crate::cli::listing_roots(
+        &agent_dir,
+        session_dir.as_deref(),
+    ));
     // The data dir: --data-dir or the provisional platform dir (E7S1 —
     // provisional until E7S6; the take creates it privately, 0700).
     let data_dir = match parsed.data_dir {
@@ -268,6 +276,36 @@ pub async fn serve(args: &[String]) -> Result<i32> {
     channel.release();
     crate::corelog::line(&format!("[core] server: shut down (pid {})", daemon.pid));
     Ok(0)
+}
+
+/// The daemon's store roots with the overlaps removed: a custom
+/// `sessionDir` pointing at the default `<agent_dir>/sessions` (the same
+/// path, a trailing-slash variant, or a symlink to it) would otherwise be
+/// listed twice — the same session files counted under both roots and
+/// `session_count` reporting 2× the real number (the shared
+/// `listing_roots`/`list_roots` accessors do no per-root dedup; the
+/// accessor-level fix is a documented follow-up, not a silent E7S2 edit —
+/// it would also change `--list-sessions`/the TUI picker).
+///
+/// The dedup key is the canonicalized root when it resolves; when
+/// canonicalization fails (the common case: the root does not exist) the
+/// original path is the key — a root that does not exist contributes no
+/// session files anyway (`list_roots` skips absent roots), so the
+/// fallback can never double-count, and keeping the original spelling
+/// preserves the payload's honesty (the roots are the configured ones).
+/// The first root wins, so the primary `store_path` stays the default
+/// (`listing_roots` always pushes it first).
+fn dedup_store_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut keys: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    let mut out: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots {
+        let key = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if !keys.contains(&key) {
+            keys.push(key);
+            out.push(root);
+        }
+    }
+    out
 }
 
 impl DaemonHold {
@@ -561,6 +599,70 @@ mod tests {
         assert_eq!(payload["session_count"], json!(0));
         Session::create(agent.join("sessions").join("late.jsonl"), "/tmp").unwrap();
         assert_eq!(hold.status_payload()["session_count"], json!(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overlapping_store_roots_do_not_double_the_session_count() {
+        // The serve() root construction: `listing_roots` + the daemon's
+        // dedup. A custom sessionDir pointing at the default root (the
+        // same path, a trailing-slash variant, or a symlink to it) must
+        // not collect the same files twice (session_count would report
+        // 2× the real number).
+        let dir = temp_dir("overlap");
+        let agent = dir.join("agent");
+        let sessions = agent.join("sessions");
+        for i in 0..2 {
+            Session::create(sessions.join(format!("s{i}.jsonl")), "/tmp").unwrap();
+        }
+        let count = |roots: Vec<PathBuf>| -> Value {
+            let hold = DaemonHold::new(dir.clone(), agent.clone(), roots);
+            hold.status_payload()["session_count"].clone()
+        };
+        // custom == default: one root survives (the default first),
+        // count 2 — not 4.
+        let roots = dedup_store_roots(crate::cli::listing_roots(
+            &agent,
+            Some(sessions.to_str().unwrap()),
+        ));
+        assert_eq!(roots, vec![sessions.clone()]);
+        assert_eq!(count(roots), json!(2));
+        // A trailing-slash variant of the default: canonicalize resolves
+        // both to the same root.
+        let slashed = format!("{}/", sessions.display());
+        let roots = dedup_store_roots(crate::cli::listing_roots(&agent, Some(slashed.as_str())));
+        assert_eq!(roots, vec![sessions.clone()]);
+        assert_eq!(count(roots), json!(2));
+        // A symlink to the default: the same resolution.
+        #[cfg(unix)]
+        {
+            let link = dir.join("sessions-link");
+            std::os::unix::fs::symlink(&sessions, &link).unwrap();
+            let roots = dedup_store_roots(crate::cli::listing_roots(
+                &agent,
+                Some(link.to_str().unwrap()),
+            ));
+            assert_eq!(roots, vec![sessions.clone()]);
+            assert_eq!(count(roots), json!(2));
+        }
+        // A genuinely different root is KEPT (no over-dedup): 2 + 1 files.
+        let custom = dir.join("custom");
+        Session::create(custom.join("c.jsonl"), "/tmp").unwrap();
+        let roots = dedup_store_roots(crate::cli::listing_roots(
+            &agent,
+            Some(custom.to_str().unwrap()),
+        ));
+        assert_eq!(roots, vec![sessions.clone(), custom.clone()]);
+        assert_eq!(count(roots), json!(3));
+        // canonicalize failure (a non-existent root) keeps the original
+        // spelling — the listing skips it, so the count is unaffected.
+        let missing = dir.join("missing");
+        let roots = dedup_store_roots(crate::cli::listing_roots(
+            &agent,
+            Some(missing.to_str().unwrap()),
+        ));
+        assert_eq!(roots, vec![sessions.clone(), missing.clone()]);
+        assert_eq!(count(roots), json!(2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
