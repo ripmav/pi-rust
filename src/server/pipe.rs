@@ -27,9 +27,22 @@
 //! **Serving:** one pipe instance, connections served **one at a time**
 //! (libuv/p4 serve concurrently with overlapped IO + a handle pool — the
 //! synchronous single-handle shape is the scaffolding's; raising it is an
-//! E7S2 concern, recorded here). [`ServerChannel::stop`] cancels the
-//! pending IO (`CancelIoEx`) and wakes a waiting accept with a client
-//! connect; an in-flight connection ends with its IO cancel.
+//! E7S2 concern, recorded here). [`ServerChannel::stop`] sets the stop
+//! flag, cancels the pending IO (`CancelIoEx`, re-issued across the wake
+//! retries) and wakes a waiting accept with a client connect; the
+//! instance's 250 ms slice time-out ALSO wakes a blocked read/write with
+//! `ERROR_TIMEOUT`, so the serve loop notices the flag within one slice
+//! even when the cancel lands between IO calls (fix-round-1 #2). An
+//! in-flight connection ends with its IO cancel or the slice's stop
+//! re-check.
+//!
+//! **Bounded lines:** a request line longer than
+//! [`MAX_LINE_BYTES`](crate::server::MAX_LINE_BYTES) (1 MiB) is answered
+//! with a typed error and the connection closed — a peer streaming bytes
+//! without `\n` cannot grow the handler's buffer without bound
+//! (fix-round-1 #5). A panicking handler is caught per request (the POSIX
+//! side isolates per connection thread; this one serves synchronously —
+//! fix-round-1 #7).
 //!
 //! **Trust:** the data dir is private to the user's profile; the pipe's
 //! default ACL lets the owner's processes connect — no token travels
@@ -37,10 +50,11 @@
 //! name is a fixed-length hash of the socket path.
 
 use anyhow::{bail, Context, Result};
+use std::ffi::c_void;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,7 +74,7 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::server::framing::{request_from_line, Response};
-use crate::server::{ensure_data_dir, socket_path};
+use crate::server::{ensure_data_dir, socket_path, MAX_LINE_BYTES};
 
 type PipeHandle = windows_sys::Win32::Foundation::HANDLE;
 
@@ -103,10 +117,13 @@ impl Default for LockPolicy {
 
 /// The held channel: the listening pipe instance, the logical socket path
 /// (the name's hash input — API parity with POSIX), the wide pipe name
-/// (the stop wake-up reconnects through it) and the stop flag.
+/// (the stop wake-up reconnects through it) and the stop flag. The handle
+/// is an [`AtomicPtr`] so the channel is `Sync` (the serve loop runs on
+/// another thread) and [`ServerChannel::release`] can take it exactly
+/// once (fix-round-1 #3 — a double `CloseHandle` on a reused value).
 #[derive(Debug)]
 pub struct ServerChannel {
-    pipe: PipeHandle,
+    pipe: AtomicPtr<c_void>,
     path: PathBuf,
     wname: Vec<u16>,
     stop: Arc<AtomicBool>,
@@ -129,7 +146,10 @@ impl ServerChannel {
         // libuv's `uv_pipe_bind`: the FIRST instance with
         // FILE_FLAG_FIRST_PIPE_INSTANCE — a taken name fails
         // ERROR_ACCESS_DENIED (→ Held). Byte mode + wait (the NDJSON
-        // framing is manual, as on POSIX); libuv's buffer sizes.
+        // framing is manual, as on POSIX); libuv's buffer sizes; a 250 ms
+        // slice time-out so a blocked read/write wakes ERROR_TIMEOUT and
+        // the serve loop re-checks stop (fix-round-1 #2/#6 — the cancel
+        // alone cannot catch IO posted between the loop's calls).
         let pipe = unsafe {
             CreateNamedPipeW(
                 wname.as_ptr(),
@@ -138,13 +158,13 @@ impl ServerChannel {
                 1, // one instance: connections are served one at a time
                 65536,
                 65536,
-                0, // no default time-out: the holder blocks (stop cancels)
+                250,
                 ptr::null(),
             )
         };
         if pipe != INVALID_HANDLE_VALUE {
             return Ok(Take::Taken(ServerChannel {
-                pipe,
+                pipe: AtomicPtr::new(pipe),
                 path,
                 wname,
                 stop: Arc::new(AtomicBool::new(false)),
@@ -189,7 +209,8 @@ impl ServerChannel {
         let handler: Arc<dyn Fn(crate::server::Request) -> Response + Send + Sync> =
             Arc::new(handler);
         while !self.stop.load(Ordering::SeqCst) {
-            let ok = unsafe { ConnectNamedPipe(self.pipe, ptr::null_mut()) };
+            let pipe = self.pipe.load(Ordering::SeqCst);
+            let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
             if ok == 0 {
                 let err = last_error();
                 if err == ERROR_OPERATION_ABORTED && self.stop.load(Ordering::SeqCst) {
@@ -202,11 +223,11 @@ impl ServerChannel {
             }
             if self.stop.load(Ordering::SeqCst) {
                 // The wake-up connection (stop()'s reconnect): never answered.
-                unsafe { DisconnectNamedPipe(self.pipe) };
+                unsafe { DisconnectNamedPipe(pipe) };
                 break;
             }
-            let served = serve_connection(self.pipe, &handler);
-            unsafe { DisconnectNamedPipe(self.pipe) };
+            let served = serve_connection(pipe, &handler, &self.stop);
+            unsafe { DisconnectNamedPipe(pipe) };
             if let Err(e) = served {
                 // One connection's failure must not end the whole serve loop
                 // (fix-round-1 #1): log it and keep serving.
@@ -222,11 +243,15 @@ impl ServerChannel {
     /// cancels the pending IO ([`CancelIoEx`] — the blocked accept OR the
     /// in-flight connection's read/write), then wakes a `ConnectNamedPipe`
     /// posted *after* the cancel with a client connect (the race the cancel
-    /// alone cannot close). The wake's errors mean no instance is waiting —
-    /// fine.
+    /// alone cannot close — the cancel is re-issued on every busy retry to
+    /// catch IO posted between the loop's calls; and the instance's 250 ms
+    /// slice time-out wakes any blocked IO within one slice, so the loop
+    /// notices the flag even when neither lands first — fix-round-1 #2).
+    /// The wake's errors mean no instance is waiting — fine.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        unsafe { CancelIoEx(self.pipe, ptr::null()) };
+        let pipe = self.pipe.load(Ordering::SeqCst);
+        unsafe { CancelIoEx(pipe, ptr::null()) };
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let h = unsafe {
@@ -246,19 +271,29 @@ impl ServerChannel {
             }
             let err = last_error();
             if err == ERROR_PIPE_BUSY && Instant::now() < deadline {
+                // Re-issue the cancel each round: IO posted AFTER the first
+                // cancel is caught here (fix-round-1 #2).
+                unsafe { CancelIoEx(pipe, ptr::null()) };
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            return; // nothing waiting (or the instance is mid-serve — the cancel ends it)
+            return; // nothing waiting (or the instance is mid-serve — the cancel/slice ends it)
         }
     }
 
     /// Frees the pipe's name with the handle (the kernel does the rest —
-    /// there is no file to unlink, p4). Idempotent; [`Drop`] runs it too.
+    /// there is no file to unlink, p4). **Genuinely idempotent** (the
+    /// POSIX side's dev+ino guard, fix-round-1 #3): the handle is swapped
+    /// out exactly once, so a second [`release`] — or the [`Drop`] — never
+    /// runs a second `CloseHandle` on a value another live handle may have
+    /// reused.
     pub fn release(&self) {
-        // Cancelling first keeps a blocked IO off the closing handle.
-        unsafe { CancelIoEx(self.pipe, ptr::null()) };
-        unsafe { CloseHandle(self.pipe) };
+        let h = self.pipe.swap(INVALID_HANDLE_VALUE, Ordering::SeqCst);
+        if h != INVALID_HANDLE_VALUE {
+            // Cancelling first keeps a blocked IO off the closing handle.
+            unsafe { CancelIoEx(h, ptr::null()) };
+            unsafe { CloseHandle(h) };
+        }
     }
 }
 
@@ -271,15 +306,22 @@ impl Drop for ServerChannel {
 /// One connection, served to completion: NDJSON request lines in (a
 /// `ReadFile` chunk may hold several lines or half of one), response lines
 /// out, until the client closes (`ERROR_BROKEN_PIPE`/`ERROR_NO_DATA` — on
-/// either side, read or write) or its IO is cancelled
-/// ([`ServerChannel::stop`]).
+/// either side, read or write), [`ServerChannel::stop`] lands (the IO
+/// cancel or the slice's stop re-check) or a request line grows past
+/// [`MAX_LINE_BYTES`] (typed error answer, connection closed —
+/// fix-round-1 #5). A panicking handler is caught per request
+/// (fix-round-1 #7).
 fn serve_connection(
     pipe: PipeHandle,
     handler: &Arc<dyn Fn(crate::server::Request) -> Response + Send + Sync>,
+    stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(()); // stop() ends in-flight connections too
+        }
         // Answer every complete line buffered so far.
         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -289,7 +331,21 @@ fn serve_connection(
                 continue; // blank lines are skipped (the transport convention)
             }
             let response = match request_from_line(&line) {
-                Ok(req) => handler(req),
+                Ok(req) => {
+                    // A panicking command costs this request only (the
+                    // POSIX side isolates per connection thread; this one
+                    // serves synchronously — fix-round-1 #7).
+                    let (id, command) = (req.id.clone(), req.command.clone());
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(req))) {
+                        Ok(response) => response,
+                        Err(_) => {
+                            crate::corelog::line(&format!(
+                                "[core] server channel: handler panicked on request {id}"
+                            ));
+                            Response::err(id, command, "the command handler failed (panic)")
+                        }
+                    }
+                }
                 Err(e) => match unreadable_id(&line) {
                     Some(id) => Response::err(id, "?", format!("invalid request: {e}")),
                     None => {
@@ -300,15 +356,7 @@ fn serve_connection(
                     }
                 },
             };
-            if let Err(e) = write_all(pipe, format!("{}\n", response.to_line()).as_bytes()) {
-                // A client that closed mid-answer is a NORMAL connection end
-                // on the write path too (fix-round-1 #1 — it used to kill
-                // the whole serve loop): mirror the read path's errors.
-                if is_client_gone(&e) {
-                    return Ok(());
-                }
-                return Err(e);
-            }
+            write_or_end(pipe, &response, stop)?;
         }
         let mut got = 0u32;
         let ok = unsafe {
@@ -328,12 +376,68 @@ fn serve_connection(
             if err == ERROR_OPERATION_ABORTED {
                 return Ok(()); // stop()'s cancel ended the connection
             }
+            if err == ERROR_TIMEOUT || err == ERROR_SEM_TIMEOUT {
+                // The instance's slice ran out (fix-round-1 #2/#6): re-check
+                // stop — a blocked read no longer hides the flag — and keep
+                // serving otherwise.
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                continue;
+            }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
         if got == 0 {
             return Ok(());
         }
+        if buf.len() + got as usize > MAX_LINE_BYTES {
+            // Fix-round-1 #5: a peer streaming bytes without `\n` past the
+            // cap — a typed error answer (best effort; the over-cap line
+            // carries no parseable id) and the connection closes, the
+            // server survives.
+            let _ = write_all(
+                pipe,
+                format!(
+                    "{}\n",
+                    Response::err(
+                        "?",
+                        "?",
+                        format!("the request line exceeds the {MAX_LINE_BYTES}-byte cap")
+                    )
+                    .to_line()
+                )
+                .as_bytes(),
+            );
+            return Ok(());
+        }
         buf.extend_from_slice(&chunk[..got as usize]);
+    }
+}
+
+/// Writes one response line; a client-gone error (fix-round-1 #1) or a
+/// stop is a normal connection end; a client that stopped draining (the
+/// slice write time-out) ends the connection — the POSIX side breaks on a
+/// write failure the same way (fix-round-1 #6).
+fn write_or_end(pipe: PipeHandle, response: &Response, stop: &AtomicBool) -> io::Result<()> {
+    match write_all(pipe, format!("{}\n", response.to_line()).as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if is_client_gone(&e) {
+                return Ok(());
+            }
+            let timed_out = e.raw_os_error() == Some(ERROR_TIMEOUT as i32)
+                || e.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32);
+            if timed_out {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                crate::corelog::line(&format!(
+                    "[core] server channel: ending a connection whose client stopped draining: {e}"
+                ));
+                return Ok(());
+            }
+            Err(e)
+        }
     }
 }
 
@@ -830,7 +934,7 @@ mod tests {
                     .expect("serve")
             });
             // Client 1: ask `slow`, then close WITHOUT reading the answer.
-            let mut client = ChannelClient::connect(&path).unwrap();
+            let client = ChannelClient::connect(&path).unwrap();
             let req = crate::server::Request::new("slow", json!({}));
             write_line(
                 client.pipe,
@@ -850,6 +954,167 @@ mod tests {
                 Exchange::Answered(r) => assert!(r.success, "the server survived: {r:?}"),
                 other => panic!("the server must keep serving after a client vanishes: {other:?}"),
             }
+            channel.stop();
+        });
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn release_is_idempotent_and_never_double_closes() {
+        // Fix-round-1 #3: `release()` then `Drop` (the documented pattern)
+        // must not run a second `CloseHandle` on a handle value another
+        // live handle may have reused in the meantime.
+        let dir = temp_dir("double-release");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        channel.release();
+        // A live handle created AFTER the first release: under the old
+        // (non-idempotent) release, the second CloseHandle could close
+        // THIS handle's value — the write below would fail.
+        let mut live = std::fs::File::create(dir.join("live.txt")).unwrap();
+        channel.release(); // second release — a no-op by contract
+        drop(channel); // Drop runs release() again — still a no-op
+        use std::io::Write;
+        live.write_all(b"still alive").unwrap();
+        drop(live);
+        // The pipe's name is free again (the first release closed it).
+        assert!(matches!(ServerChannel::take(&dir).unwrap(), Take::Taken(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_past_the_cap_closes_the_connection_and_the_server_survives() {
+        // Fix-round-1 #5 (both platforms): a peer streaming bytes without
+        // `\n` past MAX_LINE_BYTES gets a typed error answer and its
+        // connection closed — unbounded accumulation could OOM the server.
+        let dir = temp_dir("line-cap");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        std::thread::scope(|s| {
+            s.spawn(|| channel.serve(ping_handler).expect("serve"));
+            let mut client = ChannelClient::connect(&path).unwrap();
+            let payload = vec![b'x'; MAX_LINE_BYTES + 4096];
+            // The server closes the connection once the cap is passed —
+            // the write may fail with the broken pipe (fine: the cap was
+            // hit and the answer is already on its way).
+            let _ = write_line(
+                client.pipe,
+                &payload,
+                Instant::now() + Duration::from_secs(10),
+            );
+            // The typed error answer arrives before the close.
+            let line = client
+                .read_line(Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            match line {
+                Some(line) => assert!(
+                    line.contains("cap"),
+                    "the overflow is answered with a typed error: {line}"
+                ),
+                None => panic!("the server must answer the overflow before closing"),
+            }
+            // The server survived: a fresh client is served.
+            match exchange(
+                &path,
+                &crate::server::Request::new("ping", json!({})),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            {
+                Exchange::Answered(r) => assert!(r.success),
+                other => panic!("the server must survive the over-cap line: {other:?}"),
+            }
+            channel.stop();
+        });
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exchange_with_a_silent_holder_times_out() {
+        // Fix-round-1 #6 (the POSIX mirror): a holder that reads the
+        // request but never answers must produce Exchange::TimedOut — the
+        // one-deadline rule. This is ALSO the first runtime check that the
+        // client's slice time-out fires on an empty-buffer read (the
+        // assumption finding 6 flagged); CI (windows-latest) is the first
+        // pass.
+        let dir = temp_dir("silent");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                channel
+                    .serve(|req| {
+                        if req.command == "hold" {
+                            // Silent past the caller's deadline.
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        Response::ok(req.id, req.command.clone(), Some(json!({})))
+                    })
+                    .expect("serve")
+            });
+            let rep = exchange(
+                &path,
+                &crate::server::Request::new("hold", json!({})),
+                Duration::from_millis(300),
+            )
+            .unwrap();
+            assert!(
+                matches!(rep, Exchange::TimedOut),
+                "the silent holder times out: {rep:?}"
+            );
+            channel.stop();
+        });
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_panicking_handler_answers_an_error_and_the_server_survives() {
+        // Fix-round-1 #7: the pipe serves synchronously — a panicking
+        // command used to unwind out of the serve loop (the POSIX side
+        // isolates per connection thread). The handler call is caught:
+        // the request gets a typed error answer, the server lives.
+        let dir = temp_dir("panic");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                channel
+                    .serve(|req| {
+                        if req.command == "panic" {
+                            panic!("the handler exploded");
+                        }
+                        Response::ok(req.id, req.command.clone(), Some(json!({})))
+                    })
+                    .expect("serve")
+            });
+            let mut client = ChannelClient::connect(&path).unwrap();
+            let r = client
+                .request(
+                    &crate::server::Request::new("panic", json!({})),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert!(!r.success);
+            assert!(r.error.unwrap().contains("panic"));
+            // The server (and the connection) survive the panic.
+            let r2 = client
+                .request(
+                    &crate::server::Request::new("ping", json!({})),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert!(r2.success);
+            client.disconnect();
             channel.stop();
         });
         channel.release();
