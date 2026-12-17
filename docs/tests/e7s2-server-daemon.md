@@ -55,6 +55,25 @@ Notes:
   dir — no orphans across a panic (a child a test already reaped is
   marked `exited` — the guard does not re-kill/re-wait the pid, closing
   the pid-reuse window).
+- **macOS CI fix** (fix-round-2, run 50125971524 — the rebased head's
+  first macOS pass): (a) **socket-path budget** — the E7S1 fix-round-3
+  class, in THIS story's e2e helper: the two failing tests' dirs
+  (`killed` 27 bytes, `sigterm` 28) put the take's 29-byte temporary
+  (`.pi-tmp-<8hex>-server.sock` + the separator) over the macOS
+  103-byte `MAX_SOCKET_PATH_BYTES` once the CI runner's TMPDIR (49 —
+  pinned by the E7S1 evidence; the failing run's own TMPDIR measures 48,
+  the same 105-byte total) is added — the serve child's typed short-path
+  guard fired (exit 1; the ready-wait fail-fast panicked). The helper now
+  uses the E7S1 shape — 6-hex suffix + short tags (binding dirs ≤ 22 →
+  temp ≤ 100, margin ≥ 3; `nobody` — 25 — never binds; the arithmetic is
+  recorded at the helper site). The code's typed guard is unchanged — it
+  was correct (the symlink short path is E7S6's); the tests comply now.
+  (b) **stderr surfacing** — the serve child's stderr was nulled, so the
+  typed startup error was invisible (it took a CI-log dig to connect the
+  exit-1 to the guard): the e2e now pipes the child's stderr (the E7S3
+  reader-thread pattern — a reader thread feeds the lines as they arrive)
+  and the ready-wait death panic includes the captured text. Linux is
+  unaffected (the 108-byte budget; the capture changes test code only).
 - **`--data-dir` on both subcommands**: the test/dev knob the e2e drives
   (a managed run never touches the real home dir); without it, both use
   the provisional platform data dir (E7S1 — provisional until E7S6 maps
