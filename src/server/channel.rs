@@ -246,9 +246,11 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
 
 /// Whether the io error is `ENOTSOCK` — a non-socket file at the path
 /// ("no socket there", p4's NOBODY set — fix-round-1 #9). The errno value
-/// differs by platform (Linux/Android 38, macOS/BSD 88); macOS/BSD report
-/// it where Linux reports ECONNREFUSED (already mapped to
-/// [`Exchange::NobodyHeld`]).
+/// differs by platform (Linux/Android 38, macOS/BSD 88). Note (fix-round-3):
+/// macOS's connect to a non-socket file actually reports ENOTCONN (38 THERE
+/// — the macOS CI's "os error 38"), not ENOTSOCK; this arm stays for the
+/// BSDs that report 88, and Linux's connect-to-a-file reports ECONNREFUSED
+/// (mapped by kind to [`Exchange::NobodyHeld`]).
 fn is_enotsock(e: &io::Error) -> bool {
     let enotsock = if cfg!(any(target_os = "linux", target_os = "android")) {
         38
@@ -256,6 +258,17 @@ fn is_enotsock(e: &io::Error) -> bool {
         88
     };
     e.raw_os_error() == Some(enotsock)
+}
+
+/// Whether the io error is `ENOTCONN` — on macOS/BSD (errno 38 THERE;
+/// ENOTSOCK is 88) connecting to a non-socket file lands here, the same
+/// "no socket there" class as ENOTSOCK (fix-round-3 — the macOS CI's
+/// exchange test saw `os error 38`, which the ENOTSOCK arm — 88 on macOS —
+/// did not match). Linux is excluded on purpose: there 38 is ENOTSOCK
+/// ([`is_enotsock`]) and connect-to-a-file reports ECONNREFUSED (mapped by
+/// kind) — this is additive macOS/BSD coverage, Linux bit-identical.
+fn is_enotconn(e: &io::Error) -> bool {
+    !cfg!(any(target_os = "linux", target_os = "android")) && e.raw_os_error() == Some(38)
 }
 
 /// One connection: NDJSON request lines in, response lines out, until EOF
@@ -785,8 +798,14 @@ pub fn exchange(path: &Path, req: &Request, timeout: Duration) -> Result<Exchang
         }
         Err(e) if is_enotsock(&e) => {
             // A non-socket file at the path: p4's NOBODY set includes
-            // ENOTSOCK — "no socket there" (fix-round-1 #9; macOS/BSD
-            // report ENOTSOCK where Linux reports the ECONNREFUSED above).
+            // ENOTSOCK — "no socket there" (fix-round-1 #9).
+            return Ok(Exchange::NobodyHeld);
+        }
+        Err(e) if is_enotconn(&e) => {
+            // macOS/BSD report ENOTCONN (errno 38 THERE) for the same
+            // non-socket path — the macOS CI's "os error 38" (fix-round-3;
+            // Linux's 38 is ENOTSOCK, mapped above, and the helper excludes
+            // Linux — Linux behavior unchanged).
             return Ok(Exchange::NobodyHeld);
         }
         Err(e) => return Err(e).with_context(|| format!("connecting to {}", path.display())),
@@ -1184,9 +1203,9 @@ mod tests {
     fn exchange_at_a_non_socket_file_is_nobody() {
         // Fix-round-1 #9: a regular file at the socket path is "no socket
         // there" (p4's NOBODY set includes ENOTSOCK) — not a hard error.
-        // Linux reports ECONNREFUSED (already NobodyHeld); macOS/BSD
-        // report ENOTSOCK (mapped by the fix) — the assertion holds on
-        // every platform.
+        // Linux reports ECONNREFUSED (mapped by kind); macOS/BSD report
+        // ENOTSOCK (88) or ENOTCONN (38 — the macOS CI's "os error 38",
+        // fix-round-3) — all mapped: the assertion holds on every platform.
         let dir = temp_dir("notsocket-exchange");
         let path = socket_path(&dir);
         std::fs::write(&path, b"not a socket").unwrap();
