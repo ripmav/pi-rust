@@ -38,6 +38,11 @@
 
 pub mod framing;
 
+#[cfg(unix)]
+mod channel;
+#[cfg(unix)]
+pub use channel::{exchange, ChannelClient, Exchange, LockPolicy, ServerChannel, Take};
+
 pub use framing::{request_from_line, response_from_line, Request, Response};
 
 use anyhow::{Context, Result};
