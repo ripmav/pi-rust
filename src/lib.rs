@@ -5,7 +5,9 @@
 //! counterpart of the upstream `createAgentSession` TypeScript SDK, see
 //! `docs/sdk.md`). E7S1 added [`server`], the p4 server-architecture
 //! foundation (the private socket channel, ADR 0008) — public as the
-//! namespace the E7 stories build on (and the E7 integration tests drive).
+//! namespace the E7 stories build on (and the E7 integration tests
+//! drive); E7S2's daemon (`serve`/`status`) stays crate-private (the
+//! binary's subcommands drive it).
 //! The rest of the modules stay crate-private: the SDK is the only
 //! supported embedding surface for agent sessions, and the CLI/RPC/TUI
 //! surfaces keep using the internals through the `pi-rust` binary.
@@ -33,6 +35,7 @@ pub(crate) mod oauth;
 pub(crate) mod prompt;
 pub(crate) mod provider;
 pub(crate) mod registry;
+pub(crate) mod server_cli;
 pub(crate) mod session;
 pub(crate) mod session_io;
 pub(crate) mod skills;
