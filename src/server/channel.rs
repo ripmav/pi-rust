@@ -1,0 +1,971 @@
+//! The private channel on POSIX: a unix domain socket at
+//! `<data-dir>/server.sock` — listener, client and the single-instance
+//! lock (E7S1; the p4 `local-socket.ts` pattern, rust-native).
+//!
+//! **Taking the socket** (the lock): listen on a temporary name beside
+//! `server.sock`, then — under a short guard (a `create_new` lockfile;
+//! p4 uses Chord's `processLock`, we stay stdlib-only) — probe the path:
+//! a live process answers the connect probe → `Held` (the server does not
+//! start); no listener answers → the file is a killed holder's → clean it
+//! up and rename the temporary into place (atomic: the path is never
+//! without a socket, and nobody else's file is removed). The cleanup is
+//! threshold-based (the brief's requirement; p4 replaces at once): a dead
+//! file older than [`LockPolicy::stale_after`] is removed immediately, a
+//! newer one is re-probed until [`LockPolicy::stale_wait`] (the probe is
+//! the primary signal — a listening socket answers `connect` the moment
+//! it is bound, before any `accept` — the threshold is the safety margin).
+//!
+//! **Release** removes the file only while it is still its own (same
+//! device + inode, the p4 guard) and runs again on `Drop` (the process's
+//! exit removes it too, p4-style).
+//!
+//! **Serving:** one thread per connection; each connection reads NDJSON
+//! request lines ([`crate::server::framing`]) and answers each with one
+//! response line until the client disconnects. [`ServerChannel::stop`]
+//! wakes the accept loop (a self-connect) and ends it.
+//!
+//! **Client:** [`ChannelClient`] (connect, request with a deadline,
+//! graceful disconnect) and the one-shot [`exchange`] — p4's
+//! `exchange`/`Reply` shape: [`Exchange::NobodyHeld`] (p4 `none`),
+//! [`Exchange::TimedOut`] (p4 `silent`), [`Exchange::Answered`]. The
+//! deadline covers write + answer (p4's one deadline for the whole
+//! answer); the connect itself is a local-socket syscall that does not
+//! block in practice (p4's async connect folds it into the deadline —
+//! documented deviation).
+//!
+//! **Trust:** the data dir is 0700 — only the owner's user can make or
+//! connect to a socket in it; every process of that user may ask, and no
+//! token travels (the p4 trust model, verbatim).
+//!
+//! **Short paths:** unix socket paths are length-limited
+//! ([`crate::server::MAX_SOCKET_PATH_BYTES`]); a too-long path fails with
+//! a typed error naming the limit. p4's symlink short path lands with
+//! E7S6, not here.
+
+use anyhow::{bail, Context, Result};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::server::framing::{request_from_line, response_from_line, Request, Response};
+use crate::server::{ensure_data_dir, socket_path, MAX_SOCKET_PATH_BYTES, SOCKET_NAME};
+
+/// The outcome of taking the channel: [`Take::Taken`] (this process holds
+/// it) or [`Take::Held`] (a live process holds it — the server must not
+/// start).
+#[derive(Debug)]
+pub enum Take {
+    /// This process took the channel; [`ServerChannel::release`] (or the
+    /// drop) removes its file.
+    Taken(ServerChannel),
+    /// A live process holds the channel (the connect probe answered).
+    Held,
+}
+
+/// The take's timing knobs. Defaults follow the p4 pattern (guard 10 s =
+/// p4's `GUARD_MS`); the stale threshold is E7S1's addition (the brief):
+/// the connect probe is the primary liveness signal, the age thresholds
+/// are the safety margin around it.
+#[derive(Debug, Clone)]
+pub struct LockPolicy {
+    /// A dead lock file at least this old is cleaned up at once.
+    pub stale_after: Duration,
+    /// A newer dead-looking file is re-probed until this deadline, then
+    /// cleaned up anyway (the probe said no listener the whole time).
+    pub stale_wait: Duration,
+    /// How long a take waits for the guard lockfile (held only for a
+    /// probe and a rename — p4's `GUARD_MS`).
+    pub guard_wait: Duration,
+}
+
+impl Default for LockPolicy {
+    fn default() -> Self {
+        LockPolicy {
+            // A listening socket answers connect the moment it is bound,
+            // so a dead file is dead at any age — 1 s keeps an immediate
+            // restart fast while the margin covers pathological cases.
+            stale_after: Duration::from_secs(1),
+            stale_wait: Duration::from_secs(5),
+            guard_wait: Duration::from_secs(10),
+        }
+    }
+}
+
+/// The held channel: the listener, its path, the file's identity (the
+/// release guard) and the stop flag.
+#[derive(Debug)]
+pub struct ServerChannel {
+    listener: UnixListener,
+    path: PathBuf,
+    /// `(dev, ino)` of the socket file this channel placed — the release
+    /// removes the file only while it is still its own (the p4 guard).
+    identity: (u64, u64),
+    stop: Arc<AtomicBool>,
+}
+
+impl ServerChannel {
+    /// Takes the channel at [`socket_path`](crate::server::socket_path) in
+    /// `data_dir` (creating the dir privately, 0700) under the default
+    /// [`LockPolicy`].
+    pub fn take(data_dir: &Path) -> Result<Take> {
+        Self::take_with(data_dir, &LockPolicy::default())
+    }
+
+    /// Takes the channel under `policy` (see the module docs for the
+    /// take/lock semantics).
+    pub fn take_with(data_dir: &Path, policy: &LockPolicy) -> Result<Take> {
+        ensure_data_dir(data_dir)
+            .context("creating the server data dir")?;
+        let path = socket_path(data_dir);
+        check_socket_path_length(&path)?;
+        let guard = TakeGuard::acquire(&path, policy)
+            .context("taking the socket take guard")?;
+        match placed(&path, policy)? {
+            Placed::Held => {
+                drop(guard);
+                Ok(Take::Held)
+            }
+            Placed::Placed { listener, identity } => {
+                drop(guard);
+                Ok(Take::Taken(ServerChannel {
+                    listener,
+                    path,
+                    identity,
+                    stop: Arc::new(AtomicBool::new(false)),
+                }))
+            }
+        }
+    }
+
+    /// The channel's socket path (`<data-dir>/server.sock`).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The accept loop: one thread per connection, each answered by
+    /// `handler` (one NDJSON request line in, one response line out, until
+    /// the client disconnects). Blocks until [`ServerChannel::stop`] (the
+    /// wake is a self-connect; the stopping connection is dropped, never
+    /// answered).
+    pub fn serve<F>(&self, handler: F) -> io::Result<()>
+    where
+        F: Fn(Request) -> Response + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        while !self.stop.load(Ordering::SeqCst) {
+            let (stream, _addr) = match self.listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if self.stop.load(Ordering::SeqCst) {
+                drop(stream); // the stop wake-up is never answered
+                break;
+            }
+            let handler = Arc::clone(&handler);
+            std::thread::spawn(move || handle_connection(stream, handler));
+        }
+        Ok(())
+    }
+
+    /// Ends [`ServerChannel::serve`] (idempotent): sets the stop flag and
+    /// wakes the accept loop with a self-connect.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // The wake-up connect: errors mean the loop already ended — fine.
+        let _ = UnixStream::connect(&self.path);
+    }
+
+    /// Removes the channel's socket file **only while it is still its
+    /// own** (same device + inode — a newer holder's file stays, the p4
+    /// guard). Idempotent; [`Drop`] runs it too.
+    pub fn release(&self) {
+        remove_own_file(&self.path, self.identity);
+    }
+}
+
+impl Drop for ServerChannel {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// One connection: NDJSON request lines in, response lines out, until EOF
+/// or a write failure. A line that decodes to no request is answered with
+/// a typed error when its `id` can be read (the bridge `error_response`
+/// habit), dropped with a corelog line when it cannot (the transport's
+/// unreadable-line habit).
+fn handle_connection(stream: UnixStream, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>) {
+    let mut reader = BufReader::new(stream.try_clone().expect("cloning the connection"));
+    let mut writer = stream;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break, // EOF: the client disconnected
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if line.trim_matches(['\r', '\n']).is_empty() {
+            continue; // blank lines are skipped (the transport convention)
+        }
+        let response = match request_from_line(&line) {
+            Ok(req) => handler(req),
+            Err(e) => match unreadable_id(&line) {
+                Some(id) => Response::err(id, "?", format!("invalid request: {e}")),
+                None => {
+                    crate::corelog::line(&format!(
+                        "[core] server channel: dropping unreadable request line: {e}"
+                    ));
+                    continue;
+                }
+            },
+        };
+        if writer
+            .write_all(response.to_line().as_bytes())
+            .and_then(|()| writer.write_all(b"\n"))
+            .and_then(|()| writer.flush())
+            .is_err()
+        {
+            break; // the client went away mid-answer
+        }
+    }
+}
+
+/// The `id` of a line that failed to decode as a request (for answering it
+/// with a typed error), if one can be read.
+fn unreadable_id(line: &str) -> Option<String> {
+    crate::server::framing::parse_object_line(line)
+        .ok()?
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The bind-and-place half of a take: the temporary socket is bound
+/// beside `path`, the path probed (live holder → [`Placed::Held`]), and
+/// the temporary renamed into place under the guard (the caller holds it).
+enum Placed {
+    Held,
+    Placed {
+        listener: UnixListener,
+        identity: (u64, u64),
+    },
+}
+
+fn placed(path: &Path, policy: &LockPolicy) -> Result<Placed> {
+    let dir = path.parent().context("the socket path has no directory")?;
+    let temp = bind_temporary(dir, path)?;
+    match place_outcome(&temp, path, policy) {
+        Ok(Outcome::Held) => {
+            let _ = std::fs::remove_file(&temp.path);
+            Ok(Placed::Held)
+        }
+        Ok(Outcome::Placed(identity)) => Ok(Placed::Placed {
+            listener: temp.listener, // the rename moved the file; the listener serves on the same inode
+            identity,
+        }),
+        Err(e) => {
+            // Every other way out (a failure, the wait's refusal): remove
+            // our own temporary file — std, unlike libuv, does not unlink
+            // the name it listened on when the listener closes.
+            let _ = std::fs::remove_file(&temp.path);
+            Err(e)
+        }
+    }
+}
+
+/// What the probe + rename decided (the caller holds the guard).
+enum Outcome {
+    Held,
+    Placed((u64, u64)), // the placed file's (dev, ino)
+}
+
+/// The probe + cleanup + rename half of [`placed`].
+fn place_outcome(temp: &Temporary, path: &Path, policy: &LockPolicy) -> Result<Outcome> {
+    match probe(path)? {
+        Probe::Live => return Ok(Outcome::Held),
+        Probe::Absent => {}
+        Probe::Stale { age } => {
+            if age >= policy.stale_after {
+                remove_dead_file(path)?;
+            } else {
+                wait_out_stale(path, policy)?;
+            }
+        }
+    }
+    // Atomic into place: the path is never without a socket, and the
+    // rename replaces whatever dead file the probe cleared (p4).
+    std::fs::rename(&temp.path, path)
+        .with_context(|| format!("renaming the temporary socket into {}", path.display()))?;
+    let md = std::fs::symlink_metadata(path)
+        .with_context(|| format!("stating the placed socket {}", path.display()))?;
+    Ok(Outcome::Placed((md.dev(), md.ino())))
+}
+
+/// The temporary socket, bound beside `path` under a short random name
+/// (p4: `.` + 9 random bytes; ours a 12-hex-digit uuid prefix — the same
+/// budget, stdlib-only uniqueness; a collision just retries the bind).
+struct Temporary {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+fn bind_temporary(dir: &Path, path: &Path) -> Result<Temporary> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(SOCKET_NAME);
+    for attempt in 0..8 {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        // 8 hex digits: 32 bits — collisions only matter between takes
+        // racing in the SAME directory (the bind retries on AlreadyExists).
+        let tmp = dir.join(format!(".pi-tmp-{}-{}", &token[..8], name));
+        check_socket_path_length(&tmp)?;
+        match UnixListener::bind(&tmp) {
+            Ok(listener) => return Ok(Temporary { listener, path: tmp }),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 7 => {
+                // Another taker's temporary (or a leftover) — another name.
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("binding the temporary socket {}", tmp.display()))
+            }
+        }
+    }
+    unreachable!("the loop either returns or bails")
+}
+
+/// What the connect probe says about the socket file at `path`.
+enum Probe {
+    /// No file there — nothing to clean up.
+    Absent,
+    /// A live process answers the connect — the channel is held.
+    Live,
+    /// The file is there but nobody listens (a killed holder's): its age.
+    Stale { age: Duration },
+}
+
+fn probe(path: &Path) -> Result<Probe> {
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Probe::Absent),
+        Err(e) => return Err(e).with_context(|| format!("stating {}", path.display())),
+    };
+    if !md.file_type().is_socket() {
+        // p4: refused, not removed — "remove it if no p4 runs there".
+        bail!(
+            "{} is not a socket; remove it if no pi-rust server runs there",
+            path.display()
+        );
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Ok(Probe::Live),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused || e.kind() == ErrorKind::NotFound => {
+            let age = file_age(path).unwrap_or(Duration::ZERO);
+            Ok(Probe::Stale { age })
+        }
+        Err(e) => Err(e).with_context(|| format!("probing the socket {}", path.display())),
+    }
+}
+
+/// The file's age (its mtime against now) — `None` when it cannot be read
+/// (a replacement mid-probe); a `None` age reads as dead-and-fresh and the
+/// wait loop re-probes, so the fail-safe direction is the slow one.
+fn file_age(path: &Path) -> Option<Duration> {
+    let md = std::fs::symlink_metadata(path).ok()?;
+    let modified = md.modified().ok()?;
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default(),
+    )
+}
+
+/// Re-probes a fresh dead-looking file until [`LockPolicy::stale_wait`]
+/// (a listener that is only moments from binding answers the probe — the
+/// threshold is the safety margin, the probe the signal); cleans up when
+/// the deadline passes with no listener.
+fn wait_out_stale(path: &Path, policy: &LockPolicy) -> Result<()> {
+    let deadline = Instant::now() + policy.stale_wait;
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        match probe(path)? {
+            Probe::Live => bail!(
+                "{} is held by a live process after all — refusing to take it",
+                path.display()
+            ),
+            Probe::Stale { age } if age >= policy.stale_after || Instant::now() >= deadline => {
+                remove_dead_file(path)?;
+                return Ok(());
+            }
+            Probe::Stale { .. } => continue, // still fresh, still dead — re-probe
+            Probe::Absent => return Ok(()), // someone else cleaned it up
+        }
+    }
+}
+
+fn remove_dead_file(path: &Path) -> Result<()> {
+    std::fs::remove_file(path)
+        .with_context(|| format!("removing the dead socket file {}", path.display()))
+}
+
+/// Removes the file at `path` only while it is still `(dev, ino)`
+/// `identity` — a newer holder's file stays (the p4 release guard).
+fn remove_own_file(path: &Path, identity: (u64, u64)) {
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.dev() == identity.0 && md.ino() == identity.1 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The short-path check: a unix socket path longer than this system
+/// binds fails here with a typed error naming the limit — p4's
+/// symlink short path is E7S6's, not this story's.
+fn check_socket_path_length(path: &Path) -> Result<()> {
+    let bytes = path.as_os_str().len(); // bytes (OsStr is the encoded path)
+    if bytes > MAX_SOCKET_PATH_BYTES {
+        bail!(
+            "the socket path {} is {bytes} bytes, longer than the {MAX_SOCKET_PATH_BYTES} this \
+             system allows; the symlink short path lands with E7S6 — use a data directory with a \
+             shorter path",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// The take guard: a `create_new` lockfile beside the socket
+/// (`.server.sock.guard`), held only for the probe + rename (p4's guard,
+/// stdlib-only instead of Chord's `processLock`). A crashed holder's guard
+/// is stale after [`LockPolicy::guard_wait`] and is taken over; a guard
+/// held longer than that fails the take with a typed error.
+struct TakeGuard {
+    #[allow(dead_code)]
+    file: File,
+    path: PathBuf,
+}
+
+impl TakeGuard {
+    fn acquire(path: &Path, policy: &LockPolicy) -> Result<Self> {
+        let guard_path = path.with_file_name(format!(".{}.guard", path.file_name().and_then(|n| n.to_str()).unwrap_or(SOCKET_NAME)));
+        let deadline = Instant::now() + policy.guard_wait;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&guard_path)
+            {
+                Ok(file) => {
+                    let mut file = file;
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(TakeGuard { file, path: guard_path });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "the take guard of {} stayed held: another process is taking the \
+                             socket",
+                            path.display()
+                        );
+                    }
+                    // A guard older than the wait is a crashed holder's — take it over.
+                    if file_age(&guard_path).map(|age| age > policy.guard_wait).unwrap_or(false) {
+                        let _ = std::fs::remove_file(&guard_path);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e).with_context(|| format!("opening the take guard {}", guard_path.display())),
+            }
+        }
+    }
+}
+
+impl Drop for TakeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A connected client of the channel: connect, request (with a deadline),
+/// graceful disconnect — one connection may carry several requests (the
+/// buffer persists between them, the server keeps answering until EOF).
+pub struct ChannelClient {
+    stream: UnixStream,
+    buf: Vec<u8>,
+}
+
+impl ChannelClient {
+    /// Connects to the channel at `path`. The connect is a local-socket
+    /// syscall (it does not block in practice — the deadline of
+    /// [`ChannelClient::request`] covers the answer, p4's one-deadline
+    /// shape); [`Exchange::NobodyHeld`]-class failures surface here as
+    /// plain io errors (`ConnectionRefused` / `NotFound`).
+    pub fn connect(path: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(path)
+            .with_context(|| format!("connecting to the channel at {}", path.display()))?;
+        Ok(ChannelClient {
+            stream,
+            buf: Vec::new(),
+        })
+    }
+
+    /// One request, answered within `timeout` (write + answer; a partial
+    /// read never restarts the deadline — p4's one-deadline rule). The
+    /// response's `id` must echo the request's (a mismatch is a typed
+    /// protocol error). A holder that stays silent past the deadline fails
+    /// with a "did not answer within the deadline" error (the one-shot
+    /// [`exchange`] reports the same as [`Exchange::TimedOut`]).
+    pub fn request(&mut self, req: &Request, timeout: Duration) -> Result<Response> {
+        let deadline = Instant::now() + timeout;
+        self.stream
+            .set_write_timeout(Some(timeout))?;
+        self.stream
+            .write_all(req.to_line().as_bytes())
+            .and_then(|()| self.stream.write_all(b"\n"))
+            .and_then(|()| self.stream.flush())
+            .with_context(|| format!("writing the request to {}", self.peer()))?;
+        let line = self
+            .read_line(deadline)
+            .with_context(|| format!("reading the answer on {}", self.peer()))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("the holder went away before answering ({})", self.peer())
+            })?;
+        let response = response_from_line(&line)
+            .with_context(|| format!("the answer on {} is no response line", self.peer()))?;
+        if response.id != req.id {
+            bail!(
+                "the answer on {} echoes id {:?}, not {:?} — protocol mismatch",
+                self.peer(),
+                response.id,
+                req.id
+            );
+        }
+        Ok(response)
+    }
+
+    /// Graceful disconnect: closes the write side (the server sees EOF and
+    /// ends its loop) and the connection.
+    pub fn disconnect(self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+    }
+
+    fn peer(&self) -> String {
+        self.stream
+            .peer_addr()
+            .map(|a| format!("{a:?}"))
+            .unwrap_or_else(|_| "the channel".into())
+    }
+
+    /// Reads one NDJSON line (trailing `\n`/`\r\n` stripped) within
+    /// `deadline`; `Ok(None)` = EOF before any byte of the line.
+    fn read_line(&mut self, deadline: Instant) -> Result<Option<String>> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(anyhow::anyhow!(
+                    "the holder did not answer within the deadline"
+                ));
+            }
+            self.stream
+                .set_read_timeout(Some(deadline - now))?;
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Ok(None), // EOF
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// What a one-shot [`exchange`] gave: the answer, no holder, or a holder
+/// that did not answer in time (p4's `none` / `silent` / `answered`).
+#[derive(Debug)]
+pub enum Exchange {
+    /// The holder answered.
+    Answered(Response),
+    /// Nobody holds the channel (also: a holder that went away before it
+    /// answered — p4's `none`).
+    NobodyHeld,
+    /// A holder did not answer within the timeout (p4's `silent`).
+    TimedOut,
+}
+
+/// Connects to `path`, asks `req`, reads the answer within `timeout`
+/// (p4's `exchange`): a channel with no holder gives
+/// [`Exchange::NobodyHeld`], a holder that stays silent gives
+/// [`Exchange::TimedOut`].
+pub fn exchange(path: &Path, req: &Request, timeout: Duration) -> Result<Exchange> {
+    let mut stream = match UnixStream::connect(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused || e.kind() == ErrorKind::NotFound => {
+            return Ok(Exchange::NobodyHeld)
+        }
+        Err(e) => return Err(e).with_context(|| format!("connecting to {}", path.display())),
+    };
+    let deadline = Instant::now() + timeout;
+    stream.set_write_timeout(Some(timeout))?;
+    if stream
+        .write_all(req.to_line().as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
+        return Ok(Exchange::NobodyHeld); // the holder went away mid-write
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            let mut line: Vec<u8> = buf.drain(..=pos).collect();
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let response = response_from_line(&String::from_utf8_lossy(&line))
+                .with_context(|| format!("{} answered no response line", path.display()))?;
+            return Ok(Exchange::Answered(response));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(Exchange::TimedOut);
+        }
+        stream.set_read_timeout(Some(deadline - now))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(Exchange::NobodyHeld), // EOF: the holder went away
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+            Err(e)
+                if e.kind() == ErrorKind::BrokenPipe || e.kind() == ErrorKind::ConnectionReset =>
+            {
+                return Ok(Exchange::NobodyHeld)
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading the answer on {}", path.display())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileTypeExt;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        // SHORT on purpose: the data dir + `/server.sock` + the take's
+        // temporary name must fit the system's socket-path limit
+        // (MAX_SOCKET_PATH_BYTES) — the very caveat the module docs record
+        // (and this environment's deep TMPDIR proves the point).
+        let d = std::env::temp_dir().join(format!(
+            "pi-e7s1-{}-{}",
+            tag,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A temp dir path that is NOT created — for the tests that let a take
+    /// create it (the 0700 rule applies to dirs pi-rust creates, not to
+    /// pre-existing ones — `ensure_data_dir` keeps an existing mode).
+    fn temp_dir_uncreated(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pi-e7s1-{}-{}",
+            tag,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ))
+    }
+
+    fn ping_handler(req: Request) -> Response {
+        match req.command.as_str() {
+            "ping" => Response::ok(req.id, "ping", Some(json!({"pong": req.params.get("n")}))),
+            "boom" => Response::err(req.id, "boom", "the handler said no"),
+            other => Response::err(req.id, other, format!("unknown command {other}")),
+        }
+    }
+
+    #[test]
+    fn take_places_the_socket_in_a_private_dir() {
+        // NOT pre-created: the take creates the dir — and THAT is the dir
+        // that gets 0700 (an existing dir keeps its mode, ensure_data_dir).
+        let dir = temp_dir_uncreated("take");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("a free dir takes");
+        };
+        assert_eq!(channel.path(), socket_path(&dir));
+        assert!(
+            std::fs::symlink_metadata(channel.path())
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "the data dir is private (0700)");
+        }
+        // The take left nothing but the socket: no temporary, no guard.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(SOCKET_NAME)]);
+        channel.release();
+        assert!(!channel.path().exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_take_sees_the_held_channel() {
+        let dir = temp_dir("held");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("first take");
+        };
+        assert!(matches!(ServerChannel::take(&dir).unwrap(), Take::Held));
+        // The held take left the holder's socket and nothing else behind.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(SOCKET_NAME)]);
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dead_holders_socket_is_cleaned_up() {
+        let dir = temp_dir("stale");
+        let path = socket_path(&dir);
+        // A killed holder's file: bound, listener dropped — the file stays,
+        // nobody listens (std does not unlink on drop).
+        let dead = UnixListener::bind(&path).unwrap();
+        drop(dead);
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("the dead file is cleaned up and the take proceeds");
+        };
+        // The new channel is live: the probe would now answer.
+        assert!(matches!(probe(&path).unwrap(), Probe::Live));
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_dead_file_is_waited_out_then_cleaned() {
+        let dir = temp_dir("stale-wait");
+        let path = socket_path(&dir);
+        let dead = UnixListener::bind(&path).unwrap();
+        drop(dead); // age ~0 < stale_after
+        let policy = LockPolicy {
+            stale_after: Duration::from_secs(3600),
+            stale_wait: Duration::from_millis(200),
+            guard_wait: Duration::from_secs(1),
+        };
+        let started = Instant::now();
+        let Take::Taken(channel) = ServerChannel::take_with(&dir, &policy).unwrap() else {
+            panic!("the fresh dead file is waited out");
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(5),
+            "the wait re-probed to the stale_wait deadline ({elapsed:?})"
+        );
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_non_socket_file_is_refused_not_removed() {
+        let dir = temp_dir("notsocket");
+        let path = socket_path(&dir);
+        std::fs::write(&path, b"not a socket").unwrap();
+        let err = ServerChannel::take(&dir).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not a socket"),
+            "the error names the refusal: {err:#}"
+        );
+        assert!(path.exists(), "the file is refused, not removed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn release_removes_only_its_own_file() {
+        let dir = temp_dir("release");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        // A newer holder's file lands at the path — bound beside, renamed
+        // over, exactly what a later take does (bind cannot land on an
+        // existing path): the old holder's release must not touch it.
+        let newer_path = dir.join(".pi-tmp-newer.sock");
+        let newer = UnixListener::bind(&newer_path).unwrap();
+        std::fs::rename(&newer_path, &path).unwrap();
+        drop(newer);
+        channel.release();
+        assert!(
+            std::fs::symlink_metadata(&path).is_ok(),
+            "a newer holder's file stays"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exchange_without_a_holder_is_nobody() {
+        let dir = temp_dir("nobody");
+        let rep = exchange(
+            &socket_path(&dir),
+            &Request::new("ping", json!({})),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(matches!(rep, Exchange::NobodyHeld));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exchange_with_a_silent_holder_times_out() {
+        let dir = temp_dir("silent");
+        let path = socket_path(&dir);
+        let listener = UnixListener::bind(&path).unwrap();
+        let holder = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Read the request, answer nothing, hold the connection.
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            std::thread::sleep(Duration::from_millis(800));
+        });
+        let rep = exchange(
+            &path,
+            &Request::new("ping", json!({})),
+            Duration::from_millis(150),
+        )
+        .unwrap();
+        assert!(matches!(rep, Exchange::TimedOut));
+        holder.join().unwrap();
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn serve_answers_requests_over_a_real_socket() {
+        let dir = temp_dir("serve");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        // Scoped thread: the channel stays borrowable for `stop()`.
+        std::thread::scope(|s| {
+            s.spawn(|| channel.serve(ping_handler).expect("serve"));
+            // One connection, several requests (the connection persists).
+            let mut client = ChannelClient::connect(&path).unwrap();
+            let r = client
+                .request(&Request::new("ping", json!({"n": 41})), Duration::from_secs(5))
+                .unwrap();
+            assert!(r.success);
+            assert_eq!(r.command, "ping");
+            assert_eq!(r.data, Some(json!({"pong": 41})));
+            let r2 = client
+                .request(&Request::new("boom", json!({})), Duration::from_secs(5))
+                .unwrap();
+            assert!(!r2.success);
+            assert_eq!(r2.error.as_deref(), Some("the handler said no"));
+            client.disconnect();
+            // The one-shot exchange shape, and an unknown command's typed
+            // error answer.
+            match exchange(&path, &Request::new("nope", json!({})), Duration::from_secs(5)).unwrap() {
+                Exchange::Answered(r) => {
+                    assert!(!r.success);
+                    assert!(r.error.unwrap().contains("unknown command"));
+                }
+                other => panic!("expected an answer, got {other:?}"),
+            }
+            channel.stop();
+        });
+        // After stop: the socket is still the holder's until release — and
+        // a fresh exchange finds nobody listening (the loop ended).
+        match exchange(&path, &Request::new("ping", json!({})), Duration::from_millis(300)).unwrap() {
+            Exchange::NobodyHeld | Exchange::TimedOut => {} // nobody answers anymore
+            other => panic!("the stopped server must not answer: {other:?}"),
+        }
+        channel.release();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_line_with_an_id_gets_a_typed_error_and_the_connection_survives() {
+        let dir = temp_dir("malformed");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        std::thread::scope(|s| {
+            s.spawn(|| channel.serve(ping_handler).expect("serve"));
+            let mut stream = UnixStream::connect(&path).unwrap();
+            // Valid JSON with a readable id but no valid request shape
+            // (no `type`) → a typed error answer ...
+            stream
+                .write_all(b"{\"id\":\"bad-1\",\"params\":{}}\n")
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["id"], json!("bad-1"));
+            assert_eq!(v["success"], json!(false));
+            assert!(v["error"].as_str().unwrap().contains("invalid request"));
+            // ... and the connection survives: the next good request is answered.
+            stream
+                .write_all(b"{\"id\":\"good-1\",\"type\":\"ping\",\"params\":{\"n\":7}}\n")
+                .unwrap();
+            let mut line2 = String::new();
+            reader.read_line(&mut line2).unwrap();
+            let v2: serde_json::Value = serde_json::from_str(&line2).unwrap();
+            assert_eq!(v2["id"], json!("good-1"));
+            assert_eq!(v2["success"], json!(true));
+            // Unparseable garbage WITHOUT an id → dropped with a corelog
+            // line (the transport's unreadable-line habit), no answer,
+            // connection alive.
+            stream.write_all(b"total garbage\n").unwrap();
+            stream
+                .write_all(b"{\"id\":\"good-2\",\"type\":\"ping\",\"params\":{}}\n")
+                .unwrap();
+            let mut line3 = String::new();
+            reader.read_line(&mut line3).unwrap();
+            let v3: serde_json::Value = serde_json::from_str(&line3).unwrap();
+            assert_eq!(v3["id"], json!("good-2"));
+            channel.stop();
+        });
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
