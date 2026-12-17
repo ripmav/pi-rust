@@ -5,6 +5,18 @@ since the first staging release is listed. Dates are tag dates.
 Entries from the first release-please release onward are generated from
 conventional commits (see `README.md` → Releases).
 
+## [1.6.0](https://github.com/ripmav/pi-rust/compare/v1.5.0...v1.6.0) (2026-12-17)
+
+
+### Features
+
+* **models-json:** E5S7 — full field parity + endpoint breadth ([#259](https://github.com/ripmav/pi-rust/issues/259)) ([435c47a](https://github.com/ripmav/pi-rust/commit/435c47add402245ecad836877b6d415d9f2af379))
+
+
+### Bug Fixes
+
+* **tui:** slash menu + picker scroll/wrap — window follows selection ([#263](https://github.com/ripmav/pi-rust/issues/263)) ([#264](https://github.com/ripmav/pi-rust/issues/264)) ([1a94189](https://github.com/ripmav/pi-rust/commit/1a941899b8bab7c0811d54efd708b779dbb95ee1))
+
 ## [1.5.0](https://github.com/ripmav/pi-rust/compare/v1.4.2...v1.5.0) (2026-12-14)
 
 
