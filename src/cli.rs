@@ -247,6 +247,10 @@ subcommands:
                             holds the session store + agent dir, answers ping/status (D27-D29)
   status [--data-dir <dir>] [--json]
                             ask the running server for its status (exit 1 when none runs)
+  supervise [--data-dir <dir>] [--agent-dir <dir>] [--session-dir <dir>]
+                            run the server under the E7S3 supervisor: detaches, leads a process
+                            group, restarts the serve child after a crash (backoff 1/2/4/8/16 s),
+                            refuses a start that will not come up; stop it with SIGINT/SIGTERM
 
 env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_OFFLINE (offline mode marker), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
@@ -337,6 +341,14 @@ pub async fn run() -> Result<i32> {
     }
     if args.first().map(String::as_str) == Some("status") {
         return crate::server_cli::status(&args[1..]);
+    }
+    // E7S3: `pi-rust supervise` — the detached supervisor (D30 entry):
+    // it WRAPS the E7S2 `serve` daemon (the child holds the store +
+    // the channel), leads its process group, restarts it after a crash
+    // (1/2/4/8/16 s backoff), refuses a start that will not come up.
+    // The control CLI (start/stop/restart/list/paths) stays E7S5.
+    if args.first().map(String::as_str) == Some("supervise") {
+        return crate::server_supervisor::supervise(&args[1..]).await;
     }
     let mut ext_dirs: Vec<String> = Vec::new();
     let mut agent_dir: Option<PathBuf> = None;
