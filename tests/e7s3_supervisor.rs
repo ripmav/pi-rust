@@ -333,6 +333,29 @@ fn kill_signal(signal: &str, pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// The hard kill by pid (the crash test's kill — cross-platform):
+/// POSIX runs the `kill` binary (`kill_signal`); Windows runs
+/// `taskkill /PID <pid> /F` (present in System32 on every Windows —
+/// there is NO `kill.exe` there: Git for Windows ships `kill` as a
+/// shell builtin, and even an MSYS2 `kill.exe` cannot signal a native
+/// `pi-rust.exe` by pid — bug-review finding 2; an ungated `kill`
+/// binary use fails the crash e2e deterministically on windows-latest).
+fn hard_kill_pid(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        kill_signal("KILL", pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let pid = pid.to_string();
+        Command::new("taskkill")
+            .args(["/PID", pid.as_str(), "/F"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
 /// Whether a pid is alive (`kill -0` — the E7S2 posture; a reaped pid
 /// reads as gone).
 fn pid_alive(pid: u32) -> bool {
@@ -402,10 +425,11 @@ fn e2e_supervise_starts_serve_and_restarts_after_crash() {
         }
     }
     // Hard-kill the serve child (no handlers run — the crash path; the
-    // supervisor owns it, the test never holds its handle).
+    // supervisor owns it, the test never holds its handle — the kill is
+    // portable: `kill -KILL` on POSIX, `taskkill /F` on Windows).
     assert!(
-        kill_signal("KILL", first_pid),
-        "kill -KILL reached the serve child"
+        hard_kill_pid(first_pid),
+        "the hard kill reached the serve child"
     );
     // The restart, confirmed by the supervisor itself: the SECOND served
     // line (the first backoff is 1 s; the budget is the loaded-runner
