@@ -41,3 +41,25 @@ Eight consts still embed Python in the Rust test sources (all pre-existing on `m
 | `PYTHON` | `tests/tui_advanced.rs:30` | `tests/harness/advanced.py` | pending |
 
 Line numbers may shift once PR #264 merges — locate the consts by name.
+
+## CI operational notes (2026-12-17)
+
+Two repo-infrastructure issues observed during the E7 stack work. Both are operational, not product, and both have workarounds — they are recorded here because they affect how CI results are read.
+
+### PR-level runs are not triggering on the stacked PRs (under investigation)
+
+On the stacked PRs (#258 → #261 → #269 → #270 → #271, each based on another open PR's branch), **only the `opened` event creates a workflow run.** These events produced no run at all (checked after 15+ minutes; the check-suites API confirms no github-actions suite was ever created for the heads):
+
+- `synchronize` — 6 attempts across #269/#270/#271 (including pushes with code changes);
+- `reopened` — 2 attempts (close+reopen with an explanatory comment);
+- `ready_for_review` / `convert_to_draft` — 1 attempt (the draft toggle on #271).
+
+What was ruled out: GitHub Status was „All Systems Operational" throughout; the head updates are logged in the PR timelines (`committed` events); `ci.yml` has no `concurrency` block; `paths-ignore` cannot explain it (the stack branches' `ci.yml` carries no ignore rules, and the PR diffs contain `.rs` files); the check-suites that DO exist on the missing heads belong to **Renovate** (`app=renovate`, `status=queued`; `renovate.json` = `config:recommended`) — and Renovate touched no branch (the remote heads match the local ones). The bot token cannot read the repo's Actions permissions (403), so the cause is not visible from the agent side. `opened` fires reliably (proven by the #270 and #271 runs).
+
+**Impact:** the stacked PRs show no PR-level checks (rollup = 0). The content is still verified by: the local gates at each head, the `opened`-triggered run (which covers the whole rebased stack), and the push-triggered run on `main` when a PR merges.
+
+**Workarounds (pick one):** (1) check the repo's Actions settings / GitHub support; (2) replace an affected PR with a fresh one (the `opened` event fires); (3) rely on the next `opened` run and the merge-push runs.
+
+### The Windows job hits the 25-minute timeout (suite growth)
+
+The `test / windows-latest` job of run `50125971524` was cancelled at **exactly** the `timeout-minutes: 25` mark — the suite has grown (three new e2e binaries with generous readiness budgets on a slow Windows runner). **Recommendation:** raise the job timeout to 40 in `ci.yml` (a separate PR onto `main`; a CI-only changeset skips CI per the #267 rule — an accepted gap). Note: the earlier Windows „cancellations" on #269 happened under the timeout mark and were infra preemptions — a different phenomenon; the pattern changed once the suite outgrew the budget.
