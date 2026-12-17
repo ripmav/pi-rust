@@ -58,8 +58,15 @@ pub struct Response {
 }
 
 impl Request {
-    /// A fresh request with a UUID v4 id.
+    /// A fresh request with a UUID v4 id. `params` must be a JSON object
+    /// (the wire invariant — the server-side decode enforces it with a
+    /// typed error; construction debug-asserts it, fix-round-1 #12: a
+    /// non-object `params` is a programming error, not a runtime shape).
     pub fn new(command: impl Into<String>, params: Value) -> Self {
+        debug_assert!(
+            params.is_object(),
+            "Request::new params must be a JSON object (the wire invariant)"
+        );
         Request {
             id: uuid::Uuid::new_v4().to_string(),
             command: command.into(),
@@ -224,6 +231,23 @@ fn encode(v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn request_new_debug_asserts_object_params() {
+        // Fix-round-1 #12: the "params always an object" invariant is
+        // debug-asserted at construction (release builds still get the
+        // server-side typed rejection from request_from_line).
+        #[cfg(debug_assertions)]
+        {
+            let result = std::panic::catch_unwind(|| Request::new("ping", json!(5)));
+            assert!(
+                result.is_err(),
+                "non-object params are a construction-time violation"
+            );
+        }
+        let r = Request::new("ping", json!({"n": 1}));
+        assert!(r.params.is_object());
+    }
 
     #[test]
     fn request_round_trip() {
