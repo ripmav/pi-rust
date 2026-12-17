@@ -28,8 +28,11 @@
 
 use pi_rust::server::{exchange, socket_path, Exchange, Request};
 use serde_json::{json, Value};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_pi-rust");
@@ -38,14 +41,21 @@ const BIN: &str = env!("CARGO_BIN_EXE_pi-rust");
 /// a loaded CI runner; the answer itself has its own 5 s deadline).
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A SHORT temp dir on purpose (the E7S1 rule — the data dir +
-/// `/server.sock` + the take's temporary name must fit the system's
-/// socket-path limit; the symlink short path is E7S6's).
+/// A SHORT temp dir on purpose (fix-round-2 — the macOS CI; the E7S1
+/// fix's arithmetic): the take binds a temporary `.pi-tmp-<8hex>-server.sock`
+/// (28 chars + the separator = 29), the macOS budget is 103 bytes
+/// (`MAX_SOCKET_PATH_BYTES`) and the CI runner's TMPDIR measures 49 — so
+/// every BINDING data dir must be ≤ 25 bytes (≲22 with margin):
+/// `pi-e7s2-e2e-<tag>-<6hex>` is ≤ 22 for every binding tag below (`e2e`,
+/// `hld`, `kl`, `sig` — temp ≤ 100, margin ≥ 3); `nobody` (25) never binds
+/// (`status` only — no socket path is constructed for it). The 6 hex
+/// digits keep the dirs unique per run; the code's typed guard stays (the
+/// symlink short path for real data dirs is E7S6's).
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "pi-e7s2-e2e-{}-{}",
         tag,
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
     ));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -61,6 +71,17 @@ struct ServeChild {
     /// Drop guard then skips its own kill/wait (re-killing an already
     /// reaped pid races with pid reuse).
     exited: bool,
+    /// The child's stderr lines (piped — the E7S3 e2e pattern): a reader
+    /// thread feeds the vec as the lines arrive (the pipe never backs up —
+    /// the child is never blocked writing stderr); the `wait_ready` death
+    /// panic joins the reader and includes the text — the typed startup
+    /// error (e.g. the short-path guard's, `main.rs`'s `[core] fatal:`
+    /// line) is otherwise invisible (fix-round-2: it took a CI-log dig to
+    /// connect the exit-1 to the guard, run 50125971524).
+    log: Arc<Mutex<Vec<String>>>,
+    /// The stderr reader thread (taken + joined on the death path for the
+    /// full text; it ends at EOF — the child's exit — on its own otherwise).
+    reader: Option<JoinHandle<()>>,
 }
 
 impl ServeChild {
@@ -84,6 +105,12 @@ impl ServeChild {
         status
     }
 
+    /// The captured stderr lines, joined (the child's own log — empty
+    /// when it wrote none).
+    fn stderr_text(&self) -> String {
+        self.log.lock().unwrap().join("\n")
+    }
+
     /// Waits until `status` answers (the server is ready); returns the
     /// status payload (`--json`).
     fn wait_ready(&mut self) -> Value {
@@ -103,12 +130,22 @@ impl ServeChild {
                     .unwrap_or_else(|e| panic!("the status answer is no JSON ({e}): {stdout}"));
             }
             // Fail fast with the child's own state when it died (a crash
-            // at startup must not cost the full ready budget).
+            // at startup must not cost the full ready budget) — AND with
+            // its stderr (the child is dead: the pipe is at EOF — join the
+            // reader for the full text; the typed startup error is the
+            // diagnosis, not the bare exit status).
             match self.child.try_wait() {
-                Ok(Some(status)) => panic!(
-                    "the serve child died before becoming ready: {status} (data dir {})",
-                    self.data_dir.display()
-                ),
+                Ok(Some(status)) => {
+                    if let Some(reader) = self.reader.take() {
+                        let _ = reader.join();
+                    }
+                    panic!(
+                        "the serve child died before becoming ready: {status} (data dir {})\n\
+                         serve stderr:\n{}",
+                        self.data_dir.display(),
+                        self.stderr_text()
+                    )
+                }
                 Ok(None) => {}
                 Err(e) => panic!("watching the serve child: {e}"),
             }
@@ -166,7 +203,7 @@ fn spawn_serve_in(data_dir: &Path, agent_dir: &Path, with_sessions: usize) -> Se
         });
         std::fs::write(sessions.join(format!("s{i}.jsonl")), format!("{header}\n")).unwrap();
     }
-    let child = Command::new(BIN)
+    let mut child = Command::new(BIN)
         .args(["serve", "--data-dir"])
         .arg(data_dir)
         .args(["--agent-dir"])
@@ -175,14 +212,30 @@ fn spawn_serve_in(data_dir: &Path, agent_dir: &Path, with_sessions: usize) -> Se
         .env_remove("PI_CODING_AGENT_SESSION_DIR")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn pi-rust serve");
+    // The E7S3 e2e pattern: a reader thread feeds the stderr lines as they
+    // arrive (the pipe never backs up); the death panic joins it for the
+    // full text.
+    let pipe = child.stderr.take().expect("the spawn piped stderr");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let feed = Arc::clone(&log);
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(pipe).lines() {
+            match line {
+                Ok(l) => feed.lock().unwrap().push(l),
+                Err(_) => break,
+            }
+        }
+    });
     ServeChild {
         child,
         data_dir: data_dir.to_path_buf(),
         agent_dir: agent_dir.to_path_buf(),
         exited: false,
+        log,
+        reader: Some(reader),
     }
 }
 
@@ -260,7 +313,7 @@ fn e2e_serve_answers_ping_and_status() {
 /// answering.
 #[test]
 fn e2e_second_serve_fails_while_the_first_runs() {
-    let mut server = spawn_serve("held", 0);
+    let mut server = spawn_serve("hld", 0);
     server.wait_ready();
     let second = Command::new(BIN)
         .args(["serve", "--data-dir"])
@@ -299,7 +352,7 @@ fn e2e_second_serve_fails_while_the_first_runs() {
 /// shared tail).
 #[test]
 fn e2e_killed_server_lock_is_cleaned_up() {
-    let mut server = spawn_serve("killed", 0);
+    let mut server = spawn_serve("kl", 0);
     server.wait_ready();
     let path = socket_path(&server.data_dir);
     #[cfg(unix)]
@@ -332,7 +385,7 @@ fn e2e_killed_server_lock_is_cleaned_up() {
 #[cfg(unix)]
 #[test]
 fn e2e_sigterm_releases_the_lock() {
-    let mut server = spawn_serve("sigterm", 0);
+    let mut server = spawn_serve("sig", 0);
     server.wait_ready();
     let path = socket_path(&server.data_dir);
     assert!(path.exists());
