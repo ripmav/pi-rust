@@ -303,7 +303,14 @@ async fn wait_for_shutdown_signal() {
 
 #[cfg(windows)]
 async fn wait_for_shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // The registration ERROR must not read as the signal (a swallowed
+    // `Err` would shut the daemon down right after startup, exit 0
+    // "clean", having served nothing) — `.expect` mirrors the POSIX
+    // lines: a contained stopper-task panic; a killed child still
+    // releases via the kernel.
+    tokio::signal::ctrl_c()
+        .await
+        .expect("registering the ctrl-c handler");
 }
 
 fn parse_serve_args(args: &[String]) -> Result<Option<ServeArgs>> {
