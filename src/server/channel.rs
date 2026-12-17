@@ -21,8 +21,15 @@
 //!
 //! **Serving:** one thread per connection; each connection reads NDJSON
 //! request lines ([`crate::server::framing`]) and answers each with one
-//! response line until the client disconnects. [`ServerChannel::stop`]
-//! wakes the accept loop (a self-connect) and ends it.
+//! response line until the client disconnects. Request lines are capped at
+//! [`MAX_LINE_BYTES`](crate::server::MAX_LINE_BYTES) (1 MiB) — an over-cap
+//! line is answered with a typed error and the connection closed
+//! (fix-round-1 #5). [`ServerChannel::stop`] wakes the accept loop (a
+//! self-connect) and ends it; connection threads are NOT joined by `stop`
+//! and neither threads nor fds are capped — a connection cap / idle read
+//! timeout is an **E7S2 concern** (fix-round-1 #10, documented).
+//! Transient accept errors (EMFILE/ENFILE under a connection burst) are
+//! retried, not fatal (fix-round-1 #10).
 //!
 //! **Client:** [`ChannelClient`] (connect, request with a deadline,
 //! graceful disconnect) and the one-shot [`exchange`] — p4's
@@ -53,7 +60,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::server::framing::{request_from_line, response_from_line, Request, Response};
-use crate::server::{ensure_data_dir, socket_path, MAX_SOCKET_PATH_BYTES, SOCKET_NAME};
+use crate::server::{
+    ensure_data_dir, socket_path, MAX_LINE_BYTES, MAX_SOCKET_PATH_BYTES, SOCKET_NAME,
+};
 
 /// The outcome of taking the channel: [`Take::Taken`] (this process holds
 /// it) or [`Take::Held`] (a live process holds it — the server must not
@@ -78,8 +87,11 @@ pub struct LockPolicy {
     /// A newer dead-looking file is re-probed until this deadline, then
     /// cleaned up anyway (the probe said no listener the whole time).
     pub stale_wait: Duration,
-    /// How long a take waits for the guard lockfile (held only for a
-    /// probe and a rename — p4's `GUARD_MS`).
+    /// How long a take waits for the guard lockfile. The guard spans the
+    /// probe, a possible stale wait AND the rename (not just a probe and a
+    /// rename — fix-round-1 #4), so this MUST exceed
+    /// [`LockPolicy::stale_wait`]; [`ServerChannel::take_with`] enforces
+    /// the invariant (p4's `GUARD_MS`).
     pub guard_wait: Duration,
 }
 
@@ -119,6 +131,19 @@ impl ServerChannel {
     /// Takes the channel under `policy` (see the module docs for the
     /// take/lock semantics).
     pub fn take_with(data_dir: &Path, policy: &LockPolicy) -> Result<Take> {
+        // Invariant (fix-round-1 #4): the guard spans the whole stale wait,
+        // so guard_wait <= stale_wait would let a second taker's age-based
+        // takeover steal the guard mid-take — two takers in probe+rename
+        // at once, the single-instance lock broken. Refuse the
+        // misconfiguration instead.
+        if policy.guard_wait <= policy.stale_wait {
+            bail!(
+                "LockPolicy invariant violated: guard_wait ({:?}) must exceed stale_wait ({:?}) \
+                 — the take guard spans the stale wait",
+                policy.guard_wait,
+                policy.stale_wait
+            );
+        }
         ensure_data_dir(data_dir).context("creating the server data dir")?;
         let path = socket_path(data_dir);
         check_socket_path_length(&path)?;
@@ -159,6 +184,14 @@ impl ServerChannel {
             let (stream, _addr) = match self.listener.accept() {
                 Ok(pair) => pair,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if is_transient_accept_error(&e) => {
+                    // EMFILE/ENFILE under a connection burst is recoverable
+                    // (fix-round-1 #10): retry after a short pause instead
+                    // of killing the server. (A connection cap / idle
+                    // timeout is an E7S2 concern — module docs.)
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             if self.stop.load(Ordering::SeqCst) {
@@ -166,7 +199,16 @@ impl ServerChannel {
                 break;
             }
             let handler = Arc::clone(&handler);
-            std::thread::spawn(move || handle_connection(stream, handler));
+            // A thread-spawn failure (resource exhaustion) costs this
+            // connection, not the serve loop (fix-round-1 #10).
+            if let Err(e) =
+                std::thread::Builder::new().spawn(move || handle_connection(stream, handler))
+            {
+                crate::corelog::line(&format!(
+                    "[core] server channel: dropping a connection — could not spawn its thread: {e}"
+                ));
+                std::thread::sleep(Duration::from_millis(50)); // no hot spin
+            }
         }
         Ok(())
     }
@@ -193,6 +235,29 @@ impl Drop for ServerChannel {
     }
 }
 
+/// Whether an accept error is a transient resource exhaustion — EMFILE
+/// (this process's fd limit) / ENFILE (system-wide) — recoverable under a
+/// connection burst (fix-round-1 #10). The errno values are stable across
+/// Linux/macOS/BSD (ENFILE 23, EMFILE 24) and the repo carries no libc
+/// dep.
+fn is_transient_accept_error(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(23) | Some(24)) // ENFILE | EMFILE
+}
+
+/// Whether the io error is `ENOTSOCK` — a non-socket file at the path
+/// ("no socket there", p4's NOBODY set — fix-round-1 #9). The errno value
+/// differs by platform (Linux/Android 38, macOS/BSD 88); macOS/BSD report
+/// it where Linux reports ECONNREFUSED (already mapped to
+/// [`Exchange::NobodyHeld`]).
+fn is_enotsock(e: &io::Error) -> bool {
+    let enotsock = if cfg!(any(target_os = "linux", target_os = "android")) {
+        38
+    } else {
+        88
+    };
+    e.raw_os_error() == Some(enotsock)
+}
+
 /// One connection: NDJSON request lines in, response lines out, until EOF
 /// or a write failure. A line that decodes to no request is answered with
 /// a typed error when its `id` can be read (the bridge `error_response`
@@ -203,10 +268,32 @@ fn handle_connection(stream: UnixStream, handler: Arc<dyn Fn(Request) -> Respons
     let mut writer = stream;
     loop {
         let mut line = String::new();
-        match reader.read_line(&mut line) {
+        // Bounded read (fix-round-1 #5): never accumulate more than
+        // MAX_LINE_BYTES for one line — a peer streaming bytes without
+        // `\n` past the cap must not grow this buffer without bound.
+        let read = (&mut reader)
+            .take(MAX_LINE_BYTES as u64)
+            .read_line(&mut line);
+        match read {
             Ok(0) => break, // EOF: the client disconnected
             Ok(_) => {}
             Err(_) => break,
+        }
+        if line.len() == MAX_LINE_BYTES && !line.ends_with('\n') {
+            // Over the cap (the read stopped at the limit with no newline):
+            // a typed error answer (best effort — the truncated line
+            // carries no parseable id) and the connection closes; the
+            // server survives.
+            let _ = writer.write_all(
+                Response::err(
+                    "?",
+                    "?",
+                    format!("the request line exceeds the {MAX_LINE_BYTES}-byte cap"),
+                )
+                .to_line()
+                .as_bytes(),
+            );
+            break;
         }
         if line.trim_matches(['\r', '\n']).is_empty() {
             continue; // blank lines are skipped (the transport convention)
@@ -371,6 +458,16 @@ fn probe(path: &Path) -> Result<Probe> {
     match UnixStream::connect(path) {
         Ok(_) => Ok(Probe::Live),
         Err(e) if e.kind() == ErrorKind::ConnectionRefused || e.kind() == ErrorKind::NotFound => {
+            // Known inherited edge (fix-round-1 #11, p4 parity): on
+            // macOS/BSD a LIVE holder with a FULL accept queue also refuses
+            // (ECONNREFUSED), where Linux says EAGAIN (the safe take
+            // failure above). ECONNREFUSED is ambiguous there — a dead file
+            // or a stalled live one — and the two cannot be told apart: a
+            // SIGSTOPped live server whose queue stays full past stale_wait
+            // can still read as dead. Left as-is (p4 inherits it verbatim,
+            // and any "ambiguous → never remove" handling would only delay
+            // the removal the stale_wait deadline performs anyway, breaking
+            // dead-socket cleanup for the common killed-holder case).
             let age = file_age(path).unwrap_or(Duration::ZERO);
             Ok(Probe::Stale { age })
         }
@@ -446,14 +543,19 @@ fn check_socket_path_length(path: &Path) -> Result<()> {
 }
 
 /// The take guard: a `create_new` lockfile beside the socket
-/// (`.server.sock.guard`), held only for the probe + rename (p4's guard,
-/// stdlib-only instead of Chord's `processLock`). A crashed holder's guard
-/// is stale after [`LockPolicy::guard_wait`] and is taken over; a guard
-/// held longer than that fails the take with a typed error.
+/// (`.server.sock.guard`), held for the probe + the possible stale wait +
+/// the rename (p4's guard, stdlib-only instead of Chord's `processLock`).
+/// A crashed holder's guard is stale after [`LockPolicy::guard_wait`] and
+/// is taken over; a guard held longer than that fails the take with a
+/// typed error. The file carries this acquisition's unique token: the drop
+/// removes only the guard that is still its own — an age-takeover guard
+/// now belongs to the new holder (fix-round-1 #4).
 struct TakeGuard {
     #[allow(dead_code)]
     file: File,
     path: PathBuf,
+    /// This acquisition's unique token (fix-round-1 #4 — the drop guard).
+    token: String,
 }
 
 impl TakeGuard {
@@ -474,10 +576,12 @@ impl TakeGuard {
             {
                 Ok(file) => {
                     let mut file = file;
-                    let _ = writeln!(file, "{}", std::process::id());
+                    let token = uuid::Uuid::new_v4().to_string();
+                    let _ = writeln!(file, "{} {token}", std::process::id());
                     return Ok(TakeGuard {
                         file,
                         path: guard_path,
+                        token,
                     });
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -509,7 +613,14 @@ impl TakeGuard {
 
 impl Drop for TakeGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Remove only OUR guard file: an age-takeover guard now belongs to
+        // the new holder (fix-round-1 #4 — the drop used to remove whatever
+        // guard file sat at the path, possibly a third taker's).
+        if let Ok(content) = std::fs::read_to_string(&self.path) {
+            if content.split_whitespace().nth(1) == Some(self.token.as_str()) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
@@ -602,7 +713,12 @@ impl ChannelClient {
                     "the holder did not answer within the deadline"
                 ));
             }
-            self.stream.set_read_timeout(Some(deadline - now))?;
+            // Floor the slice at 1 ms (fix-round-1 #8): a sub-microsecond
+            // remainder truncates to a libc `{0, 0}` timeval — and on Linux
+            // `SO_RCVTIMEO {0, 0}` means INFINITE block. The loop re-checks
+            // the real deadline anyway.
+            self.stream
+                .set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))))?;
             let mut chunk = [0u8; 4096];
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Ok(None), // EOF
@@ -638,17 +754,29 @@ pub fn exchange(path: &Path, req: &Request, timeout: Duration) -> Result<Exchang
         Err(e) if e.kind() == ErrorKind::ConnectionRefused || e.kind() == ErrorKind::NotFound => {
             return Ok(Exchange::NobodyHeld)
         }
+        Err(e) if is_enotsock(&e) => {
+            // A non-socket file at the path: p4's NOBODY set includes
+            // ENOTSOCK — "no socket there" (fix-round-1 #9; macOS/BSD
+            // report ENOTSOCK where Linux reports the ECONNREFUSED above).
+            return Ok(Exchange::NobodyHeld);
+        }
         Err(e) => return Err(e).with_context(|| format!("connecting to {}", path.display())),
     };
     let deadline = Instant::now() + timeout;
     stream.set_write_timeout(Some(timeout))?;
-    if stream
+    match stream
         .write_all(req.to_line().as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
         .and_then(|()| stream.flush())
-        .is_err()
     {
-        return Ok(Exchange::NobodyHeld); // the holder went away mid-write
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            // The write time-out fired: the holder is live but not draining
+            // — p4's `silent`, not `none` (fix-round-1 #9: the mislabel
+            // reported a stuck server as absent).
+            return Ok(Exchange::TimedOut);
+        }
+        Err(_) => return Ok(Exchange::NobodyHeld), // the holder went away mid-write
     }
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -669,7 +797,9 @@ pub fn exchange(path: &Path, req: &Request, timeout: Duration) -> Result<Exchang
         if now >= deadline {
             return Ok(Exchange::TimedOut);
         }
-        stream.set_read_timeout(Some(deadline - now))?;
+        // Floor the slice at 1 ms (fix-round-1 #8 — the `{0, 0}` timeval
+        // means infinite block on Linux; the loop re-checks the deadline).
+        stream.set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))))?;
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(Exchange::NobodyHeld), // EOF: the holder went away
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -834,6 +964,37 @@ mod tests {
     }
 
     #[test]
+    fn lock_policy_enforces_guard_wait_above_stale_wait() {
+        // Fix-round-1 #4: the take guard spans the WHOLE stale wait, so
+        // guard_wait <= stale_wait would let a second taker's age-based
+        // takeover steal the guard mid-take (two takers in probe+rename —
+        // the single-instance lock broken). take_with refuses the
+        // misconfiguration with a typed error.
+        let dir = temp_dir("policy");
+        let bad = LockPolicy {
+            stale_after: Duration::ZERO,
+            stale_wait: Duration::from_secs(10),
+            guard_wait: Duration::from_secs(5),
+        };
+        let err = ServerChannel::take_with(&dir, &bad).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("guard_wait"),
+            "the error names the invariant: {err:#}"
+        );
+        // The valid edge (guard_wait > stale_wait) takes fine.
+        let ok = LockPolicy {
+            stale_after: Duration::ZERO,
+            stale_wait: Duration::from_millis(10),
+            guard_wait: Duration::from_millis(20),
+        };
+        let Take::Taken(channel) = ServerChannel::take_with(&dir, &ok).unwrap() else {
+            panic!("the valid policy takes");
+        };
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn release_removes_only_its_own_file() {
         let dir = temp_dir("release");
         let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
@@ -890,6 +1051,73 @@ mod tests {
         assert!(matches!(rep, Exchange::TimedOut));
         holder.join().unwrap();
         std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exchange_at_a_non_socket_file_is_nobody() {
+        // Fix-round-1 #9: a regular file at the socket path is "no socket
+        // there" (p4's NOBODY set includes ENOTSOCK) — not a hard error.
+        // Linux reports ECONNREFUSED (already NobodyHeld); macOS/BSD
+        // report ENOTSOCK (mapped by the fix) — the assertion holds on
+        // every platform.
+        let dir = temp_dir("notsocket-exchange");
+        let path = socket_path(&dir);
+        std::fs::write(&path, b"not a socket").unwrap();
+        let rep = exchange(
+            &path,
+            &Request::new("ping", json!({})),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(matches!(rep, Exchange::NobodyHeld));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_past_the_cap_closes_the_connection_and_the_server_survives() {
+        // Fix-round-1 #5 (both platforms): a peer streaming bytes without
+        // `\n` past MAX_LINE_BYTES gets a typed error answer and its
+        // connection closed — unbounded accumulation could OOM the server.
+        //
+        // The payload is EXACTLY the cap (a line that runs to the cap with
+        // no newline IS over the cap — it can only continue): the server's
+        // bounded read stops at the cap, so nothing is left unread when it
+        // closes — a clean close whose answer the client deterministically
+        // reads. (A payload PAST the cap would leave the over-cap bytes
+        // unread in the kernel queue at the server's close — an
+        // ECONNRESET can overtake the best-effort answer — so the past-cap
+        // shape is asserted on the Windows side, where the pipe has no
+        // such reset.)
+        let dir = temp_dir("line-cap");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        std::thread::scope(|s| {
+            s.spawn(|| channel.serve(ping_handler).expect("serve"));
+            let mut stream = UnixStream::connect(&path).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let payload = vec![b'x'; MAX_LINE_BYTES];
+            let _ = stream.write_all(&payload);
+            // The typed error answer arrives before the (clean) close.
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("cap"), "the overflow is answered: {line}");
+            // The server survived: a fresh client is served.
+            match exchange(
+                &path,
+                &Request::new("ping", json!({})),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            {
+                Exchange::Answered(r) => assert!(r.success),
+                other => panic!("the server must survive the over-cap line: {other:?}"),
+            }
+            channel.stop();
+        });
+        channel.release();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
