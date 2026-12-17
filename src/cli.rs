@@ -3783,8 +3783,6 @@ fn resolve_session_ref(agent_dir: &Path, session_dir: Option<&str>, ref_: &str) 
     anyhow::bail!("no session {ref_}: not an existing file and no session id match under {under}")
 }
 
-/// E5S21: the session listing roots — the default `<agentDir>/sessions`
-/// plus a settings/flag `sessionDir` when set.
 /// The session-listing roots (the default `<agentDir>/sessions` + a
 /// settings/flag `sessionDir`) — shared by the CLI listing/resume paths
 /// and the E7S2 daemon's store hold (D28).
