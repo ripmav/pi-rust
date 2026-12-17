@@ -242,6 +242,11 @@ subcommands:
   mcp list                  show configured MCP servers + live state (exit 1 on failure)
   mcp login <name>          typed rejection: OAuth sign-in ships with E3S6 (D17 backlog)
   mcp logout <name>         typed rejection: OAuth sign-out ships with E3S6 (D17 backlog)
+  serve [--data-dir <dir>] [--agent-dir <dir>] [--session-dir <dir>]
+                            run the server daemon in the foreground (E7S2): takes the socket lock,
+                            holds the session store + agent dir, answers ping/status (D27-D29)
+  status [--data-dir <dir>] [--json]
+                            ask the running server for its status (exit 1 when none runs)
 
 env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_OFFLINE (offline mode marker), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
@@ -322,6 +327,16 @@ pub async fn run() -> Result<i32> {
     if args.first().map(String::as_str) == Some("mcp") {
         let cwd = std::env::current_dir().context("cwd")?;
         return crate::mcp_cli::run(&args[1..], &cwd, None).await;
+    }
+    // E7S2: `pi-rust serve` — the server daemon (foreground per D29; the
+    // socket lock + the lean hold + ping/status per D27/D28) and
+    // `pi-rust status` — its client. The control CLI (start/stop/
+    // restart/list/paths) stays E7S5; D27–D29 stay open for confirmation.
+    if args.first().map(String::as_str) == Some("serve") {
+        return crate::server_cli::serve(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("status") {
+        return crate::server_cli::status(&args[1..]);
     }
     let mut ext_dirs: Vec<String> = Vec::new();
     let mut agent_dir: Option<PathBuf> = None;
@@ -3770,7 +3785,10 @@ fn resolve_session_ref(agent_dir: &Path, session_dir: Option<&str>, ref_: &str) 
 
 /// E5S21: the session listing roots — the default `<agentDir>/sessions`
 /// plus a settings/flag `sessionDir` when set.
-fn listing_roots(agent_dir: &Path, session_dir: Option<&str>) -> Vec<PathBuf> {
+/// The session-listing roots (the default `<agentDir>/sessions` + a
+/// settings/flag `sessionDir`) — shared by the CLI listing/resume paths
+/// and the E7S2 daemon's store hold (D28).
+pub(crate) fn listing_roots(agent_dir: &Path, session_dir: Option<&str>) -> Vec<PathBuf> {
     let mut roots = vec![agent_dir.join("sessions")];
     if let Some(custom) = crate::config::normalized_session_dir(session_dir) {
         roots.push(custom);
