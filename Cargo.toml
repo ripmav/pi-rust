@@ -46,6 +46,12 @@ pi-ext = { path = "pi-ext" }
 # target: the Linux/macOS builds never compile or link it.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    # REQUIRED despite no security API being called: windows-sys 0.61 gates
+    # CreateFileW / CreateNamedPipeW behind Win32_Security (their signatures
+    # carry *const SECURITY_ATTRIBUTES). Removing it (completeness review F2)
+    # broke the Windows build — fix-round-1 restored it (verified via the
+    # x86_64-pc-windows-msvc cross-check).
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",
