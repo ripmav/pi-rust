@@ -357,6 +357,16 @@ impl Starts {
     }
 }
 
+/// The give-up line after the failed-start retries (p4's end-why —
+/// `supervisor.ts:206`: "the server died before it served N times in a
+/// row; giving up"; N = the failed count at give-up — p4's `tries` =
+/// TRIES + 1, the same as here). The `Died` arm prints THIS instead of
+/// the first-start refusal wording: a give-up is a restart that never
+/// came back, not a first start that will not start.
+fn give_up_line(failed: usize) -> String {
+    format!("the server died before it served {failed} times in a row; giving up")
+}
+
 /// The p4 `exit N` / `signal S` wording for one start's end (the log
 /// line's tail — a signal death names the signal, not a code).
 fn ended_how(status: &ExitStatus) -> String {
@@ -671,7 +681,13 @@ fn run_supervision(parsed: SuperviseArgs, state: Arc<SupervisorState>) -> Result
                 };
                 match starts.next(&ended) {
                     Action::End(code) => {
-                        if code != 0 {
+                        if starts.failed > FAILED_START_TRIES {
+                            // The give-up after the TRIES retries (p4's
+                            // end-why): a restart that never came back is
+                            // NOT a first-start refusal — the p4 wording,
+                            // not the refusal line (bug-review finding 3).
+                            say(&give_up_line(starts.failed));
+                        } else if code != 0 {
                             say(&format!(
                                 "the server did not come up ({}) — refusing to start a build that will not start",
                                 ended.how
@@ -1138,6 +1154,20 @@ mod tests {
         // A failed answer is never served.
         let failed = Response::err("1", "ping", "no");
         assert!(!answer_is_own_served(&failed, 4242));
+    }
+
+    /// The give-up wording (p4's end-why — `supervisor.ts:206`): the
+    /// TRIES give-up path says THIS, not the first-start refusal (S-09
+    /// asserts the Action; this pins the line — bug-review finding 3).
+    #[test]
+    fn the_give_up_line_is_p4s_wording() {
+        // The failed count at give-up: TRIES + 1 (the retry that just
+        // failed past the limit — p4's `tries` = `#failed.length` after
+        // the push, the same).
+        assert_eq!(
+            give_up_line(FAILED_START_TRIES + 1),
+            "the server died before it served 6 times in a row; giving up"
+        );
     }
 
     /// The process-group helpers (POSIX): the group-kill safety gate —
