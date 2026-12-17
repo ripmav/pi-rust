@@ -103,7 +103,11 @@ impl Response {
     }
 
     /// A failure response (the bridge `error_response` shape).
-    pub fn err(id: impl Into<String>, command: impl Into<String>, error: impl Into<String>) -> Self {
+    pub fn err(
+        id: impl Into<String>,
+        command: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
         let id = id.into();
         let command = command.into();
         let error = error.into();
@@ -262,15 +266,15 @@ mod tests {
     #[test]
     fn request_malformed_lines_are_typed_errors() {
         for bad in [
-            "",                        // blank (the loop skips these before decoding)
-            "   ",                     // whitespace-only
-            "not json",                // no JSON
-            "[1,2]",                   // no object
-            r#"{"type":"ping"}"#,      // no id
-            r#"{"id":"","type":"p"}"#, // empty id
-            r#"{"id":7,"type":"p"}"#,  // non-string id
-            r#"{"id":"x"}"#,           // no type
-            r#"{"id":"x","type":7}"#,  // non-string type
+            "",                                    // blank (the loop skips these before decoding)
+            "   ",                                 // whitespace-only
+            "not json",                            // no JSON
+            "[1,2]",                               // no object
+            r#"{"type":"ping"}"#,                  // no id
+            r#"{"id":"","type":"p"}"#,             // empty id
+            r#"{"id":7,"type":"p"}"#,              // non-string id
+            r#"{"id":"x"}"#,                       // no type
+            r#"{"id":"x","type":7}"#,              // non-string type
             r#"{"id":"x","type":"p","params":5}"#, // params not an object
         ] {
             assert!(

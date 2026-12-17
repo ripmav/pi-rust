@@ -119,12 +119,10 @@ impl ServerChannel {
     /// Takes the channel under `policy` (see the module docs for the
     /// take/lock semantics).
     pub fn take_with(data_dir: &Path, policy: &LockPolicy) -> Result<Take> {
-        ensure_data_dir(data_dir)
-            .context("creating the server data dir")?;
+        ensure_data_dir(data_dir).context("creating the server data dir")?;
         let path = socket_path(data_dir);
         check_socket_path_length(&path)?;
-        let guard = TakeGuard::acquire(&path, policy)
-            .context("taking the socket take guard")?;
+        let guard = TakeGuard::acquire(&path, policy).context("taking the socket take guard")?;
         match placed(&path, policy)? {
             Placed::Held => {
                 drop(guard);
@@ -317,7 +315,10 @@ struct Temporary {
 }
 
 fn bind_temporary(dir: &Path, path: &Path) -> Result<Temporary> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(SOCKET_NAME);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(SOCKET_NAME);
     for attempt in 0..8 {
         let token = uuid::Uuid::new_v4().simple().to_string();
         // 8 hex digits: 32 bits — collisions only matter between takes
@@ -325,13 +326,19 @@ fn bind_temporary(dir: &Path, path: &Path) -> Result<Temporary> {
         let tmp = dir.join(format!(".pi-tmp-{}-{}", &token[..8], name));
         check_socket_path_length(&tmp)?;
         match UnixListener::bind(&tmp) {
-            Ok(listener) => return Ok(Temporary { listener, path: tmp }),
+            Ok(listener) => {
+                return Ok(Temporary {
+                    listener,
+                    path: tmp,
+                })
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 7 => {
                 // Another taker's temporary (or a leftover) — another name.
                 continue;
             }
             Err(e) => {
-                return Err(e).with_context(|| format!("binding the temporary socket {}", tmp.display()))
+                return Err(e)
+                    .with_context(|| format!("binding the temporary socket {}", tmp.display()))
             }
         }
     }
@@ -402,7 +409,7 @@ fn wait_out_stale(path: &Path, policy: &LockPolicy) -> Result<()> {
                 return Ok(());
             }
             Probe::Stale { .. } => continue, // still fresh, still dead — re-probe
-            Probe::Absent => return Ok(()), // someone else cleaned it up
+            Probe::Absent => return Ok(()),  // someone else cleaned it up
         }
     }
 }
@@ -451,7 +458,12 @@ struct TakeGuard {
 
 impl TakeGuard {
     fn acquire(path: &Path, policy: &LockPolicy) -> Result<Self> {
-        let guard_path = path.with_file_name(format!(".{}.guard", path.file_name().and_then(|n| n.to_str()).unwrap_or(SOCKET_NAME)));
+        let guard_path = path.with_file_name(format!(
+            ".{}.guard",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(SOCKET_NAME)
+        ));
         let deadline = Instant::now() + policy.guard_wait;
         loop {
             match OpenOptions::new()
@@ -463,7 +475,10 @@ impl TakeGuard {
                 Ok(file) => {
                     let mut file = file;
                     let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(TakeGuard { file, path: guard_path });
+                    return Ok(TakeGuard {
+                        file,
+                        path: guard_path,
+                    });
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     if Instant::now() >= deadline {
@@ -474,12 +489,19 @@ impl TakeGuard {
                         );
                     }
                     // A guard older than the wait is a crashed holder's — take it over.
-                    if file_age(&guard_path).map(|age| age > policy.guard_wait).unwrap_or(false) {
+                    if file_age(&guard_path)
+                        .map(|age| age > policy.guard_wait)
+                        .unwrap_or(false)
+                    {
                         let _ = std::fs::remove_file(&guard_path);
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(e) => return Err(e).with_context(|| format!("opening the take guard {}", guard_path.display())),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("opening the take guard {}", guard_path.display())
+                    })
+                }
             }
         }
     }
@@ -522,8 +544,7 @@ impl ChannelClient {
     /// [`exchange`] reports the same as [`Exchange::TimedOut`]).
     pub fn request(&mut self, req: &Request, timeout: Duration) -> Result<Response> {
         let deadline = Instant::now() + timeout;
-        self.stream
-            .set_write_timeout(Some(timeout))?;
+        self.stream.set_write_timeout(Some(timeout))?;
         self.stream
             .write_all(req.to_line().as_bytes())
             .and_then(|()| self.stream.write_all(b"\n"))
@@ -581,8 +602,7 @@ impl ChannelClient {
                     "the holder did not answer within the deadline"
                 ));
             }
-            self.stream
-                .set_read_timeout(Some(deadline - now))?;
+            self.stream.set_read_timeout(Some(deadline - now))?;
             let mut chunk = [0u8; 4096];
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Ok(None), // EOF
@@ -660,7 +680,9 @@ pub fn exchange(path: &Path, req: &Request, timeout: Duration) -> Result<Exchang
             {
                 return Ok(Exchange::NobodyHeld)
             }
-            Err(e) => return Err(e).with_context(|| format!("reading the answer on {}", path.display())),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading the answer on {}", path.display()))
+            }
         }
     }
 }
@@ -714,12 +736,10 @@ mod tests {
             panic!("a free dir takes");
         };
         assert_eq!(channel.path(), socket_path(&dir));
-        assert!(
-            std::fs::symlink_metadata(channel.path())
-                .unwrap()
-                .file_type()
-                .is_socket()
-        );
+        assert!(std::fs::symlink_metadata(channel.path())
+            .unwrap()
+            .file_type()
+            .is_socket());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -762,12 +782,10 @@ mod tests {
         // nobody listens (std does not unlink on drop).
         let dead = UnixListener::bind(&path).unwrap();
         drop(dead);
-        assert!(
-            std::fs::symlink_metadata(&path)
-                .unwrap()
-                .file_type()
-                .is_socket()
-        );
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_socket());
         let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
             panic!("the dead file is cleaned up and the take proceeds");
         };
@@ -888,7 +906,10 @@ mod tests {
             // One connection, several requests (the connection persists).
             let mut client = ChannelClient::connect(&path).unwrap();
             let r = client
-                .request(&Request::new("ping", json!({"n": 41})), Duration::from_secs(5))
+                .request(
+                    &Request::new("ping", json!({"n": 41})),
+                    Duration::from_secs(5),
+                )
                 .unwrap();
             assert!(r.success);
             assert_eq!(r.command, "ping");
@@ -901,7 +922,13 @@ mod tests {
             client.disconnect();
             // The one-shot exchange shape, and an unknown command's typed
             // error answer.
-            match exchange(&path, &Request::new("nope", json!({})), Duration::from_secs(5)).unwrap() {
+            match exchange(
+                &path,
+                &Request::new("nope", json!({})),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            {
                 Exchange::Answered(r) => {
                     assert!(!r.success);
                     assert!(r.error.unwrap().contains("unknown command"));
@@ -912,7 +939,13 @@ mod tests {
         });
         // After stop: the socket is still the holder's until release — and
         // a fresh exchange finds nobody listening (the loop ended).
-        match exchange(&path, &Request::new("ping", json!({})), Duration::from_millis(300)).unwrap() {
+        match exchange(
+            &path,
+            &Request::new("ping", json!({})),
+            Duration::from_millis(300),
+        )
+        .unwrap()
+        {
             Exchange::NobodyHeld | Exchange::TimedOut => {} // nobody answers anymore
             other => panic!("the stopped server must not answer: {other:?}"),
         }

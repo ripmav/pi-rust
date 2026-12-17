@@ -16,14 +16,14 @@
 //! matrix at `docs/tests/e7s1-socket-channel.md` maps them).
 
 use pi_rust::server::{
-    ensure_data_dir, exchange, socket_path, ChannelClient, Exchange, LockPolicy, Request,
-    Response, ServerChannel, Take,
+    ensure_data_dir, exchange, socket_path, ChannelClient, Exchange, LockPolicy, Request, Response,
+    ServerChannel, Take,
 };
 use serde_json::json;
-use std::path::PathBuf;
-use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// A SHORT temp dir on purpose: the data dir + `/server.sock` + the take's
 /// temporary name must fit the system's socket-path limit (the E7S1
@@ -80,7 +80,10 @@ fn e2e_connect_ask_answer_over_a_real_socket() {
         // Ask + answer, several requests on one connection.
         let mut client = ChannelClient::connect(&path).unwrap();
         let r = client
-            .request(&Request::new("ping", json!({"n": 41})), Duration::from_secs(10))
+            .request(
+                &Request::new("ping", json!({"n": 41})),
+                Duration::from_secs(10),
+            )
             .unwrap();
         assert!(r.success, "the ping answers: {r:?}");
         assert_eq!(r.command, "ping");
@@ -91,7 +94,12 @@ fn e2e_connect_ask_answer_over_a_real_socket() {
         assert!(!r2.success);
         assert_eq!(r2.error.as_deref(), Some("the handler said no"));
         // The typed unknown-command error (the handler's shape).
-        match exchange(&path, &Request::new("nope", json!({})), Duration::from_secs(10)).unwrap()
+        match exchange(
+            &path,
+            &Request::new("nope", json!({})),
+            Duration::from_secs(10),
+        )
+        .unwrap()
         {
             Exchange::Answered(r) => {
                 assert!(!r.success);
@@ -125,7 +133,13 @@ fn e2e_second_instance_detects_the_running_server() {
     let path = channel.path().to_path_buf();
     std::thread::scope(|s| {
         s.spawn(|| channel.serve(ping_handler).expect("serve"));
-        match exchange(&path, &Request::new("ping", json!({})), Duration::from_secs(10)).unwrap() {
+        match exchange(
+            &path,
+            &Request::new("ping", json!({})),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        {
             Exchange::Answered(r) => assert!(r.success),
             other => panic!("the running server answers: {other:?}"),
         }
@@ -160,7 +174,13 @@ fn e2e_stale_lock_is_cleaned_up() {
     let p = channel.path().to_path_buf();
     std::thread::scope(|s| {
         s.spawn(|| channel.serve(ping_handler).expect("serve"));
-        match exchange(&p, &Request::new("ping", json!({})), Duration::from_secs(10)).unwrap() {
+        match exchange(
+            &p,
+            &Request::new("ping", json!({})),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        {
             Exchange::Answered(r) => assert!(r.success),
             other => panic!("the new server answers: {other:?}"),
         }
@@ -176,8 +196,12 @@ fn e2e_stale_lock_is_cleaned_up() {
 fn e2e_exchange_without_a_holder_is_nobody() {
     let dir = temp_dir("nobody");
     ensure_data_dir(&dir).unwrap();
-    match exchange(&socket_path(&dir), &Request::new("ping", json!({})), Duration::from_millis(500))
-        .unwrap()
+    match exchange(
+        &socket_path(&dir),
+        &Request::new("ping", json!({})),
+        Duration::from_millis(500),
+    )
+    .unwrap()
     {
         Exchange::NobodyHeld => {}
         other => panic!("expected NobodyHeld, got {other:?}"),
@@ -206,7 +230,10 @@ fn e2e_framing_round_trips_nested_and_unicode_params() {
         let params = json!({"text": "grüße\nzwei zeilen", "nested": {"a": [1, 2, {"b": null}]}});
         let mut client = ChannelClient::connect(&path).unwrap();
         let r = client
-            .request(&Request::new("echo", params.clone()), Duration::from_secs(10))
+            .request(
+                &Request::new("echo", params.clone()),
+                Duration::from_secs(10),
+            )
             .unwrap();
         assert!(r.success);
         assert_eq!(r.data, Some(params));
