@@ -872,15 +872,19 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::FileTypeExt;
 
+    /// The dir-name budget (fix-round-3 — the macOS CI): the take binds a
+    /// temporary `.pi-tmp-<8hex>-server.sock` (28 chars + the separator =
+    /// 29), the macOS budget is 103 bytes (MAX_SOCKET_PATH_BYTES) and the
+    /// CI runner's TMPDIR measures 49 — so the data dir must be ≤ 25 bytes
+    /// (≲24 with margin): `pi-e7s1-<tag>-<6hex>` is ≤ 22 for the short
+    /// tags below (temp ≤ 100, margin ≥ 3). The 6 hex digits keep the dirs
+    /// unique per run (each tag is one test); the symlink short path for
+    /// deep data dirs is E7S6's — the code's typed guard stays.
     fn temp_dir(tag: &str) -> PathBuf {
-        // SHORT on purpose: the data dir + `/server.sock` + the take's
-        // temporary name must fit the system's socket-path limit
-        // (MAX_SOCKET_PATH_BYTES) — the very caveat the module docs record
-        // (and this environment's deep TMPDIR proves the point).
         let d = std::env::temp_dir().join(format!(
             "pi-e7s1-{}-{}",
             tag,
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -888,12 +892,13 @@ mod tests {
 
     /// A temp dir path that is NOT created — for the tests that let a take
     /// create it (the 0700 rule applies to dirs pi-rust creates, not to
-    /// pre-existing ones — `ensure_data_dir` keeps an existing mode).
+    /// pre-existing ones — `ensure_data_dir` keeps an existing mode). Same
+    /// short-name shape (and budget) as [`temp_dir`].
     fn temp_dir_uncreated(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "pi-e7s1-{}-{}",
             tag,
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
         ))
     }
 
@@ -975,7 +980,7 @@ mod tests {
 
     #[test]
     fn a_fresh_dead_file_is_waited_out_then_cleaned() {
-        let dir = temp_dir("stale-wait");
+        let dir = temp_dir("sw");
         let path = socket_path(&dir);
         let dead = UnixListener::bind(&path).unwrap();
         drop(dead); // age ~0 < stale_after
@@ -999,7 +1004,7 @@ mod tests {
 
     #[test]
     fn a_non_socket_file_is_refused_not_removed() {
-        let dir = temp_dir("notsocket");
+        let dir = temp_dir("ns");
         let path = socket_path(&dir);
         std::fs::write(&path, b"not a socket").unwrap();
         let err = ServerChannel::take(&dir).unwrap_err();
@@ -1052,7 +1057,7 @@ mod tests {
         // policy the test above calls the valid edge). The valid-edge test
         // itself stays untouched: the threshold only matters with a stale
         // guard file + a concurrent taker, which that test does not create.
-        let dir = temp_dir("guard-margin");
+        let dir = temp_dir("gm");
         let guard_path = socket_path(&dir).with_file_name(".server.sock.guard");
         let policy = LockPolicy {
             stale_after: Duration::ZERO,
@@ -1105,7 +1110,7 @@ mod tests {
         // threads — the mismatch branch (the fix's actual point) AND the
         // matching twin (the normal path every take test exercises
         // indirectly).
-        let dir = temp_dir("guard-token");
+        let dir = temp_dir("gt");
         let guard_path = socket_path(&dir).with_file_name(".server.sock.guard");
         // The mismatch: the file at the path carries a FOREIGN token (the
         // new holder's) — our drop must leave it alone.
@@ -1206,7 +1211,7 @@ mod tests {
         // Linux reports ECONNREFUSED (mapped by kind); macOS/BSD report
         // ENOTSOCK (88) or ENOTCONN (38 — the macOS CI's "os error 38",
         // fix-round-3) — all mapped: the assertion holds on every platform.
-        let dir = temp_dir("notsocket-exchange");
+        let dir = temp_dir("nsx");
         let path = socket_path(&dir);
         std::fs::write(&path, b"not a socket").unwrap();
         let rep = exchange(
@@ -1234,7 +1239,7 @@ mod tests {
         // ECONNRESET can overtake the best-effort answer — so the past-cap
         // shape is asserted on the Windows side, where the pipe has no
         // such reset.)
-        let dir = temp_dir("line-cap");
+        let dir = temp_dir("lcap");
         let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
             panic!("take");
         };
@@ -1337,7 +1342,7 @@ mod tests {
 
     #[test]
     fn a_malformed_line_with_an_id_gets_a_typed_error_and_the_connection_survives() {
-        let dir = temp_dir("malformed");
+        let dir = temp_dir("badline");
         let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
             panic!("take");
         };
