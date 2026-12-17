@@ -205,8 +205,15 @@ impl ServerChannel {
                 unsafe { DisconnectNamedPipe(self.pipe) };
                 break;
             }
-            serve_connection(self.pipe, &handler)?;
+            let served = serve_connection(self.pipe, &handler);
             unsafe { DisconnectNamedPipe(self.pipe) };
+            if let Err(e) = served {
+                // One connection's failure must not end the whole serve loop
+                // (fix-round-1 #1): log it and keep serving.
+                crate::corelog::line(&format!(
+                    "[core] server channel: connection ended with an error: {e}"
+                ));
+            }
         }
         Ok(())
     }
@@ -263,8 +270,9 @@ impl Drop for ServerChannel {
 
 /// One connection, served to completion: NDJSON request lines in (a
 /// `ReadFile` chunk may hold several lines or half of one), response lines
-/// out, until the client closes (`ERROR_BROKEN_PIPE`/`ERROR_NO_DATA`), its
-/// IO is cancelled ([`ServerChannel::stop`]) or a write fails.
+/// out, until the client closes (`ERROR_BROKEN_PIPE`/`ERROR_NO_DATA` — on
+/// either side, read or write) or its IO is cancelled
+/// ([`ServerChannel::stop`]).
 fn serve_connection(
     pipe: PipeHandle,
     handler: &Arc<dyn Fn(crate::server::Request) -> Response + Send + Sync>,
@@ -292,7 +300,15 @@ fn serve_connection(
                     }
                 },
             };
-            write_all(pipe, format!("{}\n", response.to_line()).as_bytes())?;
+            if let Err(e) = write_all(pipe, format!("{}\n", response.to_line()).as_bytes()) {
+                // A client that closed mid-answer is a NORMAL connection end
+                // on the write path too (fix-round-1 #1 — it used to kill
+                // the whole serve loop): mirror the read path's errors.
+                if is_client_gone(&e) {
+                    return Ok(());
+                }
+                return Err(e);
+            }
         }
         let mut got = 0u32;
         let ok = unsafe {
@@ -319,6 +335,18 @@ fn serve_connection(
         }
         buf.extend_from_slice(&chunk[..got as usize]);
     }
+}
+
+/// Whether an io error is the "client is gone" / stop-cancel family — the
+/// normal connection end on the WRITE path, mirroring the read path's
+/// handling of the same Win32 errors (fix-round-1 #1).
+fn is_client_gone(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(c) if c == ERROR_BROKEN_PIPE as i32
+            || c == ERROR_NO_DATA as i32
+            || c == ERROR_OPERATION_ABORTED as i32
+    )
 }
 
 /// The `id` of a line that failed to decode as a request (for answering it
@@ -771,6 +799,59 @@ mod tests {
             Exchange::NobodyHeld | Exchange::TimedOut => {}
             other => panic!("the stopped server must not answer: {other:?}"),
         }
+        channel.release();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_client_closing_mid_answer_does_not_kill_the_server() {
+        // Fix-round-1 #1 (HIGH): a client that closes mid-answer
+        // (fire-and-forget, or its deadline expired) made `WriteFile` fail
+        // ERROR_BROKEN_PIPE, which propagated out of `serve` — the server
+        // stopped serving EVERY subsequent client. The write path now ends
+        // the connection normally; this test proves the server survives.
+        let dir = temp_dir("client-gone");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                channel
+                    .serve(|req| {
+                        if req.command == "slow" {
+                            // The client is long gone by the time the
+                            // answer is written — WriteFile hits the
+                            // broken-pipe path.
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                        Response::ok(req.id, req.command.clone(), Some(json!({"pong": true})))
+                    })
+                    .expect("serve")
+            });
+            // Client 1: ask `slow`, then close WITHOUT reading the answer.
+            let mut client = ChannelClient::connect(&path).unwrap();
+            let req = crate::server::Request::new("slow", json!({}));
+            write_line(
+                client.pipe,
+                req.to_line().as_bytes(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+            client.disconnect();
+            // The server keeps serving: the NEXT client is answered.
+            match exchange(
+                &path,
+                &crate::server::Request::new("ping", json!({})),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            {
+                Exchange::Answered(r) => assert!(r.success, "the server survived: {r:?}"),
+                other => panic!("the server must keep serving after a client vanishes: {other:?}"),
+            }
+            channel.stop();
+        });
         channel.release();
         std::fs::remove_dir_all(&dir).unwrap();
     }
