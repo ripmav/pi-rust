@@ -27,14 +27,19 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// A SHORT temp dir on purpose: the data dir + `/server.sock` + the take's
-/// temporary name must fit the system's socket-path limit (the E7S1
-/// short-path caveat — `src/server/mod.rs`; the symlink fix is E7S6's).
+/// A SHORT temp dir on purpose (fix-round-3 — the macOS CI): the take binds
+/// a temporary `.pi-tmp-<8hex>-server.sock` (29 bytes with the separator)
+/// and the macOS budget is 103 bytes (`MAX_SOCKET_PATH_BYTES`) with the CI
+/// runner's TMPDIR at 49 — the data dir must be ≤ 25 bytes (≲24 with
+/// margin); `pi-e7s1-e2e-<tag>-<6hex>` is ≤ 24 for every binding tag below
+/// (temp ≤ 102; `nobody` — 25 — never binds). The deep-TMPDIR caveat is
+/// `src/server/mod.rs`'s; the symlink short path for real data dirs is
+/// E7S6's — the code's typed guard stays.
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "pi-e7s1-e2e-{}-{}",
         tag,
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
     ));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -215,7 +220,7 @@ fn e2e_exchange_without_a_holder_is_nobody() {
 /// framing's escape rules end to end).
 #[test]
 fn e2e_framing_round_trips_nested_and_unicode_params() {
-    let dir = temp_dir("framing");
+    let dir = temp_dir("frame");
     let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
         panic!("take");
     };
