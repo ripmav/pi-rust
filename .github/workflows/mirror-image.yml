@@ -1,0 +1,55 @@
+# Mirrors node:26-bookworm from Docker Hub to GHCR.
+#
+# Why: Docker Hub anonymous pulls are rate-limited per IP, and GitHub's shared
+# runner IPs are shared — the fresh-clone container job failed sporadically
+# with „authentication required - incorrect username or password" (a 401
+# masquerading a rate limit). Pulling from ghcr.io avoids that: Actions
+# authenticates there with GITHUB_TOKEN.
+# User rule 2026-12-16: GHCR mirror whenever possible + regular freshness
+# check (see the global AGENTS.md section „GHCR mirrors for CI container
+# images").
+#
+# Freshness: weekly cron (Mondays 05:00 UTC) + manual workflow_dispatch. The
+# job compares the manifest digest on Docker Hub with the mirror's and updates
+# the mirror via a registry-side copy (buildx imagetools create) when they
+# differ — the multi-arch index is preserved and nothing is pulled locally.
+name: mirror-image
+
+on:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  mirror:
+    name: mirror node:26-bookworm to ghcr.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Compare digests (Docker Hub vs GHCR mirror)
+        id: compare
+        run: |
+          HUB="$(docker buildx imagetools inspect node:26-bookworm 2>/dev/null | sed -n 's/^Digest:[[:space:]]*//p' | head -1)"
+          GHCR="$(docker buildx imagetools inspect ghcr.io/ripmav/pi-rust/node:26-bookworm 2>/dev/null | sed -n 's/^Digest:[[:space:]]*//p' | head -1)"
+          echo "hub=${HUB:-none}"
+          echo "ghcr=${GHCR:-none}"
+          if [ -z "$HUB" ]; then
+            echo "::error::could not resolve node:26-bookworm on Docker Hub"
+            exit 1
+          fi
+          if [ "$HUB" != "$GHCR" ]; then
+            echo "update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update mirror (registry-side copy, preserves the multi-arch index)
+        if: steps.compare.outputs.update == 'true'
+        run: docker buildx imagetools create -t ghcr.io/ripmav/pi-rust/node:26-bookworm node:26-bookworm

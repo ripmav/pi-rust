@@ -247,7 +247,12 @@ jobs:
     # verbatim. The full suite is covered by the test jobs; here a smoke
     # subset (fake one-shot, sidecar smoke, CLI reference diff test).
     runs-on: ubuntu-latest
-    container: node:26-bookworm
+    # GHCR mirror of node:26-bookworm (user rule 2026-12-16): Docker Hub
+    # anonymous pulls are rate-limited per IP and GitHub's shared runner IPs
+    # are shared — the pull failed sporadically with „authentication
+    # required". mirror-image.yml keeps the mirror fresh (weekly digest
+    # check + registry-side update).
+    container: ghcr.io/ripmav/pi-rust/node:26-bookworm
     timeout-minutes: 40
     steps:
       - name: Container deps
