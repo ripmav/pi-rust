@@ -6,9 +6,12 @@
 //! 1/2/4/8/16 schedule is unit-tested in `src/server_supervisor.rs`),
 //! the start-check REFUSES a build that will not start (a data dir that
 //! cannot work — an existing FILE — the E7S1 take fails, the child
-//! exits: the supervisor ends with the child's code, no loop), and the
-//! graceful supervisor shutdown (SIGTERM, POSIX) kills the child's
-//! process group and releases the channel lock.
+//! exits: the supervisor ends with the child's code, no loop), a SECOND
+//! `supervise` on the SAME data dir is REFUSED, not looped (the
+//! start-check's pid-match — a neighbour's ping answer is nobody's
+//! served; bug-review finding 1), and the graceful supervisor shutdown
+//! (SIGTERM, POSIX) kills the child's process group and releases the
+//! channel lock.
 //!
 //! The story's acceptance (docs/epics.md — Epic E7): "detached, leads a
 //! process group, exponential backoff (1/2/4/8/16 s), `RESTART_EXIT`, a
@@ -545,6 +548,95 @@ fn e2e_start_check_refuses_a_build_that_will_not_start() {
     let _ = std::fs::remove_file(&data_dir);
     // The Drop guard removes the dirs (the supervisor is reaped — no
     // re-kill).
+}
+
+/// The duplicate-supervisor regression (bug-review finding 1): a SECOND
+/// `supervise` on the SAME data dir must be REFUSED, not looped. Child
+/// #2 exits 1 (the channel is held — the serve path's "another pi-rust
+/// server already runs … refusing" line), but the start-check probes the
+/// SAME `server.sock` — child #1's server answers it. Pre-fix, that
+/// answer (child #1's OWN pid) read as child #2's served state → a
+/// misread served crash → the crash path's endless respawn loop (the
+/// bound below fails the test at ~15 s). With the pid-match hardening
+/// the answer's pid is not the child's → the polling continues → child
+/// #2's death reads as the FIRST-START refusal → a bounded, clean exit
+/// with the child's code. The discriminators: supervisor #2's stderr
+/// must NOT contain a served line ("the server serves" — the misread's
+/// signature) and MUST contain the supervisor's OWN refusal wording
+/// ("did not come up" — NOT bare "refusing", which child #2's inherited
+/// line would also satisfy).
+#[test]
+fn e2e_a_second_supervisor_on_the_same_data_dir_is_refused_not_looping() {
+    // Supervisor #1: served + ready — its serve child holds the channel.
+    let mut sup1 = spawn_supervise("dupe", true);
+    let served1 = sup1.wait_for_supervisor_line("the server serves (pid ", READY_TIMEOUT, 0);
+    let first_pid = served_line_pid(&served1);
+    let payload = sup1.wait_ready();
+    assert_eq!(serve_pid(&payload), first_pid);
+    // Supervisor #2 on the SAME data dir (a fresh agent dir — only the
+    // channel is shared), its stderr piped (the assertions read it).
+    let data_dir = sup1.data_dir.clone();
+    let agent_dir = temp_dir("dupe-agent");
+    let mut cmd = Command::new(BIN);
+    cmd.args(["supervise", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut sup2 = supervise_child(cmd, data_dir.clone(), agent_dir.clone(), true);
+    // The refusal bound: pre-fix the misread loop respawns forever
+    // (1, 2, 4, 8, 16 s …) — the bound fails the test at ~15 s with the
+    // "must REFUSE … not loop" assertion (a proper regression test).
+    let status = sup2.wait_exit_bounded(REFUSAL_TIMEOUT);
+    let stderr_text = sup2.stderr_text();
+    assert!(
+        !status.success(),
+        "the second supervisor exits non-zero (the refusal): {status}"
+    );
+    // The discriminator (the misread's signature): NO served line —
+    // child #1's ping answer must not read as child #2's served state.
+    assert!(
+        !stderr_text.contains("the server serves"),
+        "the misread served line must not appear: {stderr_text}"
+    );
+    // The supervisor's OWN refusal wording (NOT bare "refusing" — child
+    // #2's inherited "already runs … refusing" line would satisfy a
+    // bare check).
+    assert!(
+        stderr_text.contains("did not come up"),
+        "the second supervisor names its own refusal: {stderr_text}"
+    );
+    // Supervisor #1 still serves — the SAME pid (the hardening never
+    // disturbs the single-supervisor case: the channel IS the child's
+    // lock, so its answer's pid matches by construction).
+    let payload = sup1.wait_ready();
+    assert_eq!(
+        serve_pid(&payload),
+        first_pid,
+        "supervisor #1's serve child is untouched (same pid)"
+    );
+    // POSIX: TERM + reap supervisor #1 IN THE TEST BODY — before any
+    // Drop. The LIFO guard order: sup2's guard (declared later) fires
+    // FIRST and owns the SHARED data dir (it remove_dir_all's it) —
+    // supervisor #1 must already be gone when that runs. Windows: the
+    // guards handle it (the supervisor is killed alone — the orphaned
+    // serve child is the documented residual).
+    #[cfg(unix)]
+    {
+        assert!(
+            kill_signal("TERM", sup1.pid()),
+            "kill -TERM reached supervisor #1"
+        );
+        let status = sup1.reap();
+        assert!(
+            status.success(),
+            "the graceful shutdown exits clean (got {status})"
+        );
+    }
 }
 
 /// The help path: `supervise --help` prints the usage and exits 0 (the
