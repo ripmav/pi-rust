@@ -627,12 +627,20 @@ impl ChannelClient {
 }
 
 /// Writes one request line within `deadline` (a full pipe buffer slices —
-/// the deadline decides, p4's one-deadline rule).
+/// the deadline decides, p4's one-deadline rule). A deadline exhaustion
+/// comes back as the [`WriteDeadline`] marker — a LIVE-but-not-draining
+/// holder (p4's `silent` signal); any other error is a genuine write
+/// failure (the holder is gone). Fix-round-2 #2 — [`exchange`] maps the
+/// two differently (POSIX parity: the POSIX twin maps `WouldBlock` →
+/// `TimedOut`). The distinction is untested-by-design on a host: the only
+/// route to it against a served channel runs through the client slice
+/// time-out (the settled slice-assumption residual); the mapping itself
+/// is the branch below.
 fn write_line(pipe: PipeHandle, bytes: &[u8], deadline: Instant) -> Result<()> {
     let mut written = 0usize;
     while written < bytes.len() {
         if Instant::now() >= deadline {
-            bail!("the holder did not drain the request within the deadline");
+            return Err(anyhow::Error::new(WriteDeadline));
         }
         let mut n = 0u32;
         let ok = unsafe {
@@ -658,6 +666,22 @@ fn write_line(pipe: PipeHandle, bytes: &[u8], deadline: Instant) -> Result<()> {
     }
     Ok(())
 }
+
+/// The marker [`write_line`] leaves when its deadline runs out mid-write:
+/// the holder is connected but not draining (p4's `silent` signal —
+/// [`Exchange::TimedOut`]), unlike a genuine write failure (`ERROR_BROKEN_
+/// PIPE` family — the holder is gone, [`Exchange::NobodyHeld`]).
+/// Fix-round-2 #2 (the POSIX twin makes the same distinction).
+#[derive(Debug)]
+struct WriteDeadline;
+
+impl std::fmt::Display for WriteDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the holder did not drain the request within the deadline")
+    }
+}
+
+impl std::error::Error for WriteDeadline {}
 
 /// What a one-shot [`exchange`] gave: the answer, no holder, or a holder
 /// that did not answer in time (p4's `none` / `silent` / `answered`).
@@ -720,9 +744,18 @@ pub fn exchange(path: &Path, req: &crate::server::Request, timeout: Duration) ->
     unsafe { SetNamedPipeHandleState(pipe, ptr::null(), ptr::null(), &slice) };
     // Write the request.
     let write = write_line(pipe, req.to_line().as_bytes(), deadline);
-    if write.is_err() {
+    if let Err(e) = write {
         unsafe { CloseHandle(pipe) };
-        return Ok(Exchange::NobodyHeld); // the holder went away mid-write
+        // Fix-round-2 #2: deadline exhaustion is a LIVE-but-not-draining
+        // holder (p4's `silent` → TimedOut, POSIX parity); a genuine write
+        // failure is a holder that went away mid-write (NobodyHeld). The
+        // old shape collapsed both to NobodyHeld — a stuck server reported
+        // as absent, the #9 label class.
+        return Ok(if e.downcast_ref::<WriteDeadline>().is_some() {
+            Exchange::TimedOut
+        } else {
+            Exchange::NobodyHeld
+        });
     }
     // Read the answer.
     let mut buf: Vec<u8> = Vec::new();
@@ -964,20 +997,31 @@ mod tests {
     fn release_is_idempotent_and_never_double_closes() {
         // Fix-round-1 #3: `release()` then `Drop` (the documented pattern)
         // must not run a second `CloseHandle` on a handle value another
-        // live handle may have reused in the meantime.
+        // live handle may have reused in the meantime. The guarantee
+        // itself rests on the swap-once code (release takes the handle
+        // exactly once — a second run can only observe
+        // INVALID_HANDLE_VALUE); this test exercises the hazard by
+        // widening the reuse window (fix-round-2 #4: a burst of handles —
+        // value reuse becomes near-certain; a fully deterministic variant
+        // is not practically available on Windows).
         let dir = temp_dir("double-release");
         let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
             panic!("take");
         };
         channel.release();
-        // A live handle created AFTER the first release: under the old
-        // (non-idempotent) release, the second CloseHandle could close
-        // THIS handle's value — the write below would fail.
-        let mut live = std::fs::File::create(dir.join("live.txt")).unwrap();
+        // A BURST of live handles created AFTER the first release: under
+        // the old (non-idempotent) release, the second CloseHandle could
+        // close ANY handle whose value the OS handed back — the writes
+        // below fail if one of them was closed.
+        use std::io::Write;
+        let mut live: Vec<std::fs::File> = (0..16)
+            .map(|i| std::fs::File::create(dir.join(format!("live-{i}.txt"))).unwrap())
+            .collect();
         channel.release(); // second release — a no-op by contract
         drop(channel); // Drop runs release() again — still a no-op
-        use std::io::Write;
-        live.write_all(b"still alive").unwrap();
+        for f in &mut live {
+            f.write_all(b"still alive").unwrap();
+        }
         drop(live);
         // The pipe's name is free again (the first release closed it).
         assert!(matches!(ServerChannel::take(&dir).unwrap(), Take::Taken(_)));
