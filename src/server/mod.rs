@@ -77,6 +77,12 @@ pub const MAX_SOCKET_PATH_BYTES: usize = if cfg!(any(target_os = "linux", target
     103
 };
 
+/// The maximum length of a single request line (1 MiB). A peer that
+/// streams bytes without `\n` past the cap gets a typed error answer and
+/// its connection closed — unbounded line accumulation could OOM the
+/// server (fix-round-1 #5). Both channel implementations enforce it.
+pub const MAX_LINE_BYTES: usize = 1 << 20;
+
 /// The channel's socket path: `<data-dir>/server.sock`.
 pub fn socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SOCKET_NAME)

@@ -15,8 +15,10 @@
 //! (`src/server/channel.rs` / `src/server/pipe.rs` `mod tests` — the
 //! matrix at `docs/tests/e7s1-socket-channel.md` maps them).
 
+#[cfg(unix)]
+use pi_rust::server::LockPolicy;
 use pi_rust::server::{
-    ensure_data_dir, exchange, socket_path, ChannelClient, Exchange, LockPolicy, Request, Response,
+    ensure_data_dir, exchange, socket_path, ChannelClient, Exchange, Request, Response,
     ServerChannel, Take,
 };
 use serde_json::json;
