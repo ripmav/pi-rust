@@ -71,6 +71,12 @@
 //! "listening"), and the supervisor says so (`the server serves (pid
 //! N)` — the line the e2e gates its crash kill on, so the kill can
 //! never land inside the probe window and read as a first-start death).
+//! The served state is the CHILD's by identity: a ping answer counts
+//! only when it echoes the child's pid ([`answer_is_own_served`]) — a
+//! neighbour's answer on the same data dir (a second supervisor, a held
+//! channel) is nobody's served, so the child's death then reads as the
+//! first-start refusal, not a crash loop (p4's named "another server on
+//! the directory" case; supervisor.ts:9-10).
 //! A child that DIES before serving: on the FIRST start
 //! the supervisor REFUSES and ends with the child's exit code (p4: "the
 //! supervisor ends with its exit code instead of trying again for
@@ -131,7 +137,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::server::{exchange, socket_path, Exchange};
+use crate::server::{exchange, socket_path, Exchange, Response};
 
 /// A server ending with this exit code asked to be started again AT ONCE
 /// (p4 parity — `RESTART_EXIT = 75` in the upstream `files.ts`, line
@@ -786,11 +792,27 @@ enum StartCheck {
     Failed(anyhow::Error),
 }
 
+/// A ping answer counts as the CHILD's served state only when it echoes
+/// the child's pid (`{"pong": true, "pid": …}` — server_cli `handle()`):
+/// a neighbour's answer on the same data dir (a second supervisor, a held
+/// channel) is nobody's served — the child's death then reads as the
+/// first-start refusal, not a crash loop (p4's named "another server on
+/// the directory" case; supervisor.ts:9-10).
+fn answer_is_own_served(response: &Response, child_pid: u32) -> bool {
+    response.success
+        && response
+            .data
+            .as_ref()
+            .and_then(|d| d.get("pid"))
+            .and_then(|v| v.as_u64())
+            == Some(u64::from(child_pid))
+}
+
 /// The start-check (the lean `start-check.ts`): poll the E7S1 channel —
-/// a `ping` answer = the child serves (its store open, its channel
-/// bound: p4's "listening"). A child that dies first = the refusal
-/// input; a stop mid-check ends the check; a child alive but silent past
-/// [`START_CHECK_TIMEOUT`] is refused.
+/// a `ping` answer echoing the child's pid = the child serves (its store
+/// open, its channel bound: p4's "listening"). A child that dies first =
+/// the refusal input; a stop mid-check ends the check; a child alive but
+/// silent past [`START_CHECK_TIMEOUT`] is refused.
 fn start_check(data_dir: &Path, child: &mut Child, state: &SupervisorState) -> StartCheck {
     let deadline = Instant::now() + START_CHECK_TIMEOUT;
     let path = socket_path(data_dir);
@@ -808,8 +830,16 @@ fn start_check(data_dir: &Path, child: &mut Child, state: &SupervisorState) -> S
             // NobodyHeld (not bound yet / stale), TimedOut (a silent
             // holder — exotic), an error (a transient connect failure):
             // none of these is "served" — keep polling until the
-            // deadline or the child's death.
-            Ok(Exchange::Answered(response)) if response.success => return StartCheck::Served,
+            // deadline or the child's death. A NEIGHBOUR's answer (a
+            // second supervisor on the same data dir — its child's ping
+            // echoes ITS pid, not this child's) is nobody's served
+            // either: the polling continues until the child's own death
+            // reads as the first-start refusal (bug-review finding 1 —
+            // pre-fix, the neighbour's answer read as a served crash and
+            // the crash path looped forever).
+            Ok(Exchange::Answered(response)) if answer_is_own_served(&response, child.id()) => {
+                return StartCheck::Served
+            }
             _ => {}
         }
         if Instant::now() >= deadline {
@@ -1087,6 +1117,27 @@ mod tests {
         // Nothing given: the bare `serve` (the child resolves the same
         // provisional defaults).
         assert_eq!(serve_child_args(&SuperviseArgs::default()), vec!["serve"]);
+    }
+
+    /// The start-check's identity gate (bug-review finding 1): a ping
+    /// answer counts as the CHILD's served state only when it echoes the
+    /// child's pid — a neighbour's answer on the same data dir (a second
+    /// supervisor) is nobody's served.
+    #[test]
+    fn a_ping_answer_counts_as_served_only_when_it_echoes_the_child_pid() {
+        let answer = |pid: u64| Response::ok("1", "ping", Some(json!({"pong": true, "pid": pid})));
+        // The child's OWN pid → served.
+        assert!(answer_is_own_served(&answer(4242), 4242));
+        // A neighbour's pid (a second supervisor's child answering on
+        // the same data dir) → NOT this child's served state.
+        assert!(!answer_is_own_served(&answer(99), 4242));
+        // No pid echoed (a version-mismatched neighbour) → mismatch
+        // (the polling continues; the child's death decides).
+        let no_pid = Response::ok("1", "ping", Some(json!({"pong": true})));
+        assert!(!answer_is_own_served(&no_pid, 4242));
+        // A failed answer is never served.
+        let failed = Response::err("1", "ping", "no");
+        assert!(!answer_is_own_served(&failed, 4242));
     }
 
     /// The process-group helpers (POSIX): the group-kill safety gate —
