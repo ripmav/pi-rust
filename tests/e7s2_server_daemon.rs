@@ -23,7 +23,8 @@
 //! to 30 s (the serve child's cold start is a process spawn + the channel
 //! bind — milliseconds, but a loaded runner gets the full budget); every
 //! assertion after "ready" is against a server that ANSWERED (its signal
-//! handler is registered before the first answer).
+//! handler is registered within microseconds of startup — long before any
+//! SIGTERM the test can send, which follows a full status round-trip).
 
 use pi_rust::server::{exchange, socket_path, Exchange, Request};
 use serde_json::{json, Value};
@@ -310,7 +311,8 @@ fn e2e_sigterm_releases_the_lock() {
     let path = socket_path(&server.data_dir);
     assert!(path.exists());
     // SIGTERM to the child (the daemon traps it — the handler is
-    // registered before the first answer, so this is deterministic).
+    // registered within microseconds of startup, long before this signal
+    // can arrive after the full ready round-trip).
     let kill = Command::new("kill")
         .args(["-TERM", &server.pid().to_string()])
         .status()
