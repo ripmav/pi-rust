@@ -35,6 +35,11 @@
 //! supervisor (E7S3), forked workers (E7S4), the control CLI (E7S5), the
 //! file layout (E7S6) and the session-store bridge (E7S7). No HTTP, no
 //! token, no multi-user ACL (the Things-Layer is out of E7 entirely).
+//!
+//! **Where it lives:** the POSIX channel in [`channel`]
+//! (`src/server/channel.rs`), the Windows pipe in [`framing`]'s sibling
+//! `src/server/pipe.rs` (re-exported under the same names); the e2e is
+//! `tests/e7s1_socket_channel.rs`, the matrix `docs/tests/e7s1-socket-channel.md`.
 
 pub mod framing;
 
