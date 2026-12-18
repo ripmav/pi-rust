@@ -57,9 +57,7 @@ use std::time::{Duration, Instant};
 
 use crate::corelog;
 use crate::server::framing::Request;
-use crate::server::worker::{
-    valid_session_id, WorkerKnobs, WorkerLock, FORCED_EXIT,
-};
+use crate::server::worker::{valid_session_id, WorkerKnobs, WorkerLock, FORCED_EXIT};
 use crate::server::{socket_path, ChannelClient};
 use crate::session::Session;
 
@@ -256,9 +254,7 @@ fn run_worker(parsed: &WorkerArgs, stop: &AtomicBool) -> i32 {
 fn session_file_path(agent_dir: &Path, session: &str, explicit: Option<&Path>) -> PathBuf {
     match explicit {
         Some(path) => path.to_path_buf(),
-        None => agent_dir
-            .join("sessions")
-            .join(format!("{session}.jsonl")),
+        None => agent_dir.join("sessions").join(format!("{session}.jsonl")),
     }
 }
 
@@ -309,7 +305,9 @@ fn connect_retry(path: &Path, within: Duration) -> Result<ChannelClient> {
                 let _ = e;
             }
             Err(e) => {
-                return Err(e).with_context(|| format!("connecting to the server channel {}", path.display()))
+                return Err(e).with_context(|| {
+                    format!("connecting to the server channel {}", path.display())
+                })
             }
         }
     }
@@ -384,7 +382,8 @@ fn heartbeat_loop(
                         &Request::new("ping", json!({})),
                         Duration::from_secs(1)
                     ),
-                    Ok(crate::server::Exchange::Answered(_)) | Ok(crate::server::Exchange::TimedOut)
+                    Ok(crate::server::Exchange::Answered(_))
+                        | Ok(crate::server::Exchange::TimedOut)
                 );
                 if !probed {
                     return format!("the server went away ({e:#})");
@@ -423,7 +422,12 @@ fn heartbeat_loop(
 /// the process lock (the kernel releases it) — p4's order. The main
 /// thread waits [`FORCED_EXIT`]: a close that fails or outlasts it exits
 /// NON-ZERO (p4: "exits non-zero when a close failed or took over 3 s").
-fn bounded_close(mut client: ChannelClient, session: Session, lock: WorkerLock, reason: &str) -> i32 {
+fn bounded_close(
+    mut client: ChannelClient,
+    session: Session,
+    lock: WorkerLock,
+    reason: &str,
+) -> i32 {
     let pid = std::process::id();
     // The session id is read BEFORE the session moves into the close
     // thread (the log lines below name it).
@@ -520,7 +524,9 @@ fn parse_worker_args(args: &[String]) -> Result<Option<WorkerArgs>> {
             "--session" => session = Some(val(args, &mut i, "--session")?),
             "--data-dir" => data_dir = Some(PathBuf::from(val(args, &mut i, "--data-dir")?)),
             "--agent-dir" => agent_dir = Some(PathBuf::from(val(args, &mut i, "--agent-dir")?)),
-            "--session-file" => session_file = Some(PathBuf::from(val(args, &mut i, "--session-file")?)),
+            "--session-file" => {
+                session_file = Some(PathBuf::from(val(args, &mut i, "--session-file")?))
+            }
             "--lock-wait" => lock_wait = Some(val(args, &mut i, "--lock-wait")?),
             other => bail!("__worker: unknown argument {other} (see pi-rust __worker --help)"),
         }
@@ -609,19 +615,23 @@ mod tests {
         assert!(parse_worker_args(&args(&["--nope"])).is_err());
         // The trust boundary: a session id that is no path segment.
         for bad in ["..", "a/b", "a b", "", "-x", &"x".repeat(129)] {
-            let err = parse_worker_args(&args(&["--session", bad, "--data-dir", "/d"])).unwrap_err();
+            let err =
+                parse_worker_args(&args(&["--session", bad, "--data-dir", "/d"])).unwrap_err();
             assert!(
                 format!("{err:#}").contains("no valid session id"),
                 "{bad:?} is refused: {err:#}"
             );
         }
         // A non-numeric lock wait.
-        assert!(
-            parse_worker_args(&args(&[
-                "--session", "s1", "--data-dir", "/d", "--lock-wait", "soon"
-            ]))
-            .is_err()
-        );
+        assert!(parse_worker_args(&args(&[
+            "--session",
+            "s1",
+            "--data-dir",
+            "/d",
+            "--lock-wait",
+            "soon"
+        ]))
+        .is_err());
     }
 
     #[test]

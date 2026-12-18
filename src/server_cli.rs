@@ -689,7 +689,11 @@ mod tests {
     /// A registry over fresh dirs (the worker-lifecycle unit tests —
     /// no process is spawned through it here; the e2e does that).
     fn test_registry(dir: &Path, agent: &Path) -> WorkerRegistry {
-        WorkerRegistry::new(dir.to_path_buf(), agent.to_path_buf(), WorkerKnobs::default())
+        WorkerRegistry::new(
+            dir.to_path_buf(),
+            agent.to_path_buf(),
+            WorkerKnobs::default(),
+        )
     }
 
     /// A SHORT temp dir on purpose (the E7S1 rule — the data dir +
@@ -777,14 +781,24 @@ mod tests {
         assert!(un.error.unwrap().contains("unknown command restart"));
         // The worker-control commands validate their params (typed
         // errors — no panics on a malformed request).
-        for cmd in ["worker.hello", "worker.heartbeat", "worker.event", "worker.stop", "worker.crash"] {
+        for cmd in [
+            "worker.hello",
+            "worker.heartbeat",
+            "worker.event",
+            "worker.stop",
+            "worker.crash",
+        ] {
             let bad = handle(&hold, &workers, Request::new(cmd, json!({})));
             assert!(!bad.success, "{cmd} without params is a typed error");
             let err = bad.error.unwrap();
             assert!(err.contains("required"), "{cmd}: {err:?}");
         }
         // worker.spawn with an invalid session id (the trust boundary).
-        let bad = handle(&hold, &workers, Request::new("worker.spawn", json!({"session": "../escape"})));
+        let bad = handle(
+            &hold,
+            &workers,
+            Request::new("worker.spawn", json!({"session": "../escape"})),
+        );
         assert!(!bad.success);
         assert!(bad.error.unwrap().contains("no valid session id"));
         std::fs::remove_dir_all(&dir).unwrap();

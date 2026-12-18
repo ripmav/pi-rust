@@ -312,12 +312,13 @@ impl WorkerLock {
         let path = worker_lock_path(data_dir, session);
         let deadline = Instant::now() + wait;
         loop {
-            // NOT truncated here: a blocked taker must not touch the
-            // HOLDER's diagnostics line — the pid is written only after
-            // the lock is taken (below).
             let file = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
+                // Explicitly no truncate (the lint's ask): a blocked
+                // taker must not touch the HOLDER's diagnostics line —
+                // the pid is written only after the lock is taken.
+                .truncate(false)
                 .mode(0o600)
                 .open(&path)
                 .with_context(|| format!("opening the session lock {}", path.display()))?;
@@ -331,7 +332,8 @@ impl WorkerLock {
                 // lock, not the file content): rewrite it now that the
                 // lock is ours.
                 let _ = file.set_len(0);
-                let _ = std::io::Write::write_fmt(&mut &file, format_args!("{}\n", std::process::id()));
+                let _ =
+                    std::io::Write::write_fmt(&mut &file, format_args!("{}\n", std::process::id()));
                 return Ok(WorkerLock { file });
             }
             if Instant::now() >= deadline {
@@ -364,9 +366,7 @@ impl WorkerLock {
         let deadline = Instant::now() + wait;
         loop {
             match winlock::create_exclusive(&path) {
-                Ok(handle) => {
-                    return Ok(WorkerLock { handle })
-                }
+                Ok(handle) => return Ok(WorkerLock { handle }),
                 Err(()) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -417,8 +417,8 @@ mod winlock {
     pub fn create_exclusive(path: &Path) -> Result<isize, ()> {
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         wide.push(0); // NUL-terminated
-        // SAFETY: the wide buffer outlives the call; Kernel32's
-        // CreateFileW per its contract (share 0 = exclusive).
+                      // SAFETY: the wide buffer outlives the call; Kernel32's
+                      // CreateFileW per its contract (share 0 = exclusive).
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -737,7 +737,13 @@ impl WorkerRegistry {
     /// `worker.event`: a session event (ready/stopping/...) — session
     /// ACTIVITY (the idle clock resets) + a corelog line. Unknown event
     /// names are accepted (the event set grows with E7S5's runs).
-    pub fn event(&self, session: &str, pid: u32, event: &str, detail: Option<&Value>) -> Result<()> {
+    pub fn event(
+        &self,
+        session: &str,
+        pid: u32,
+        event: &str,
+        detail: Option<&Value>,
+    ) -> Result<()> {
         let mut workers = self.lock();
         let entry = workers
             .get_mut(session)
@@ -752,9 +758,7 @@ impl WorkerRegistry {
         if event == "stopping" && entry.status == WorkerStatus::Running {
             entry.status = WorkerStatus::Stopping;
         }
-        let detail = detail
-            .map(|d| format!(" — {d}"))
-            .unwrap_or_default();
+        let detail = detail.map(|d| format!(" — {d}")).unwrap_or_default();
         corelog::line(&format!(
             "[core] server: worker of session {session} (pid {pid}): {event}{detail}"
         ));
@@ -864,21 +868,24 @@ impl WorkerRegistry {
                         let _ = child.kill();
                     }
                     entry.status = WorkerStatus::Failed {
-                        reason: format!("no heartbeat for more than {stall:?} — stalled or crashed"),
+                        reason: format!(
+                            "no heartbeat for more than {stall:?} — stalled or crashed"
+                        ),
                     };
                     corelog::line(&format!(
                         "[core] server: worker of session {session} (pid {pid}) stalled (no heartbeat \
                          for more than {stall:?}) — cleaned up; the server keeps serving",
                         pid = entry.pid
                     ));
-                } else if entry.status == WorkerStatus::Running && !entry.stop_requested {
-                    if now.saturating_duration_since(entry.last_activity) > idle {
-                        entry.stop_requested = true;
-                        corelog::line(&format!(
-                            "[core] server: worker of session {session} (pid {pid}) is idle — stopping it",
-                            pid = entry.pid
-                        ));
-                    }
+                } else if entry.status == WorkerStatus::Running
+                    && !entry.stop_requested
+                    && now.saturating_duration_since(entry.last_activity) > idle
+                {
+                    entry.stop_requested = true;
+                    corelog::line(&format!(
+                        "[core] server: worker of session {session} (pid {pid}) is idle — stopping it",
+                        pid = entry.pid
+                    ));
                 }
             }
             // (4) Terminal records with no live child are REMOVED (D34's
@@ -887,7 +894,10 @@ impl WorkerRegistry {
             //     NOT exited yet (the worker said `worker.stop` and is
             //     inside its bounded close, or a stall-kill is landing)
             //     waits one cycle — the reap above finalizes it.
-            let terminal = matches!(entry.status, WorkerStatus::Stopped { .. } | WorkerStatus::Failed { .. });
+            let terminal = matches!(
+                entry.status,
+                WorkerStatus::Stopped { .. } | WorkerStatus::Failed { .. }
+            );
             if terminal && entry.child.is_none() {
                 remove.push(session.clone());
             }
@@ -928,14 +938,21 @@ impl WorkerRegistry {
                     "incarnation": e.incarnation,
                     "status": e.status.as_str(),
                 });
-                if let WorkerStatus::Stopped { reason } | WorkerStatus::Failed { reason } = &e.status {
+                if let WorkerStatus::Stopped { reason } | WorkerStatus::Failed { reason } =
+                    &e.status
+                {
                     v["reason"] = json!(reason);
                 }
                 v
             })
             .collect();
         // Stable order for the payload (the map's order is not).
-        out.sort_by(|a, b| a["session"].as_str().unwrap_or("").cmp(b["session"].as_str().unwrap_or("")));
+        out.sort_by(|a, b| {
+            a["session"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["session"].as_str().unwrap_or(""))
+        });
         Value::Array(out)
     }
 
@@ -1034,13 +1051,24 @@ mod tests {
         assert_eq!(defaults.stall, DEFAULT_STALL);
         assert_eq!(defaults.idle, DEFAULT_IDLE);
         assert_eq!(defaults.server_silence, DEFAULT_SERVER_SILENCE);
-        assert_eq!(FORCED_EXIT, Duration::from_secs(3), "p4 FORCED_EXIT_MS parity");
+        assert_eq!(
+            FORCED_EXIT,
+            Duration::from_secs(3),
+            "p4 FORCED_EXIT_MS parity"
+        );
     }
 
     #[test]
     fn hello_and_heartbeat_match_the_pid_and_promote_starting() {
         let reg = registry(WorkerKnobs::default());
-        insert(&reg, "s1", 4242, WorkerStatus::Starting, Duration::ZERO, Duration::ZERO);
+        insert(
+            &reg,
+            "s1",
+            4242,
+            WorkerStatus::Starting,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         // A wrong pid is refused (a stale worker exits — p4's shape).
         let err = reg.hello("s1", 99).unwrap_err();
         assert!(format!("{err:#}").contains("stale"), "{err:#}");
@@ -1057,7 +1085,14 @@ mod tests {
     #[test]
     fn a_stop_directive_rides_the_heartbeat_answer() {
         let reg = registry(WorkerKnobs::default());
-        insert(&reg, "s1", 1, WorkerStatus::Running, Duration::ZERO, Duration::ZERO);
+        insert(
+            &reg,
+            "s1",
+            1,
+            WorkerStatus::Running,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         // Arm it (the sweeper's idle path or the shutdown path does).
         reg.lock().get_mut("s1").unwrap().stop_requested = true;
         let hb = reg.heartbeat("s1", 1).unwrap();
@@ -1091,7 +1126,14 @@ mod tests {
         assert!(hb2.stop);
         // Fresh activity resets the idle clock.
         let reg2 = registry(knobs);
-        insert(&reg2, "s2", 1, WorkerStatus::Running, Duration::ZERO, Duration::ZERO);
+        insert(
+            &reg2,
+            "s2",
+            1,
+            WorkerStatus::Running,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         reg2.lock().get_mut("s2").unwrap().last_activity = Instant::now();
         assert!(!reg2.heartbeat("s2", 1).unwrap().stop);
     }
@@ -1132,13 +1174,37 @@ mod tests {
         reg.sweep();
         assert!(reg.lock()["idle"].stop_requested);
         // Terminals are removed: a Stopped/Failed childless record.
-        insert(&reg, "done", 3, WorkerStatus::Stopped { reason: "test".into() }, Duration::ZERO, Duration::ZERO);
-        insert(&reg, "bad", 4, WorkerStatus::Failed { reason: "test".into() }, Duration::ZERO, Duration::ZERO);
+        insert(
+            &reg,
+            "done",
+            3,
+            WorkerStatus::Stopped {
+                reason: "test".into(),
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        insert(
+            &reg,
+            "bad",
+            4,
+            WorkerStatus::Failed {
+                reason: "test".into(),
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         reg.sweep();
         let left = reg.lock();
         assert!(!left.contains_key("done"), "a stopped record is removed");
-        assert!(!left.contains_key("bad"), "a failed record is removed (D34 cleanup)");
-        assert!(left.contains_key("idle"), "the armed-stop record stays (the worker still closes)");
+        assert!(
+            !left.contains_key("bad"),
+            "a failed record is removed (D34 cleanup)"
+        );
+        assert!(
+            left.contains_key("idle"),
+            "the armed-stop record stays (the worker still closes)"
+        );
     }
 
     #[test]
@@ -1147,7 +1213,14 @@ mod tests {
         // The refusal rule (the spawn path's pure half — spawning a
         // real process needs the real binary; the rule is what the
         // unit proves).
-        insert(&reg, "s1", 1, WorkerStatus::Running, Duration::ZERO, Duration::ZERO);
+        insert(
+            &reg,
+            "s1",
+            1,
+            WorkerStatus::Running,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         {
             let workers = reg.lock();
             let refusal = spawn_refusal(&workers, "s1");
@@ -1161,14 +1234,20 @@ mod tests {
             WorkerStatus::Stopping,
         ] {
             reg.lock().get_mut("s1").unwrap().status = status.clone();
-            assert!(spawn_refusal(&reg.lock(), "s1").is_some(), "{status:?} is live");
+            assert!(
+                spawn_refusal(&reg.lock(), "s1").is_some(),
+                "{status:?} is live"
+            );
         }
         for status in [
             WorkerStatus::Stopped { reason: "t".into() },
             WorkerStatus::Failed { reason: "t".into() },
         ] {
             reg.lock().get_mut("s1").unwrap().status = status;
-            assert!(spawn_refusal(&reg.lock(), "s1").is_none(), "terminal is replaceable");
+            assert!(
+                spawn_refusal(&reg.lock(), "s1").is_none(),
+                "terminal is replaceable"
+            );
         }
         assert!(spawn_refusal(&reg.lock(), "absent").is_none());
     }
@@ -1176,8 +1255,22 @@ mod tests {
     #[test]
     fn the_status_payload_lists_the_live_workers() {
         let reg = registry(WorkerKnobs::default());
-        insert(&reg, "b", 2, WorkerStatus::Running, Duration::ZERO, Duration::ZERO);
-        insert(&reg, "a", 1, WorkerStatus::Starting, Duration::ZERO, Duration::ZERO);
+        insert(
+            &reg,
+            "b",
+            2,
+            WorkerStatus::Running,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        insert(
+            &reg,
+            "a",
+            1,
+            WorkerStatus::Starting,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         let payload = reg.workers_payload();
         let arr = payload.as_array().unwrap();
         assert_eq!(arr.len(), 2);
@@ -1206,7 +1299,10 @@ mod tests {
         let err = WorkerLock::acquire(&dir, "s1", Duration::from_millis(200)).unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("previous worker"), "{text}");
-        assert!(text.contains("s1.lock"), "the refusal names the lock: {text}");
+        assert!(
+            text.contains("s1.lock"),
+            "the refusal names the lock: {text}"
+        );
         assert!(started.elapsed() >= Duration::from_millis(150));
         // Drop releases: the next acquire takes at once.
         drop(lock);
