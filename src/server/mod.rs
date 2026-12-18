@@ -43,6 +43,15 @@
 
 pub mod framing;
 
+/// E7S4 — the worker-control IPC + the server-side worker registry
+/// (D26a; D31/D32 open — assumed defaults (a)/(a)): the worker-control
+/// message set riding this channel + the registry that spawns/tracks/
+/// stops/cleans-up one worker per session. Pure logic (no channel dep)
+/// — crate-private: the binary's `serve` daemon + the hidden `__worker`
+/// mode ([`crate::worker`]) drive it; the e2e drives it through the
+/// channel itself.
+pub(crate) mod worker;
+
 #[cfg(unix)]
 mod channel;
 #[cfg(unix)]

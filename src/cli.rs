@@ -342,6 +342,13 @@ pub async fn run() -> Result<i32> {
     if args.first().map(String::as_str) == Some("status") {
         return crate::server_cli::status(&args[1..]);
     }
+    // E7S4: `pi-rust __worker` — the HIDDEN worker mode (D31, open:
+    // assumed (a)): the same binary spawned as one session's worker
+    // process (D26a crash boundary). Internal — NOT in --help (the
+    // worker mode is not user-facing; the control CLI is E7S5).
+    if args.first().map(String::as_str) == Some("__worker") {
+        return crate::worker::worker_main(&args[1..]).await;
+    }
     // E7S3: `pi-rust supervise` — the detached supervisor (D30 entry):
     // it WRAPS the E7S2 `serve` daemon (the child holds the store +
     // the channel), leads its process group, restarts it after a crash

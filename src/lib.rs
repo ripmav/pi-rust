@@ -46,6 +46,7 @@ pub(crate) mod tools;
 pub(crate) mod transport;
 pub(crate) mod trust;
 pub(crate) mod tui;
+pub(crate) mod worker;
 
 /// The in-process embedding SDK (WP11/E5S14).
 pub mod sdk;
