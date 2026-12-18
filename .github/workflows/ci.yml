@@ -49,7 +49,8 @@ jobs:
         # via cfg!(windows); the bash tool resolves Git Bash on the runner).
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # 25 → 40: the suite has grown (three e2e binaries with readiness budgets) and the windows-latest runner is slow — the test job was cancelled at exactly 25 min (run 50125971524). ubuntu/macos finish well within it; the headroom is for windows.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
