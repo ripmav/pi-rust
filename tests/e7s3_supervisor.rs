@@ -56,14 +56,16 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// build" — and the test fails.
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// A SHORT temp dir on purpose (the E7S1 rule — the data dir +
-/// `/server.sock` + the take's temporary name must fit the
-/// socket-path limit; the symlink fix is E7S6's).
+/// A SHORT temp dir on purpose (the E7S1 rule — the data dir + the
+/// server's temporary socket name must fit the socket-path limit; the
+/// symlink fix is E7S6's). 6-hex keeps every binding dir ≤ 23 → the
+/// temp socket path ≤ 101 on macOS (TMPDIR 49 + dir + 29 ≤ 103); the
+/// `crash` tag is shortened to `crs` (dir 22 → path 100, margin 3).
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "pi-e7s3-e2e-{}-{}",
         tag,
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
     ));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -395,7 +397,7 @@ fn process_group(pid: u32) -> Option<u32> {
 fn e2e_supervise_starts_serve_and_restarts_after_crash() {
     // stderr captured (piped): the served gate + a startup refusal's
     // reason in the panic — the lean log stands in for the log file.
-    let mut sup = spawn_supervise("crash", true);
+    let mut sup = spawn_supervise("crs", true);
     // The served gate (the supervisor's own confirmation — p4's
     // "listening" line's lean twin).
     let served1 = sup.wait_for_supervisor_line("the server serves (pid ", READY_TIMEOUT, 0);
