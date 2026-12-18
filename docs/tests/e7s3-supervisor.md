@@ -25,6 +25,16 @@ branch `feat/e7s3-supervisor`, PR pending)
 
 Notes:
 
+- **macOS socket-path budget (the crash test's data dir — fixed):** the
+  e2e `temp_dir` used 8-hex, so the `crash` test's data dir
+  (`pi-e7s3-e2e-crash-<8hex>` = 26 chars) put the server's temporary
+  socket path at 104 bytes > the macOS 103 limit (TMPDIR 49 + dir + 29)
+  → `serve` could not bind → the supervisor never saw `Served` → the
+  30 s timeout on macOS CI (the one E7S3 e2e that failed there; the other
+  four passed — `dupe`/`ping` sat at exactly 103). Fix (the E7S1/E7S2
+  pattern): 6-hex + the binding tag `crash`→`crs` (dir 22 → path 100,
+  margin 3); `dupe`/`ping` (4) → 101 (margin 2). Test-side only — the
+  path guard is correct; the symlink short-path is E7S6.
 - **The served gate (the determinism crux — why the e2e is not racy):**
   the supervisor's start-check polls the channel every 150 ms; the test's
   own `status` poll runs every 100 ms — the test CAN see the serve child
