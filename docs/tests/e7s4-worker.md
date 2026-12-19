@@ -37,6 +37,11 @@ branch `feat/e7s4-worker`, PR pending)
 | W-22 | Unit: the session file's default                      | `session_file_path`                                                                                     | the default `<agent-dir>/sessions/<session>.jsonl` (the store's default root — the worker's sessions count in `status`); the explicit file wins | `the_session_file_defaults_to_the_store_root` |
 | W-23 | Unit: the help's shape                                | `WORKER_HELP`                                                                                           | names the mode, says "not user-facing", documents the env knobs + the exit codes                                                            | `the_help_names_the_mode_and_the_knobs` |
 | W-24 | Unit: the handler's worker surface (extended)         | `src/server_cli.rs` `mod tests` — `handle` with the registry                                            | the `status` payload carries the additive `workers`/`worker_count` fields (an idle server: `[]`/0); every worker-control command without its required params is a TYPED error (no panics on a malformed request); `worker.spawn` with an invalid session id is refused (the trust boundary); the pre-existing assertions (ping/status/unknown-command) are unchanged | `the_status_payload_has_the_documented_field_set` (existing, extended) |
+| W-25 | e2e a late answer resyncs the worker (fix-round-1 #1)  | the REAL `__worker` under a CONTROLLED server (a test-owned `ServerChannel` — the handler is the test's; the worker is a CHILD OF THE TEST, its exit code the observable); the first heartbeat's answer delayed past the worker's deadline (the desync trigger); the stop directive armed at heartbeat 3 | the worker drops the channel, reconnects, re-`worker.hello`s (a fresh buffer kills the one-answer-behind desync) — it STILL receives the stop directive and closes clean (exit 0); the resync is in its log; pre-fix the stale answer failed every later id check (`echoes id … protocol mismatch`, forever) and the worker wedged — the test's bound failed it | `e2e_a_late_answer_resyncs_the_worker_and_it_still_stops` |
+| W-26 | e2e a refused re-hello is the stale-worker exit (fix-round-1 #2) | the late answer (the connection-level failure) + the server's NEXT hello REFUSED (the restart shape — no record of the worker) | the worker exits NON-ZERO (1) via the designed stale-worker route, naming the refusal; pre-fix the dead connection looped forever — an immortal orphan holding the session's lock while a fresh server knew nothing of it | `e2e_a_refused_rehello_is_the_stale_worker_exit` |
+| W-27 | e2e the server-silence close is reachable (fix-round-1 #3) | a server that lives but answers NOTHING past hello #1 (the probe's ping lands as `TimedOut` = "alive"; heartbeat + re-hello time out); `PI_RUST_WORKER_SERVER_SILENCE_MS=1500` | the worker's server-silence close fires (exit 0, the close settling — "the server stayed silent" names it); pre-fix the clock reset on EVERY failure, `silent` was always 0 and the close was dead code (the worker looped forever) | `e2e_a_silent_server_trips_the_server_silence_close` |
+| W-28 | Unit: the replacement reap — the helper (fix-round-1 #4) | `kill_and_reap` on a REAL live child (`sleep 60`) | the child is KILLED (a signal death — not a clean exit) + REAPED within the grace (the `Some` status IS the waitpid reap); the no-zombie proof (signal-0 finds nothing) is W-29 | `the_replaced_terminal_records_child_is_killed_and_reaped` (`#[cfg(unix)]`) |
+| W-29 | Unit: the spawn replacement leaves no zombie (fix-round-1 #4 — the spawn path) | the REAL `spawn` with a fake "worker" exe: a terminal record whose child is STILL LIVE (the finding's window — the worker's bounded close still running) → a replacement spawn | the replacement succeeds (a NEW pid) and the old worker is GONE + REAPED (signal-0 finds no pid — a zombie keeps answering it forever, the defect's trace); the kernel releases the old worker's flock at the kill (the replacement takes the lock at once); the registry Mutex is still held across `Command::spawn` (load-bearing — the hello-before-insert race) | `spawn_replaces_a_terminal_records_live_child_without_a_zombie` (`#[cfg(unix)]`) |
 
 Notes:
 
@@ -104,3 +109,27 @@ Notes:
   E7S6's layout may revisit); the session-file naming
   (`<session>.jsonl` vs the store's `timestamp_id.jsonl` — the id
   lookup lands with E7S7).
+- **The fix-round-1 resync (W-25…W-27 — the bug review's #1/#2/#3):**
+  the worker's heartbeat loop RESYNCS on any connection-level `request`
+  error — drop the `ChannelClient`, reconnect, re-`worker.hello`: a
+  fresh buffer kills the one-answer-behind desync (a timed-out answer
+  landing after the deadline poisons the persistent buffer — the next
+  request consumes it and fails the id check forever); a refused
+  re-hello (the server restarted — no record of the worker) is the
+  DESIGNED stale-worker exit (non-zero); the reconnect itself failing
+  is a silence sample (the loop retries; the gone-probe catches a
+  truly gone server at once). The server-silence clock starts at the
+  FIRST failure (the reset-on-success stays) — the p4
+  `SERVER_SILENCE_MS` close is reachable. The E7S1 `ChannelClient` is
+  NOT touched (settled foundation) — the fix is entirely E7S4-side.
+  The regressions drive the REAL `__worker` under a CONTROLLED server
+  (a test-owned `ServerChannel` whose handler is the test's) — the
+  worker is a child of the test, so its exit code is the observable.
+- **The replacement reap (W-28/W-29 — the bug review's #4):** `spawn`
+  kills + bounded-wait-reaps (500 ms grace) a terminal record's live
+  child BEFORE replacing it — `Child`'s Drop neither kills nor waits,
+  so the pre-fix `insert` left a zombie the server never reaps + an
+  unkillable worker holding the session's lock (the restart-style
+  control loop's window, hit on every restart). An unkillable child
+  (a kernel edge) is logged and dropped un-reaped rather than stalling
+  every spawn.
