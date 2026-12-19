@@ -23,7 +23,7 @@
 //! | `processLock` before opening store  | [`WorkerLock`](crate::server::worker::WorkerLock) (kernel-held, raw ABI) FIRST, then [`boot_session`] |
 //! | `ipcLink` to the server             | the E7S1 `ChannelClient` on `server.sock`     |
 //! | `SERVER_SILENCE_MS = 300_000`       | `WorkerKnobs::server_silence` (same default)  |
-//! | heartbeat link close                | the heartbeat loop's failure sampling + the server-gone probe |
+//! | heartbeat link close                | the heartbeat loop's failure sampling + the server-gone probe + the resync (fix-round-1 #1/#2: ANY connection-level `request` error drops the client, reconnects and re-`worker.hello`s — a fresh buffer kills the desync; a refused re-hello is the stale-worker exit) |
 //! | `FORCED_EXIT_MS = 3000`, exit non-zero on a failed/slow close | [`bounded_close`] — same number, same exit codes |
 //! | `shutdown` on link/signal           | the stop flag (SIGINT/SIGTERM/ctrl-c) + the server's stop directive |
 //! | `fatal` → exit 1                    | the panic hook: crash report (`worker.crash`) + exit 1 |
@@ -42,9 +42,9 @@
 //!
 //! **Exit codes (the repo convention + p4 parity):** 0 clean (stopped
 //! by the server, idle, a signal, or a gone server — the close settled);
-//! 1 a boot failure, a refused hello (a stale worker — the server
-//! restarted), a failed or slow close (`FORCED_EXIT`), or a crash (the
-//! panic hook). The supervisor never restarts a worker (the SERVER
+//! 1 a boot failure, a refused hello — the initial one or a re-hello
+//! after a reconnect (a stale worker — the server restarted), a failed
+//! or slow close (`FORCED_EXIT`), or a crash (the panic hook). The supervisor never restarts a worker (the SERVER
 //! respawns it on the session's next use — E7S5's surface); a worker's
 //! exit is the server's business (D34).
 
@@ -242,9 +242,20 @@ fn run_worker(parsed: &WorkerArgs, stop: &AtomicBool) -> i32 {
         Duration::from_secs(2),
     );
     // 5. The heartbeat loop (liveness + the server's directives).
-    let reason = heartbeat_loop(&mut client, parsed, &knobs, stop);
-    // 6. The bounded close (p4's FORCED_EXIT parity).
-    bounded_close(client, session, lock, &reason)
+    let outcome = heartbeat_loop(&mut client, parsed, &knobs, stop);
+    // 6. The bounded close (p4's FORCED_EXIT parity). The stale-worker
+    //    exit (a refused RE-hello — the server restarted and has no
+    //    record of this worker) exits 1 REGARDLESS of the close outcome
+    //    (the exit-code contract's refused-hello row); the close still
+    //    runs — the lock releases, the store settles (p4's order).
+    match outcome {
+        HeartbeatOutcome::Close(reason) => bounded_close(client, session, lock, &reason),
+        HeartbeatOutcome::Stale(reason) => {
+            eprintln!("pi-rust __worker: {reason} — exiting 1 (the stale-worker route)");
+            let _ = bounded_close(client, session, lock, &reason);
+            1
+        }
+    }
 }
 
 /// The session file's path: the explicit flag, else
@@ -313,6 +324,79 @@ fn connect_retry(path: &Path, within: Duration) -> Result<ChannelClient> {
     }
 }
 
+/// The heartbeat loop's outcome — the worker's exit route:
+/// - [`HeartbeatOutcome::Close`]: a stop reason (the server's directive,
+///   a signal, a gone server, the server-silence close): the worker runs
+///   [`bounded_close`] and exits per its outcome (0 when the close
+///   settled).
+/// - [`HeartbeatOutcome::Stale`]: the designed stale-worker exit — the
+///   re-hello after a reconnect was REFUSED (the server has no record of
+///   this worker: it restarted). The close still runs (the lock
+///   releases, the store settles), but the exit code is 1 regardless of
+///   the close outcome (the exit-code contract's refused-hello row).
+enum HeartbeatOutcome {
+    Close(String),
+    Stale(String),
+}
+
+/// What a [`resync`] gave (fix-round-1 #1/#2 — the reconnect after a
+/// connection-level heartbeat failure).
+enum Resync {
+    /// The fresh channel carries a successful re-`worker.hello` — the
+    /// loop continues on it.
+    Resynced,
+    /// The re-hello was REFUSED (the server has no record of this
+    /// worker — e.g. it restarted): the stale-worker exit.
+    Stale(String),
+    /// The reconnect itself failed (the server went away between the
+    /// gone-probe and the connect): a failure sample — the loop retries
+    /// (its probe catches a truly gone server at once).
+    Failed(String),
+}
+
+/// The resync (fix-round-1 #1/#2 — the one fix that closes both): the
+/// suspect `client` is dropped and rebuilt. A fresh [`ChannelClient`]
+/// has an EMPTY read buffer — the stale answer that desynchronized the
+/// old one (a timed-out answer landing after the deadline, consumed by
+/// the next request and failing the id check — the channel then runs one
+/// answer behind forever) dies with the connection — and the fresh
+/// connection rides whichever server holds the path NOW (a restart's new
+/// process included; p4's link-identity semantics: the heartbeat and the
+/// liveness ride the same link). The re-`worker.hello` is the fork:
+/// answered ok → [`Resync::Resynced`]; refused (no record — the server
+/// restarted) → [`Resync::Stale`]; the reconnect failing →
+/// [`Resync::Failed`].
+fn resync(client: &mut ChannelClient, parsed: &WorkerArgs) -> Resync {
+    let sock = socket_path(&parsed.data_dir);
+    // The connect retry covers a restarted server's bind/accept race —
+    // but shorter than the initial connect's (the gone-probe above
+    // already said the server is reachable, and the loop retries anyway).
+    let mut fresh = match connect_retry(&sock, Duration::from_secs(2)) {
+        Ok(client) => client,
+        Err(e) => return Resync::Failed(format!("the reconnect failed: {e:#}")),
+    };
+    let hello = fresh.request(
+        &Request::new(
+            "worker.hello",
+            json!({"session": parsed.session, "pid": std::process::id()}),
+        ),
+        Duration::from_secs(2),
+    );
+    match hello {
+        Ok(response) if response.success => {
+            // The old client drops HERE — its dead connection and its
+            // stale buffer go with it (the desync dies with it).
+            *client = fresh;
+            Resync::Resynced
+        }
+        Ok(response) => Resync::Stale(format!(
+            "the server refused the re-hello: {}",
+            response.error.unwrap_or_else(|| "(no message)".into())
+        )),
+        Err(e) => Resync::Failed(format!("the re-hello failed: {e:#}")),
+    }
+}
+
 /// The heartbeat loop: one `worker.heartbeat` per interval; the answer
 /// carries the server's directive (`{stop, reason}` — the lean
 /// server→worker channel, D32's documented deviation). Failure sampling
@@ -327,17 +411,30 @@ fn connect_retry(path: &Path, within: Duration) -> Result<ChannelClient> {
 ///   (p4: the close "only fires on a server that lives but stalls").
 /// - an ERROR answer (no record / pid mismatch — the server lost this
 ///   worker): a protocol-level stop, not a retry (the worker exits 1).
+/// - ANY other connection-level `request` error (a timeout, EOF/EPIPE,
+///   an id mismatch — the stale answer's tell): the client is
+///   UNTRUSTWORTHY — a timed-out answer can still land in its persistent
+///   read buffer (the next request consumes it and fails the id check:
+///   the channel then runs one answer behind FOREVER — the stop
+///   directive included), and a dead connection after a server restart
+///   keeps failing while the gone-probe rides a FRESH one. The worker
+///   RESYNCS (fix-round-1 #1/#2 — [`resync`]): drop the client,
+///   reconnect, re-`worker.hello` — answered ok → the loop carries on
+///   (a fresh buffer, no desync); REFUSED (no record — the server
+///   restarted) → [`HeartbeatOutcome::Stale`], the designed stale-worker
+///   exit (non-zero); the reconnect itself failing → a silence sample
+///   (the loop retries; its probe catches a truly gone server at once).
 fn heartbeat_loop(
     client: &mut ChannelClient,
     parsed: &WorkerArgs,
     knobs: &WorkerKnobs,
     stop: &AtomicBool,
-) -> String {
+) -> HeartbeatOutcome {
     let interval = knobs.heartbeat.max(Duration::from_millis(50));
     let mut first_failure: Option<Instant> = None;
     loop {
         if stop.load(Ordering::SeqCst) {
-            return "the stop signal (SIGINT/SIGTERM)".to_string();
+            return HeartbeatOutcome::Close("the stop signal (SIGINT/SIGTERM)".to_string());
         }
         let request = Request::new(
             "worker.heartbeat",
@@ -356,16 +453,16 @@ fn heartbeat_loop(
                         .and_then(Value::as_str)
                         .unwrap_or("the server asked this worker to stop")
                         .to_string();
-                    return reason;
+                    return HeartbeatOutcome::Close(reason);
                 }
             }
             Ok(response) => {
                 // An error answer: the server does not know this worker
                 // (a restart took its record) — protocol-level stop.
-                return format!(
+                return HeartbeatOutcome::Close(format!(
                     "the server refused the worker: {}",
                     response.error.unwrap_or_else(|| "(no message)".into())
-                );
+                ));
             }
             Err(e) => {
                 let now = Instant::now();
@@ -386,19 +483,44 @@ fn heartbeat_loop(
                         | Ok(crate::server::Exchange::TimedOut)
                 );
                 if !probed {
-                    return format!("the server went away ({e:#})");
+                    return HeartbeatOutcome::Close(format!("the server went away ({e:#})"));
                 }
                 let silent = now.saturating_duration_since(first_failure.unwrap_or(now));
                 if silent > knobs.server_silence {
-                    return format!(
+                    return HeartbeatOutcome::Close(format!(
                         "the server stayed silent for more than {:?} ({e:#})",
                         knobs.server_silence
-                    );
+                    ));
                 }
-                corelog::line(&format!(
-                    "[core] worker {}: heartbeat failure ({}); the server-silence close fires past {:?}",
-                    parsed.session, e, knobs.server_silence
-                ));
+                // The resync (fix-round-1 #1/#2): every error above makes
+                // this client UNTRUSTWORTHY — a timed-out answer can land
+                // in its persistent read buffer a moment later (the next
+                // request consumes it and fails the id check: the channel
+                // then runs one answer behind FOREVER — the stop directive
+                // included), and EOF/EPIPE after a server restart means the
+                // connection is dead while the probe above rides a FRESH
+                // one. Drop it, reconnect, re-`worker.hello`: a fresh
+                // buffer kills the desync; a refused re-hello (no record —
+                // the server restarted) is the stale-worker exit.
+                match resync(client, parsed) {
+                    Resync::Resynced => {
+                        // The fresh channel answered hello — the server is
+                        // reachable again; the silence clock restarts from
+                        // this contact.
+                        first_failure = None;
+                        corelog::line(&format!(
+                            "[core] worker {}: heartbeat failure ({e:#}) — resynced (reconnect + re-hello answered); the server-silence close fires past {:?}",
+                            parsed.session, knobs.server_silence
+                        ));
+                    }
+                    Resync::Stale(message) => return HeartbeatOutcome::Stale(message),
+                    Resync::Failed(message) => {
+                        corelog::line(&format!(
+                            "[core] worker {}: heartbeat failure ({e:#}); the resync failed ({message}) — sampling the server-silence close (fires past {:?})",
+                            parsed.session, knobs.server_silence
+                        ));
+                    }
+                }
             }
         }
         // Sleep the interval in small slices — the stop signal lands
@@ -406,7 +528,7 @@ fn heartbeat_loop(
         let deadline = Instant::now() + interval;
         while Instant::now() < deadline {
             if stop.load(Ordering::SeqCst) {
-                return "the stop signal (SIGINT/SIGTERM)".to_string();
+                return HeartbeatOutcome::Close("the stop signal (SIGINT/SIGTERM)".to_string());
             }
             let rest = deadline.saturating_duration_since(Instant::now());
             std::thread::sleep(rest.min(Duration::from_millis(50)));
@@ -452,9 +574,11 @@ fn bounded_close(
     });
     match rx.recv_timeout(FORCED_EXIT) {
         Ok(true) => {
-            corelog::line(&format!(
-                "[core] worker {session_id}: closed ({reason}) — exiting 0"
-            ));
+            // The exit-code claim is NOT in the line: the stale-worker
+            // route (fix-round-1 #2) runs this close and then exits 1
+            // regardless — the line is the worker's, the code is the
+            // caller's.
+            corelog::line(&format!("[core] worker {session_id}: closed ({reason})"));
             0
         }
         Ok(false) => {
