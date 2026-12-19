@@ -4,8 +4,13 @@
 //! crux, docs/epics.md): **two sessions = two workers; kill one; the
 //! other keeps running; the server survives.** Plus idle-stop (D33),
 //! heartbeat liveness past the stall window, the processLock wait
-//! (p4 parity), the hidden mode's shape, and the worker entry's typed
-//! argument refusals.
+//! (p4 parity), the hidden mode's shape, the worker entry's typed
+//! argument refusals, and the fix-round-1 resync regressions (W-25…
+//! W-27): the REAL `__worker` under a CONTROLLED server (a test-owned
+//! [`ServerChannel`] whose handler is the test's — the worker is a
+//! CHILD OF THE TEST, so its exit code is the observable): a late
+//! answer resyncs + still stops, a refused re-hello exits the stale
+//! worker non-zero, a silent server trips the server-silence close.
 //!
 //! Cross-platform (the E7S3 `kill` lesson): the hard kill is
 //! [`hard_kill_pid`] — POSIX runs the `kill` binary, Windows `taskkill
@@ -23,11 +28,12 @@
 //! `PI_RUST_WORKER_*_MS` env vars (the same env the workers read — one
 //! setting drives both sides; `src/server/worker.rs` documents them).
 
-use pi_rust::server::{exchange, socket_path, Exchange, Request};
+use pi_rust::server::{exchange, socket_path, Exchange, Request, Response, ServerChannel, Take};
 use serde_json::{json, Value};
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -676,4 +682,358 @@ fn e2e_a_second_worker_waits_out_the_process_lock() {
     assert!(server.ask("ping", json!({}))["pong"] == json!(true));
     // The guard kills the first worker (its lock releases at its exit —
     // the kernel holds it, not the file); nothing is waited for here.
+}
+
+// ── the controlled control-server harness (fix-round-1 #1/#2/#3) ────────
+//
+// The fix-round-1 regressions drive the REAL `__worker` binary against a
+// CONTROLLED server: a test-owned [`ServerChannel`] (the E7S1 channel IS
+// the server's — no second implementation) whose handler is the test's.
+// The worker is a CHILD OF THE TEST, so its exit code + drained stderr
+// are the observables (the pre-fix wedge is exactly "the worker never
+// exits").
+
+/// The controlled server's shared state (the regressions' knobs): the
+/// hello/heartbeat counters, the first-heartbeat delay (the desync
+/// trigger), the re-hello refusal (the restart shape), the stop arming
+/// and the total silence (the stalled-server shape).
+#[derive(Debug)]
+struct Control {
+    hellos: AtomicU64,
+    heartbeats: AtomicU64,
+    /// The FIRST heartbeat's answer is delayed past the worker's
+    /// deadline (the desync trigger — fix-round-1 #1: the stale answer
+    /// lands after the worker gave up on it; pre-fix it sits in the
+    /// client's persistent buffer and fails every later id check).
+    delay_first: bool,
+    /// Every hello after the first is REFUSED (the restart shape —
+    /// fix-round-1 #2: the server has no record of the worker).
+    refuse_rehello: bool,
+    /// Arm the stop directive at this heartbeat count (0 = never).
+    stop_after: u64,
+    /// The server lives but answers NOTHING past the first hello (the
+    /// stalled-server shape — fix-round-1 #3: the probe's ping lands as
+    /// `TimedOut` = "alive"; the worker's server-silence close must
+    /// trip).
+    silent: bool,
+}
+
+impl Control {
+    fn new(delay_first: bool, refuse_rehello: bool, stop_after: u64, silent: bool) -> Control {
+        Control {
+            hellos: AtomicU64::new(0),
+            heartbeats: AtomicU64::new(0),
+            delay_first,
+            refuse_rehello,
+            stop_after,
+            silent,
+        }
+    }
+}
+
+/// Spawns the controlled server in `dir` and returns its handle (kept
+/// alive for the test's duration — the socket must stay bound;
+/// [`ServerChannel::stop`] ends the accept loop). The handler answers on
+/// a thread per connection (the E7S1 channel's own shape) — the
+/// worker's reconnects are new connections and get new handlers.
+fn spawn_control_server(dir: &Path, control: Control) -> Arc<ServerChannel> {
+    let Take::Taken(channel) =
+        ServerChannel::take(dir).expect("the controlled server takes the channel dir")
+    else {
+        panic!("the controlled server takes the channel");
+    };
+    let channel = Arc::new(channel);
+    let state = Arc::new(control);
+    let serve_channel = Arc::clone(&channel);
+    std::thread::spawn(move || {
+        let _ = serve_channel.serve(move |req: Request| -> Response {
+            match req.command.as_str() {
+                "ping" => {
+                    if state.silent {
+                        // The stalled server: the answer never lands —
+                        // the worker's probe reads `TimedOut` ("alive" —
+                        // p4's "a server that lives but stalls").
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                    Response::ok(req.id, "ping", Some(json!({"pong": true})))
+                }
+                "worker.hello" => {
+                    let n = state.hellos.fetch_add(1, Ordering::SeqCst) + 1;
+                    if state.silent && n > 1 {
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                    if state.refuse_rehello && n > 1 {
+                        Response::err(
+                            req.id,
+                            "worker.hello",
+                            format!(
+                                "no worker was spawned for session s1 (the test server restarted) — hello #{n} refused"
+                            ),
+                        )
+                    } else {
+                        Response::ok(req.id, "worker.hello", Some(json!({"incarnation": 1})))
+                    }
+                }
+                "worker.heartbeat" => {
+                    let n = state.heartbeats.fetch_add(1, Ordering::SeqCst) + 1;
+                    if state.delay_first && n == 1 {
+                        // The late answer (fix-round-1 #1's trigger): the
+                        // worker's deadline (one heartbeat interval) passes
+                        // before this lands.
+                        std::thread::sleep(Duration::from_millis(800));
+                    }
+                    if state.silent {
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                    if state.stop_after > 0 && n >= state.stop_after {
+                        Response::ok(
+                            req.id,
+                            "worker.heartbeat",
+                            Some(json!({"stop": true, "reason": "the test server asked this worker to stop"})),
+                        )
+                    } else {
+                        Response::ok(req.id, "worker.heartbeat", Some(json!({"stop": false})))
+                    }
+                }
+                "worker.event" | "worker.stop" | "worker.crash" => {
+                    Response::ok(req.id, req.command.clone(), Some(json!({"ok": true})))
+                }
+                other => Response::err(req.id, other, format!("unknown command {other}")),
+            }
+        });
+    });
+    channel
+}
+
+/// The REAL `__worker` process under test (a child of the test — its
+/// exit code is THE observable of the fix-round-1 regressions) + its
+/// drained stderr (the worker's corelog lines — the diagnostics).
+struct WorkerProc {
+    child: Child,
+    data_dir: PathBuf,
+    agent_dir: PathBuf,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl WorkerProc {
+    fn text(&self) -> String {
+        self.log.lock().unwrap().join("\n")
+    }
+
+    /// Whether the drained stderr contains `needle` (polled briefly —
+    /// the reader thread may lag the child's exit by a hair).
+    fn text_has(&self, needle: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if self.log.lock().unwrap().iter().any(|l| l.contains(needle)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits (bounded) for the worker to exit; returns its exit code
+    /// (`None` = a signal). A worker that does not exit within the bound
+    /// FAILS the test with its stderr — the pre-fix wedge (fix-round-1
+    /// #1/#2/#3) is exactly "the worker never exits".
+    fn wait_exit(&mut self, bound: Duration) -> Option<i32> {
+        let deadline = Instant::now() + bound;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) => {}
+                Err(e) => panic!("watching the worker: {e}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the worker did not exit within {bound:?}\nstderr:\n{}",
+                self.text()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for WorkerProc {
+    fn drop(&mut self) {
+        // The worker is a test child: the guard kills it if it wedged
+        // (the test does not rely on the worker's own exit paths — the
+        // pre-fix wedge would otherwise outlive the test) and removes
+        // its dirs.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.data_dir);
+        let _ = std::fs::remove_dir_all(&self.agent_dir);
+    }
+}
+
+/// Spawns the REAL `__worker` binary against the controlled server in
+/// `data_dir` (piped + drained stderr; `env`: the worker-timing knobs).
+fn spawn_worker_under(
+    data_dir: &Path,
+    agent_dir: &Path,
+    session: &str,
+    env: &[(&str, &str)],
+) -> WorkerProc {
+    let mut cmd = Command::new(BIN);
+    cmd.args(["__worker", "--session", session])
+        .args(["--data-dir"])
+        .arg(data_dir)
+        .args(["--agent-dir"])
+        .arg(agent_dir)
+        .args(["--lock-wait", "5"])
+        .env_remove("PI_CODING_AGENT_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn the worker under test");
+    let pipe = child.stderr.take().expect("the spawn piped stderr");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let feed = Arc::clone(&log);
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(pipe).lines() {
+            match line {
+                Ok(l) => feed.lock().unwrap().push(l),
+                Err(_) => break,
+            }
+        }
+    });
+    WorkerProc {
+        child,
+        data_dir: data_dir.to_path_buf(),
+        agent_dir: agent_dir.to_path_buf(),
+        log,
+    }
+}
+
+/// **W-25 — a late answer resyncs the worker; it still stops
+/// (fix-round-1 #1):** the first heartbeat's answer is DELAYED past the
+/// worker's deadline (the desync's trigger: the stale answer would sit
+/// in the client's persistent buffer and fail EVERY later id check —
+/// pre-fix the channel ran one answer behind forever and the stop
+/// directive was eaten by the id-mismatch error). The worker must drop
+/// the channel, reconnect, re-`worker.hello` — and carry on: it still
+/// receives the stop directive and closes clean (exit 0).
+#[test]
+fn e2e_a_late_answer_resyncs_the_worker_and_it_still_stops() {
+    let data_dir = temp_dir("resync");
+    let agent_dir = temp_dir("resync-ag");
+    let server = spawn_control_server(
+        &data_dir,
+        Control::new(
+            true,  // delay_first — the desync trigger
+            false, // the same server lives — the re-hello is answered ok
+            3,     // the third heartbeat carries the stop directive
+            false,
+        ),
+    );
+    let mut worker = spawn_worker_under(
+        &data_dir,
+        &agent_dir,
+        "s1",
+        &[("PI_RUST_WORKER_HEARTBEAT_MS", "300")],
+    );
+    let code = worker.wait_exit(Duration::from_secs(15));
+    assert_eq!(
+        code,
+        Some(0),
+        "the worker resynced, received the stop directive and closed clean\nstderr:\n{}",
+        worker.text()
+    );
+    // The resync is visible in the worker's own log (the pre-fix wedge
+    // has no resync line — the trace discriminates).
+    assert!(
+        worker.text_has("resynced"),
+        "the worker logged its resync: {}",
+        worker.text()
+    );
+    server.stop();
+}
+
+/// **W-26 — a refused re-hello is the stale-worker exit (fix-round-1
+/// #2):** the first heartbeat's answer is late (the connection-level
+/// failure) and the server's NEXT hello is REFUSED (the restart shape:
+/// no record of this worker). The worker must drop the dead channel,
+/// reconnect, re-hello — and exit NON-ZERO via the designed stale-worker
+/// route (pre-fix it kept its dead channel forever — an invisible orphan
+/// holding the session's lock while a fresh server knew nothing of it).
+/// The exit code is observable: the test owns the worker process.
+#[test]
+fn e2e_a_refused_rehello_is_the_stale_worker_exit() {
+    let data_dir = temp_dir("stale");
+    let agent_dir = temp_dir("stale-ag");
+    let server = spawn_control_server(
+        &data_dir,
+        Control::new(
+            true, // delay_first — the connection-level failure
+            true, // the restart shape: no record of the worker
+            0, false,
+        ),
+    );
+    let mut worker = spawn_worker_under(
+        &data_dir,
+        &agent_dir,
+        "s1",
+        &[("PI_RUST_WORKER_HEARTBEAT_MS", "300")],
+    );
+    let code = worker.wait_exit(Duration::from_secs(15));
+    assert_eq!(
+        code,
+        Some(1),
+        "the refused re-hello exits the stale worker NON-ZERO\nstderr:\n{}",
+        worker.text()
+    );
+    assert!(
+        worker.text_has("the server refused the re-hello"),
+        "the worker names the refusal (the route is visible): {}",
+        worker.text()
+    );
+    server.stop();
+}
+
+/// **W-27 — the server-silence close is reachable (fix-round-1 #3):** a
+/// server that lives but answers NOTHING (the probe's ping lands as
+/// `TimedOut` = "alive" — p4's "a server that lives but stalls"; every
+/// heartbeat times out; the resync's re-hello times out too) must trip
+/// the worker's server-silence close (p4's `SERVER_SILENCE_MS` — here
+/// shortened to 1.5 s). Pre-fix the silence clock reset on EVERY
+/// failure (`*first_failure.get_or_insert(now) = now`), `silent` was
+/// always 0, and the close was dead code — the worker looped forever.
+/// Post-fix it exits once the FIRST failure's age passes the knob.
+#[test]
+fn e2e_a_silent_server_trips_the_server_silence_close() {
+    let data_dir = temp_dir("silence");
+    let agent_dir = temp_dir("silence-ag");
+    let server = spawn_control_server(
+        &data_dir,
+        Control::new(false, false, 0, true), // the server lives; nothing past hello #1 is answered
+    );
+    let mut worker = spawn_worker_under(
+        &data_dir,
+        &agent_dir,
+        "s1",
+        &[
+            ("PI_RUST_WORKER_HEARTBEAT_MS", "300"),
+            ("PI_RUST_WORKER_SERVER_SILENCE_MS", "1500"),
+        ],
+    );
+    let code = worker.wait_exit(Duration::from_secs(20));
+    assert_eq!(
+        code,
+        Some(0),
+        "the server-silence close fires + the close settles (exit 0)\nstderr:\n{}",
+        worker.text()
+    );
+    assert!(
+        worker.text_has("server stayed silent"),
+        "the worker names the silence close: {}",
+        worker.text()
+    );
+    server.stop();
 }
