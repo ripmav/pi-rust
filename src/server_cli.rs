@@ -9,13 +9,14 @@
 //! existing config resolution + the JSONL v3 session store, D26b — the
 //! store's roots, counted on demand through the existing
 //! [`crate::session::list_roots`], no new store format), and serves the
-//! channel with a handler answering `ping` + `status` (D27).
+//! channel with a handler answering `ping` + `status` (D27) and (since
+//! E7S4) running the worker lifecycle (see below).
 //! `pi-rust status` is the client: it asks the running server and prints
 //! the answer (human-readable, or `--json` passthrough).
 //!
 //! **Lifecycle (D29):** `serve` runs FOREGROUND — no daemonizing, no
-//! detach, no supervisor (that is E7S3); worker/session spawning stays
-//! E7S4 (D26a), the control CLI (`start/stop/restart/list/paths`) stays
+//! detach, no supervisor (that is E7S3); the worker lifecycle is E7S4
+//! (D26a — see below), the control CLI (`start/stop/restart/list/paths`) stays
 //! E7S5, the file-layout rework stays E7S6 (the provisional data-dir
 //! from E7S1 stays, see below). Graceful shutdown on SIGINT/SIGTERM
 //! (Windows: the console ctrl-c event) stops the serve loop and releases
@@ -23,8 +24,31 @@
 //! — idempotent; the drop repeats it). A killed server's socket file is
 //! stale and the next take cleans it up (the E7S1 path).
 //!
+//! **Worker lifecycle (E7S4 — D26a, D31/D32 open, assumed (a)/(a)):**
+//! `serve` now also runs the server-side worker lifecycle
+//! ([`crate::server::worker::WorkerRegistry`], the p4
+//! `current-workers.ts` + runner analogue): the channel command
+//! `worker.spawn {session}` spawns one worker process per session (the
+//! hidden `__worker` mode of THIS binary, D31), the worker-control
+//! messages (`worker.hello`/`worker.heartbeat`/`worker.event`/
+//! `worker.stop`/`worker.crash`) ride the SAME channel (D32 — the
+//! worker is a client of `server.sock`; no second socket), a sweeper
+//! thread (every 250 ms) reaps exited children, detects + cleans up a
+//! STALLED worker (p4's 30 s) and arms IDLE stops (p4's 5 min
+//! `IDLE_MS`), and a crashed worker's record is removed while the
+//! server + every other worker keep serving (D34 — the crash boundary;
+//! the e2e is `tests/e7s4_worker.rs`). The `status` payload grows the
+//! additive `workers`/`worker_count` fields (the table below). The
+//! worker-control commands are the INTERNAL IPC surface (E7S4) — the
+//! user-facing control CLI stays E7S5 (D27). The timing knobs are the
+//! `PI_RUST_WORKER_*_MS` env vars (the worker reads the same env — one
+//! setting drives both sides; documented in `crate::server::worker`).
+//!
 //! **Command set (D27 — open, assumed until decided):** `ping` (liveness
-//! echo) + `status` only; the full control surface stays E7S5.
+//! echo) + `status` as the USER-facing surface; E7S4 added the internal
+//! worker-control set (`worker.spawn` + `worker.hello`/`heartbeat`/
+//! `event`/`stop`/`crash` — the IPC surface, not user-facing commands);
+//! the full control surface stays E7S5.
 //!
 //! **Status payload field set** (the `status` answer's `data`; open per
 //! D27, documented here as the contract):
@@ -39,6 +63,8 @@
 //! | `store_path`    | string     | the primary session-store root (`store_roots[0]`, the default `<agent_dir>/sessions`) |
 //! | `store_roots`   | string[]   | every session-store root scanned (default + a settings/flag `sessionDir`; overlapping roots deduped — see `dedup_store_roots`) |
 //! | `session_count` | number     | session files under the roots (JSONL v3, D26b)    |
+//! | `workers`       | object[]   | the live workers (E7S4): `{session, pid, incarnation, status[, reason]}` per tracked worker — the p4 `current-workers` view; terminal records are removed by the sweeper (D34 cleanup) |
+//! | `worker_count`  | number     | the live-worker count (the `workers` array's length) |
 //!
 //! **Data dir (PROVISIONAL until E7S6):** without `--data-dir`, the
 //! channel's provisional platform dir (`<platform config>/pi-rust`,
@@ -48,19 +74,22 @@
 //! subcommands so a test/development run never touches the real home
 //! dir (the e2e drives it).
 //!
-//! **Out of this story (per the epic):** supervisor/detach/backoff
-//! (E7S3), session/worker spawning + IPC (E7S4), the control CLI
-//! (E7S5), file-layout rework (E7S6), the session-store bridge (E7S7).
-//! No session/worker spawning happens here — the daemon's hold is lean
-//! (D28); the pi-rust core becomes the managed work object in E7S4.
+//! **Out of this story (per the epic — E7S2's own scope note):**
+//! supervisor/detach/backoff (E7S3), the control CLI (E7S5),
+//! file-layout rework (E7S6), the session-store bridge (E7S7). Session/
+//! worker spawning + IPC WAS out of E7S2 (the daemon's hold is lean,
+//! D28) — it landed with E7S4 (the worker lifecycle above); the pi-rust
+//! core becomes the managed work object there.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::server::framing::{Request, Response};
+use crate::server::worker::{WorkerKnobs, WorkerRegistry, SWEEP_CYCLE};
 use crate::server::{exchange, provisional_data_dir, socket_path, Exchange, ServerChannel, Take};
 
 /// How long the `status` client waits for the server's answer (one
@@ -73,16 +102,23 @@ Usage: pi-rust serve [options]
 
 Run the pi-rust server daemon in the foreground (E7S2, D29): it takes the
 server socket lock (single instance), holds the session store + agent dir
-(D28) and answers `ping`/`status` over the channel (D27). Stop it with
-SIGINT/SIGTERM (Windows: ctrl-c) — the graceful shutdown releases the
-lock. The control CLI (start/stop/restart/list/paths) lands with E7S5.
+(D28), answers `ping`/`status` over the channel (D27) and runs the
+worker lifecycle (E7S4 — D26a): one worker process per session
+(`worker.spawn` over the channel), idle-stop, crash cleanup (the server
+keeps serving). Stop it with SIGINT/SIGTERM (Windows: ctrl-c) — the
+graceful shutdown releases the lock. The control CLI
+(start/stop/restart/list/paths) lands with E7S5.
 
 Options:
   --data-dir <dir>     the private data dir holding server.sock (default: the
                        provisional platform dir — <platform config>/pi-rust)
   --agent-dir <dir>    the agent dir (default: $PI_CODING_AGENT_DIR or ~/.pi/agent)
   --session-dir <dir>  session-store override (precedence: flag > env > settings)
-  --help, -h           show this help";
+  --help, -h           show this help
+
+Worker timing knobs (env — E7S4; the workers read the same env):
+  PI_RUST_WORKER_HEARTBEAT_MS (5000) · PI_RUST_WORKER_STALL_MS (30000) ·
+  PI_RUST_WORKER_IDLE_MS (300000) · PI_RUST_WORKER_SERVER_SILENCE_MS (300000)";
 
 const STATUS_HELP: &str = "\
 Usage: pi-rust status [options]
@@ -156,18 +192,123 @@ fn round_ms(secs: f64) -> f64 {
     (secs * 1000.0).round() / 1000.0
 }
 
-/// The channel handler (D27: `ping` + `status`; anything else is a typed
-/// unknown-command error — the control surface stays E7S5).
-fn handle(daemon: &DaemonHold, req: Request) -> Response {
+/// The channel handler (D27: `ping` + `status`; E7S4: the worker-control
+/// commands + `worker.spawn` — the internal IPC surface; anything else
+/// is a typed unknown-command error — the user-facing control surface
+/// stays E7S5).
+fn handle(daemon: &DaemonHold, workers: &WorkerRegistry, req: Request) -> Response {
     match req.command.as_str() {
         "ping" => Response::ok(req.id, "ping", Some(json!({"pong": true, "pid": daemon.pid}))),
-        "status" => Response::ok(req.id, "status", Some(daemon.status_payload())),
+        "status" => {
+            // The E7S2 payload + the E7S4 worker fields (additive —
+            // the documented field set grows, never shrinks).
+            let mut payload = daemon.status_payload();
+            payload["workers"] = workers.workers_payload();
+            payload["worker_count"] = json!(workers.worker_count());
+            Response::ok(req.id, "status", Some(payload))
+        }
+        "worker.spawn" => match param_str(&req, "session") {
+            Ok(session) => match workers.spawn(&session) {
+                Ok(spawned) => Response::ok(
+                    req.id,
+                    "worker.spawn",
+                    Some(json!({
+                        "session": spawned.session,
+                        "pid": spawned.pid,
+                        "incarnation": spawned.incarnation,
+                    })),
+                ),
+                Err(e) => Response::err(req.id, "worker.spawn", format!("{e:#}")),
+            },
+            Err(e) => Response::err(req.id, "worker.spawn", format!("{e:#}")),
+        },
+        "worker.hello" => match (param_str(&req, "session"), param_u32(&req, "pid")) {
+            (Ok(session), Ok(pid)) => match workers.hello(&session, pid) {
+                Ok(incarnation) => Response::ok(
+                    req.id,
+                    "worker.hello",
+                    Some(json!({"incarnation": incarnation})),
+                ),
+                Err(e) => Response::err(req.id, "worker.hello", format!("{e:#}")),
+            },
+            (Err(e), _) | (_, Err(e)) => Response::err(req.id, "worker.hello", format!("{e:#}")),
+        },
+        "worker.heartbeat" => match (param_str(&req, "session"), param_u32(&req, "pid")) {
+            (Ok(session), Ok(pid)) => match workers.heartbeat(&session, pid) {
+                Ok(hb) => Response::ok(
+                    req.id,
+                    "worker.heartbeat",
+                    Some(json!({"stop": hb.stop, "reason": hb.reason})),
+                ),
+                Err(e) => Response::err(req.id, "worker.heartbeat", format!("{e:#}")),
+            },
+            (Err(e), _) | (_, Err(e)) => {
+                Response::err(req.id, "worker.heartbeat", format!("{e:#}"))
+            }
+        },
+        "worker.event" => match (param_str(&req, "session"), param_u32(&req, "pid"), param_str(&req, "event")) {
+            (Ok(session), Ok(pid), Ok(event)) => {
+                let detail = req.params.get("detail").cloned();
+                match workers.event(&session, pid, &event, detail.as_ref()) {
+                    Ok(()) => Response::ok(req.id, "worker.event", Some(json!({"ok": true}))),
+                    Err(e) => Response::err(req.id, "worker.event", format!("{e:#}")),
+                }
+            }
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                Response::err(req.id, "worker.event", format!("{e:#}"))
+            }
+        },
+        "worker.stop" => match (param_str(&req, "session"), param_u32(&req, "pid"), param_str(&req, "reason")) {
+            (Ok(session), Ok(pid), Ok(reason)) => {
+                match workers.closed(&session, pid, &reason) {
+                    Ok(()) => Response::ok(req.id, "worker.stop", Some(json!({"ok": true}))),
+                    Err(e) => Response::err(req.id, "worker.stop", format!("{e:#}")),
+                }
+            }
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                Response::err(req.id, "worker.stop", format!("{e:#}"))
+            }
+        },
+        "worker.crash" => match (param_str(&req, "session"), param_u32(&req, "pid"), param_str(&req, "error")) {
+            (Ok(session), Ok(pid), Ok(error)) => {
+                match workers.crash(&session, pid, &error) {
+                    Ok(()) => Response::ok(req.id, "worker.crash", Some(json!({"ok": true}))),
+                    Err(e) => Response::err(req.id, "worker.crash", format!("{e:#}")),
+                }
+            }
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                Response::err(req.id, "worker.crash", format!("{e:#}"))
+            }
+        },
         other => Response::err(
             req.id,
             other,
-            format!("unknown command {other} — the server answers ping and status (the control surface lands with E7S5)"),
+            format!("unknown command {other} — the server answers ping, status and the worker-control set (the control surface lands with E7S5)"),
         ),
     }
+}
+
+/// A required string param (a typed error when absent/not a string —
+/// the worker-control commands' trust shape: the channel is the 0700
+/// data dir's, but a malformed request is a typed refusal, never a
+/// panic).
+fn param_str(req: &Request, key: &str) -> Result<String> {
+    req.params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .with_context(|| format!("{key} is required (a non-empty string)"))
+}
+
+/// A required numeric param (pid — a typed error when absent/not a
+/// number).
+fn param_u32(req: &Request, key: &str) -> Result<u32> {
+    req.params
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .with_context(|| format!("{key} is required (a pid)"))
 }
 
 // ── serve ────────────────────────────────────────────────────────────────
@@ -241,8 +382,30 @@ pub async fn serve(args: &[String]) -> Result<i32> {
         agent_dir.clone(),
         store_roots,
     ));
+    // The worker lifecycle (E7S4 — D26a): the registry (spawn/track/
+    // stop/cleanup) + the sweeper thread (reap exits, detect stalls,
+    // arm idle stops — every SWEEP_CYCLE). The knobs come from the same
+    // env the workers read (one setting drives both sides).
+    let knobs = WorkerKnobs::from_env();
+    let workers = Arc::new(WorkerRegistry::new(
+        data_dir.clone(),
+        agent_dir.clone(),
+        knobs,
+    ));
+    let sweeper_workers = Arc::clone(&workers);
+    let sweeper_stop = Arc::new(AtomicBool::new(false));
+    let sweeper_flag = Arc::clone(&sweeper_stop);
+    let sweeper = std::thread::Builder::new()
+        .name("worker-sweeper".to_string())
+        .spawn(move || {
+            while !sweeper_flag.load(Ordering::SeqCst) {
+                sweeper_workers.sweep();
+                std::thread::sleep(SWEEP_CYCLE);
+            }
+        })
+        .context("spawning the worker sweeper thread")?;
     crate::corelog::line(&format!(
-        "[core] server: serving on {} (pid {}, agent dir {}, {} session-store root(s))",
+        "[core] server: serving on {} (pid {}, agent dir {}, {} session-store root(s), worker lifecycle on)",
         channel.path().display(),
         daemon.pid,
         agent_dir.display(),
@@ -250,16 +413,23 @@ pub async fn serve(args: &[String]) -> Result<i32> {
     ));
     // Graceful shutdown (D29 foreground): SIGINT/SIGTERM (Windows:
     // ctrl-c) stops the serve loop; the shutdown releases the lock after
-    // the loop ends (the p4 order — the socket closes last).
+    // the loop ends (the p4 order — the socket closes last). The workers
+    // go with the server (E7S4 — the lean shutdown: a SUPERVISED stop
+    // reaches them anyway, they joined the serve process group and trap
+    // SIGTERM themselves; the graceful worker-stop-on-server-close is a
+    // documented follow-up, the report).
     let stopper_channel = Arc::clone(&channel);
+    let stopper_workers = Arc::clone(&workers);
     let stopper = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
+        stopper_workers.shutdown();
         stopper_channel.stop();
     });
     let serve_channel = Arc::clone(&channel);
     let serve_daemon = Arc::clone(&daemon);
+    let serve_workers = Arc::clone(&workers);
     let served = tokio::task::spawn_blocking(move || {
-        serve_channel.serve(move |req| handle(&serve_daemon, req))
+        serve_channel.serve(move |req| handle(&serve_daemon, &serve_workers, req))
     })
     .await;
     // The loop ended without a signal (an error, a join failure): cancel
@@ -270,6 +440,12 @@ pub async fn serve(args: &[String]) -> Result<i32> {
         Ok(Err(e)) => bail!("the server channel ended with an error: {e}"),
         Err(e) => bail!("the server task failed: {e}"),
     }
+    // The sweeper stops and is joined (the JoinHandle's drop joins — at
+    // most one cycle, SWEEP_CYCLE); the workers are killed (their locks
+    // release at exit — the kernel holds them, E7S4).
+    sweeper_stop.store(true, Ordering::SeqCst);
+    drop(sweeper);
+    workers.shutdown();
     // The graceful shutdown releases the lock (idempotent; the channel's
     // drop repeats it). The store needs no close: JSONL v3 lives on disk,
     // read on demand (D26b — no store handle to flush).
@@ -510,6 +686,16 @@ mod tests {
     use super::*;
     use crate::session::Session;
 
+    /// A registry over fresh dirs (the worker-lifecycle unit tests —
+    /// no process is spawned through it here; the e2e does that).
+    fn test_registry(dir: &Path, agent: &Path) -> WorkerRegistry {
+        WorkerRegistry::new(
+            dir.to_path_buf(),
+            agent.to_path_buf(),
+            WorkerKnobs::default(),
+        )
+    }
+
     /// A SHORT temp dir on purpose (the E7S1 rule — the data dir +
     /// `/server.sock` + the take's temporary name must fit the
     /// socket-path limit; the symlink fix is E7S6's).
@@ -547,15 +733,16 @@ mod tests {
     #[test]
     fn the_status_payload_has_the_documented_field_set() {
         let (dir, agent, hold) = hold_with_sessions("payload", 2);
+        let workers = test_registry(&dir, &agent);
         // ping: the liveness echo (D27).
-        let ping = handle(&hold, Request::new("ping", json!({})));
+        let ping = handle(&hold, &workers, Request::new("ping", json!({})));
         assert!(ping.success);
         assert_eq!(
             ping.data,
             Some(json!({"pong": true, "pid": std::process::id()}))
         );
         // status: every documented field, right shape, right values.
-        let st = handle(&hold, Request::new("status", json!({})));
+        let st = handle(&hold, &workers, Request::new("status", json!({})));
         assert!(st.success);
         let d = st.data.unwrap();
         for key in [
@@ -567,9 +754,14 @@ mod tests {
             "store_path",
             "store_roots",
             "session_count",
+            "workers",
+            "worker_count",
         ] {
             assert!(d.get(key).is_some(), "the payload lacks {key}: {d}");
         }
+        // The E7S4 worker fields (additive — an idle server has none).
+        assert_eq!(d["workers"], json!([]));
+        assert_eq!(d["worker_count"], json!(0));
         assert_eq!(d["version"], json!(env!("CARGO_PKG_VERSION")));
         assert_eq!(d["pid"], json!(std::process::id()));
         assert!(d["uptime_s"].as_f64().unwrap() >= 0.0);
@@ -584,9 +776,31 @@ mod tests {
         assert_eq!(d["store_roots"].as_array().unwrap().len(), 2);
         assert_eq!(d["session_count"], json!(2));
         // The unknown command (the control surface stays E7S5): typed error.
-        let un = handle(&hold, Request::new("restart", json!({})));
+        let un = handle(&hold, &workers, Request::new("restart", json!({})));
         assert!(!un.success);
         assert!(un.error.unwrap().contains("unknown command restart"));
+        // The worker-control commands validate their params (typed
+        // errors — no panics on a malformed request).
+        for cmd in [
+            "worker.hello",
+            "worker.heartbeat",
+            "worker.event",
+            "worker.stop",
+            "worker.crash",
+        ] {
+            let bad = handle(&hold, &workers, Request::new(cmd, json!({})));
+            assert!(!bad.success, "{cmd} without params is a typed error");
+            let err = bad.error.unwrap();
+            assert!(err.contains("required"), "{cmd}: {err:?}");
+        }
+        // worker.spawn with an invalid session id (the trust boundary).
+        let bad = handle(
+            &hold,
+            &workers,
+            Request::new("worker.spawn", json!({"session": "../escape"})),
+        );
+        assert!(!bad.success);
+        assert!(bad.error.unwrap().contains("no valid session id"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
