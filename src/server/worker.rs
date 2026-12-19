@@ -532,8 +532,10 @@ struct Entry {
 /// unit tests prove it without spawning processes): `Some(message)`
 /// when the session must NOT be spawned (a live worker — p4: one
 /// worker at a time), `None` when it may (absent or a terminal record —
-/// the terminal record is replaced, its child already reaped by the
-/// sweeper).
+/// the terminal record is replaced, and [`WorkerRegistry::spawn`] kills
+/// and reaps its live child first — fix-round-1 #4: dropping the
+/// `Child` un-reaped left a zombie the server never reaps + an
+/// unkillable worker holding the session's lock).
 fn spawn_refusal(workers: &HashMap<String, Entry>, session: &str) -> Option<String> {
     match workers.get(session) {
         Some(entry) if entry.status.is_live() => Some(format!(
@@ -554,6 +556,40 @@ pub struct Spawned {
     pub pid: u32,
     /// The incarnation number (per server process — an identity).
     pub incarnation: u64,
+}
+
+/// The replacement reap's grace (fix-round-1 #4): a terminal record's
+/// live child is SIGKILLed + reaped before the record is replaced —
+/// 500 ms is cycles of margin over the ~ms a SIGKILL'd child takes to
+/// die + be reaped; a child that outlives it (unkillable — a kernel
+/// edge, e.g. an uninterruptible sleep) is logged and dropped
+/// un-reaped rather than stalling every spawn.
+const REPLACEMENT_REAP_GRACE: Duration = Duration::from_millis(500);
+
+/// Kill + bounded-wait-reap the child of a record being REPLACED
+/// (fix-round-1 #4): `Child`'s Drop neither kills nor waits, so dropping
+/// a terminal record whose child is still live (the worker said
+/// `worker.stop` and is inside its bounded close — up to
+/// [`FORCED_EXIT`] — or a stall-kill is landing) leaves a ZOMBIE the
+/// server never reaps AND an untracked worker holding the session's
+/// lock (unkillable by the server — a restart-style control loop hits
+/// the window on every restart). The record is terminal anyway — the
+/// replacement supersedes its remaining close — so the kill costs
+/// nothing the contract owed (the stop already happened; the store's
+/// writes are synchronous appends). Returns the exit status when the
+/// child was reaped within `grace`.
+fn kill_and_reap(child: &mut Child, grace: Duration) -> Option<std::process::ExitStatus> {
+    let _ = child.kill();
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// The heartbeat answer (the server's directive to the worker).
@@ -604,9 +640,11 @@ impl WorkerRegistry {
     /// THIS binary, D31): refuses while the session already has a live
     /// worker (p4: one worker at a time — the wait-for-previous-exit
     /// queue is E7S5's control-CLI concern), else spawns, tracks and
-    /// returns the identity. The child's stdio is null (its crash
-    /// report rides the channel — `worker.crash`; a piped stderr no
-    /// one reads would eventually deadlock it).
+    /// returns the identity. A terminal record whose child is still
+    /// live (the worker's bounded close still running) is killed +
+    /// reaped first (fix-round-1 #4). The child's stdio is null (its
+    /// crash report rides the channel — `worker.crash`; a piped stderr
+    /// no one reads would eventually deadlock it).
     pub fn spawn(&self, session: &str) -> Result<Spawned> {
         if !valid_session_id(session) {
             bail!("worker.spawn: {session:?} is no valid session id");
@@ -620,6 +658,28 @@ impl WorkerRegistry {
         let mut workers = self.lock();
         if let Some(message) = spawn_refusal(&workers, session) {
             bail!("{message}");
+        }
+        // Fix-round-1 #4: the record at this point is TERMINAL (a live
+        // one refused above) — but its child may still be LIVE (the
+        // worker inside its bounded close; the sweeper's reap is a
+        // cycle away). Replacing the record would drop the `Child`
+        // un-reaped: a zombie the server never reaps + an untracked
+        // worker holding the session's lock. Kill + bounded-wait-reap
+        // it FIRST — the kernel releases its flock at the kill, so the
+        // replacement worker takes the lock at once (the restart-style
+        // control loop's window, closed).
+        if let Some(old) = workers.get_mut(session) {
+            if let Some(mut child) = old.child.take() {
+                let pid = old.pid;
+                match kill_and_reap(&mut child, REPLACEMENT_REAP_GRACE) {
+                    Some(status) => corelog::line(&format!(
+                        "[core] server: replaced the closing worker of session {session} (pid {pid}, {status})"
+                    )),
+                    None => corelog::line(&format!(
+                        "[core] server: replaced the worker of session {session} (pid {pid}) — its child did not reap within {REPLACEMENT_REAP_GRACE:?} (an unkillable edge — dropped un-reaped)"
+                    )),
+                }
+            }
         }
         let incarnation = self.next_incarnation.fetch_add(1, Ordering::SeqCst);
         let child = Command::new(&self.exe)
@@ -1310,6 +1370,98 @@ mod tests {
         drop(lock2);
         // An invalid session id never reaches the path (trust boundary).
         assert!(WorkerLock::acquire(&dir, "../escape", Duration::ZERO).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Signal-0 liveness probe (raw ABI — the E7S3 rule: no libc crate;
+    /// the repo already carries raw `flock` above): `kill(pid, 0)`
+    /// reports whether the pid EXISTS in the process table — a ZOMBIE
+    /// included (the defect's trace is exactly a pid that keeps
+    /// answering because nobody reaped it).
+    #[cfg(unix)]
+    fn pid_exists(pid: u32) -> bool {
+        extern "C" {
+            fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        // SAFETY: kill(pid, 0) — a bare liveness probe on a pid this
+        // process spawned (signal 0 sends nothing).
+        unsafe { kill(pid as std::os::raw::c_int, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_replaced_terminal_records_child_is_killed_and_reaped() {
+        // Fix-round-1 #4 regression (the helper half): a live child
+        // being replaced must be KILLED + REAPED — `Child`'s Drop
+        // neither kills nor waits, so an un-reaped replacement leaves a
+        // zombie the server never reaps + an unkillable worker (the
+        // finding). Pinned on a REAL child.
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let status = kill_and_reap(&mut child, Duration::from_secs(2))
+            .expect("the live child is killed + reaped within the grace");
+        // The status proves the KILL: `sleep 60` left alone exits 0 — a
+        // signal death (SIGKILL) reads as not-success. (The reaped-ness
+        // is the `Some(..)` itself — the `try_wait` reap is the waitpid
+        // that released the pid; std caches it, so a second `wait()`
+        // reads Ok, not ECHILD. The NO-ZOMBIE proof — the pid fully gone
+        // from the process table, signal-0 finds nothing — is the
+        // registry-level test below.)
+        assert!(
+            !status.success(),
+            "the child was KILLED (a signal death), not a clean exit: {status:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_replaces_a_terminal_records_live_child_without_a_zombie() {
+        // Fix-round-1 #4 regression (the spawn path): the finding's
+        // exact window — a TERMINAL record whose child is STILL LIVE
+        // (the worker said `worker.stop`, its bounded close is running,
+        // the sweeper's reap is a cycle away). The pre-fix
+        // `workers.insert` dropped the old `Child` un-reaped: a zombie
+        // the server never reaps + an unkillable worker holding the
+        // session's lock. Pinned on the REAL spawn path with a fake
+        // "worker" exe (a script that sleeps — the registry spawns
+        // whatever `exe` names; the fields are visible in-module).
+        let dir = std::env::temp_dir().join(format!(
+            "pi-e7s4-reap-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-worker");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut reg = registry(WorkerKnobs::default());
+        reg.exe = script; // the fake "worker" binary (ignores its args)
+                          // The first spawn: a Starting record with a live child.
+        let first = reg.spawn("s1").expect("the first spawn");
+        let old_pid = first.pid;
+        // The record goes terminal WHILE its child is still live — the
+        // finding's window (the worker's `worker.stop` landed; its
+        // close is still running; no sweeper runs here to reap).
+        reg.lock().get_mut("s1").unwrap().status = WorkerStatus::Stopped {
+            reason: "the test said stop".into(),
+        };
+        // The replacement spawn (the restart flow): must succeed —
+        // killing + reaping the old child on the way (a terminal record
+        // is replaceable; the refusal rule passes).
+        let second = reg.spawn("s1").expect("the replacement spawn");
+        assert_ne!(second.pid, old_pid, "the replacement is a NEW process");
+        // The old worker is GONE and REAPED: signal-0 finds no process
+        // — a zombie keeps answering it forever (the defect's trace).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_exists(old_pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid_exists(old_pid),
+            "the replaced worker (pid {old_pid}) is a ZOMBIE — spawn must kill + reap its child"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
