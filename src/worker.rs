@@ -466,7 +466,14 @@ fn heartbeat_loop(
             }
             Err(e) => {
                 let now = Instant::now();
-                *first_failure.get_or_insert(now) = now;
+                // The silence clock starts at the FIRST failure of a run
+                // (fix-round-1 #3 — `*first_failure.get_or_insert(now) =
+                // now` reset it on EVERY failure, so `silent` was always
+                // 0 and the server-silence close below was dead code).
+                // The reset-on-success stays in the Ok arm.
+                if first_failure.is_none() {
+                    first_failure = Some(now);
+                }
                 // The server-gone probe (p4 parity — "seen at once"):
                 // a fresh `ping` exchange against the channel. NobodyHeld
                 // = the server is gone → stop now (the close still runs:
