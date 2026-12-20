@@ -60,18 +60,20 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
-    ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_SEM_TIMEOUT, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE,
+    INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, SetNamedPipeHandleState,
-    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::IO::CancelIoEx;
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::server::framing::{request_from_line, Response};
 use crate::server::{ensure_data_dir, socket_path, MAX_LINE_BYTES};
@@ -517,15 +519,11 @@ impl ChannelClient {
                     0,
                     ptr::null(),
                     OPEN_EXISTING,
-                    0,
+                    FILE_FLAG_OVERLAPPED,
                     ptr::null_mut(),
                 )
             };
             if pipe != INVALID_HANDLE_VALUE {
-                // Slice time-outs (250 ms): the deadline loops below check
-                // the real deadline; a slice time-out just re-enters them.
-                let slice = 250u32;
-                unsafe { SetNamedPipeHandleState(pipe, ptr::null(), ptr::null(), &slice) };
                 return Ok(ChannelClient {
                     pipe,
                     buf: Vec::new(),
@@ -582,9 +580,21 @@ impl ChannelClient {
 
     /// Reads one NDJSON line within `deadline`; `Ok(None)` = EOF before
     /// any byte of the line.
+    ///
+    /// Overlapped IO (fix for #277): a blocking `ReadFile` on a named pipe
+    /// does NOT wake on the old 250 ms slice time-out on `windows-latest`
+    /// (the slice assumption was never validated on a host — it is false),
+    /// so the deadline was never re-checked and a silent holder hung the
+    /// read forever. Each read now runs as an overlapped operation waited
+    /// on with the real deadline; a time-out cancels the IO (`CancelIoEx`)
+    /// and lets the cancellation land before the handle is reused.
     fn read_line(&mut self, deadline: Instant) -> Result<Option<String>> {
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
         let mut chunk = [0u8; 4096];
-        loop {
+        let outcome = loop {
             if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
                 let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
                 if line.last() == Some(&b'\n') {
@@ -593,71 +603,123 @@ impl ChannelClient {
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                break Ok(Some(String::from_utf8_lossy(&line).into_owned()));
             }
             if Instant::now() >= deadline {
-                bail!("the holder did not answer within the deadline");
+                break Err(anyhow::anyhow!(
+                    "the holder did not answer within the deadline"
+                ));
             }
             let mut got = 0u32;
+            unsafe { ResetEvent(event) };
+            let mut ov = OVERLAPPED::default();
+            ov.hEvent = event;
             let ok = unsafe {
                 ReadFile(
                     self.pipe,
                     chunk.as_mut_ptr(),
                     chunk.len() as u32,
                     &mut got,
-                    ptr::null_mut(),
+                    &mut ov,
                 )
             };
             if ok == 0 {
                 let err = last_error();
-                if err == ERROR_TIMEOUT || err == ERROR_SEM_TIMEOUT {
-                    continue; // the slice ran out — the deadline decides
+                if err == ERROR_IO_PENDING {
+                    if unsafe { WaitForSingleObject(event, remaining_ms(deadline)) } == WAIT_TIMEOUT
+                    {
+                        unsafe { CancelIoEx(self.pipe, &ov) };
+                        unsafe { WaitForSingleObject(event, 2000) };
+                        break Err(anyhow::anyhow!(
+                            "the holder did not answer within the deadline"
+                        ));
+                    }
+                    if unsafe { GetOverlappedResult(self.pipe, &ov, &mut got, 1) } == 0 {
+                        let err = last_error();
+                        if err == ERROR_BROKEN_PIPE
+                            || err == ERROR_NO_DATA
+                            || err == ERROR_OPERATION_ABORTED
+                        {
+                            break Ok(None);
+                        }
+                        break Err(io::Error::from_raw_os_error(err as i32).into());
+                    }
+                } else if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+                    break Ok(None);
+                } else {
+                    break Err(io::Error::from_raw_os_error(err as i32).into());
                 }
-                if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                    return Ok(None); // the holder closed
-                }
-                return Err(io::Error::from_raw_os_error(err as i32).into());
             }
             if got == 0 {
-                return Ok(None);
+                break Ok(None);
             }
             self.buf.extend_from_slice(&chunk[..got as usize]);
-        }
+        };
+        unsafe { CloseHandle(event) };
+        outcome
     }
 }
 
-/// Writes one request line within `deadline` (a full pipe buffer slices —
-/// the deadline decides, p4's one-deadline rule). A deadline exhaustion
-/// comes back as the [`WriteDeadline`] marker — a LIVE-but-not-draining
-/// holder (p4's `silent` signal); any other error is a genuine write
-/// failure (the holder is gone). Fix-round-2 #2 — [`exchange`] maps the
-/// two differently (POSIX parity: the POSIX twin maps `WouldBlock` →
-/// `TimedOut`). The distinction is untested-by-design on a host: the only
-/// route to it against a served channel runs through the client slice
-/// time-out (the settled slice-assumption residual); the mapping itself
-/// is the branch below.
+/// Writes one request line within `deadline` (the deadline decides, p4's
+/// one-deadline rule). A deadline exhaustion comes back as the
+/// [`WriteDeadline`] marker — a LIVE-but-not-draining holder (p4's `silent`
+/// signal); any other error is a genuine write failure (the holder is
+/// gone). Fix-round-2 #2 — [`exchange`] maps the two differently (POSIX
+/// parity: the POSIX twin maps `WouldBlock` → `TimedOut`).
+///
+/// Overlapped IO (fix for #277): see [`ChannelClient::read_line`] — the
+/// blocking `WriteFile` never woke on the old slice time-out, so the
+/// deadline was never re-checked. The write now runs overlapped and is
+/// waited on with the real deadline; a time-out cancels the IO.
 fn write_line(pipe: PipeHandle, bytes: &[u8], deadline: Instant) -> Result<()> {
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let outcome = write_line_overlapped(pipe, bytes, event, deadline);
+    unsafe { CloseHandle(event) };
+    outcome
+}
+
+fn write_line_overlapped(
+    pipe: PipeHandle,
+    bytes: &[u8],
+    event: PipeHandle,
+    deadline: Instant,
+) -> Result<()> {
     let mut written = 0usize;
     while written < bytes.len() {
         if Instant::now() >= deadline {
             return Err(anyhow::Error::new(WriteDeadline));
         }
         let mut n = 0u32;
+        unsafe { ResetEvent(event) };
+        let mut ov = OVERLAPPED::default();
+        ov.hEvent = event;
         let ok = unsafe {
             WriteFile(
                 pipe,
                 bytes[written..].as_ptr(),
                 (bytes.len() - written).min(u32::MAX as usize) as u32,
                 &mut n,
-                ptr::null_mut(),
+                &mut ov,
             )
         };
         if ok == 0 {
             let err = last_error();
-            if err == ERROR_TIMEOUT || err == ERROR_SEM_TIMEOUT {
-                continue;
+            if err == ERROR_IO_PENDING {
+                if unsafe { WaitForSingleObject(event, remaining_ms(deadline)) } == WAIT_TIMEOUT {
+                    unsafe { CancelIoEx(pipe, &ov) };
+                    unsafe { WaitForSingleObject(event, 2000) };
+                    return Err(anyhow::Error::new(WriteDeadline));
+                }
+                if unsafe { GetOverlappedResult(pipe, &ov, &mut n, 1) } == 0 {
+                    let err = last_error();
+                    return Err(io::Error::from_raw_os_error(err as i32).into());
+                }
+            } else {
+                return Err(io::Error::from_raw_os_error(err as i32).into());
             }
-            return Err(io::Error::from_raw_os_error(err as i32).into());
         }
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "the pipe wrote no bytes").into());
@@ -700,6 +762,11 @@ pub enum Exchange {
 /// (p4's `exchange`; the Windows mapping: no pipe / holder gone →
 /// [`Exchange::NobodyHeld`], silent past the deadline →
 /// [`Exchange::TimedOut`]).
+///
+/// Overlapped IO (fix for #277): the connect opens the pipe overlapped and
+/// the answer read runs as an overlapped operation waited on with the real
+/// deadline — the old blocking read never woke on the slice time-out, so a
+/// silent holder hung this forever. See [`ChannelClient::read_line`].
 pub fn exchange(path: &Path, req: &crate::server::Request, timeout: Duration) -> Result<Exchange> {
     let name = pipe_name_of(path);
     let wname = wide(&name);
@@ -713,7 +780,7 @@ pub fn exchange(path: &Path, req: &crate::server::Request, timeout: Duration) ->
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 ptr::null_mut(),
             )
         };
@@ -740,8 +807,6 @@ pub fn exchange(path: &Path, req: &crate::server::Request, timeout: Duration) ->
             "connecting to the pipe {name} (Win32 error {err})"
         ));
     };
-    let slice = 250u32;
-    unsafe { SetNamedPipeHandleState(pipe, ptr::null(), ptr::null(), &slice) };
     // Write the request.
     let write = write_line(pipe, req.to_line().as_bytes(), deadline);
     if let Err(e) = write {
@@ -757,10 +822,15 @@ pub fn exchange(path: &Path, req: &crate::server::Request, timeout: Duration) ->
             Exchange::NobodyHeld
         });
     }
-    // Read the answer.
+    // Read the answer (overlapped, waited on with the deadline).
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        unsafe { CloseHandle(pipe) };
+        return Err(io::Error::last_os_error().into());
+    }
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
+    let outcome = loop {
         if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
             let mut line: Vec<u8> = buf.drain(..=pos).collect();
             if line.last() == Some(&b'\n') {
@@ -769,40 +839,59 @@ pub fn exchange(path: &Path, req: &crate::server::Request, timeout: Duration) ->
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            let response =
-                crate::server::framing::response_from_line(&String::from_utf8_lossy(&line))
-                    .with_context(|| format!("{name} answered no response line"))?;
-            unsafe { CloseHandle(pipe) };
-            return Ok(Exchange::Answered(response));
+            match crate::server::framing::response_from_line(&String::from_utf8_lossy(&line))
+                .with_context(|| format!("{name} answered no response line"))
+            {
+                Ok(response) => break Ok(Exchange::Answered(response)),
+                Err(e) => break Err(e),
+            }
         }
         if Instant::now() >= deadline {
-            unsafe { CloseHandle(pipe) };
-            return Ok(Exchange::TimedOut);
+            break Ok(Exchange::TimedOut);
         }
         let mut got = 0u32;
+        unsafe { ResetEvent(event) };
+        let mut ov = OVERLAPPED::default();
+        ov.hEvent = event;
         let ok = unsafe {
             ReadFile(
                 pipe,
                 chunk.as_mut_ptr(),
                 chunk.len() as u32,
                 &mut got,
-                ptr::null_mut(),
+                &mut ov,
             )
         };
         if ok == 0 {
             let err = last_error();
-            if err == ERROR_TIMEOUT || err == ERROR_SEM_TIMEOUT {
-                continue;
+            if err == ERROR_IO_PENDING {
+                if unsafe { WaitForSingleObject(event, remaining_ms(deadline)) } == WAIT_TIMEOUT {
+                    unsafe { CancelIoEx(pipe, &ov) };
+                    unsafe { WaitForSingleObject(event, 2000) };
+                    break Ok(Exchange::TimedOut);
+                }
+                if unsafe { GetOverlappedResult(pipe, &ov, &mut got, 1) } == 0 {
+                    let err = last_error();
+                    if err == ERROR_BROKEN_PIPE
+                        || err == ERROR_NO_DATA
+                        || err == ERROR_OPERATION_ABORTED
+                    {
+                        break Ok(Exchange::NobodyHeld);
+                    }
+                    break Err(io::Error::from_raw_os_error(err as i32).into());
+                }
+            } else {
+                break Ok(Exchange::NobodyHeld); // the holder went away
             }
-            unsafe { CloseHandle(pipe) };
-            return Ok(Exchange::NobodyHeld); // the holder went away
         }
         if got == 0 {
-            unsafe { CloseHandle(pipe) };
-            return Ok(Exchange::NobodyHeld);
+            break Ok(Exchange::NobodyHeld);
         }
         buf.extend_from_slice(&chunk[..got as usize]);
-    }
+    };
+    unsafe { CloseHandle(event) };
+    unsafe { CloseHandle(pipe) };
+    outcome
 }
 
 fn remaining_ms(deadline: Instant) -> u32 {
@@ -885,7 +974,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Windows named-pipe IO hang, see #277; un-ignore when fixed"]
     fn serve_answers_requests_over_a_real_pipe() {
         let dir = temp_dir("serve");
         let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
@@ -942,7 +1030,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Windows named-pipe IO hang, see #277; un-ignore when fixed"]
     fn a_client_closing_mid_answer_does_not_kill_the_server() {
         // Fix-round-1 #1 (HIGH): a client that closes mid-answer
         // (fire-and-forget, or its deadline expired) made `WriteFile` fail
@@ -1031,7 +1118,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Windows named-pipe IO hang, see #277; un-ignore when fixed"]
     fn a_line_past_the_cap_closes_the_connection_and_the_server_survives() {
         // Fix-round-1 #5 (both platforms): a peer streaming bytes without
         // `\n` past MAX_LINE_BYTES gets its connection closed — unbounded
@@ -1082,7 +1168,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Windows named-pipe IO hang, see #277; un-ignore when fixed"]
     fn exchange_with_a_silent_holder_times_out() {
         // Fix-round-1 #6 (the POSIX mirror): a holder that reads the
         // request but never answers must produce Exchange::TimedOut — the
@@ -1124,7 +1209,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Windows named-pipe IO hang, see #277; un-ignore when fixed"]
     fn a_panicking_handler_answers_an_error_and_the_server_survives() {
         // Fix-round-1 #7: the pipe serves synchronously — a panicking
         // command used to unwind out of the serve loop (the POSIX side
