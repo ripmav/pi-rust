@@ -61,8 +61,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
     ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE,
-    INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, ERROR_TIMEOUT, GENERIC_READ,
+    GENERIC_WRITE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -221,7 +221,15 @@ impl ServerChannel {
                 if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
                     continue; // a client vanished mid-connect — keep waiting
                 }
-                return Err(io::Error::from_raw_os_error(err as i32));
+                if err != ERROR_PIPE_CONNECTED {
+                    return Err(io::Error::from_raw_os_error(err as i32));
+                }
+                // ERROR_PIPE_CONNECTED (535): a client reached the pipe before
+                // ConnectNamedPipe ran — the spawn-then-connect race in the
+                // tests, and any real client that arrives first. The instance
+                // IS connected; fall through and serve it. Treating this
+                // "already connected" report as fatal ended the whole serve
+                // loop — the #277 Windows hang.
             }
             if self.stop.load(Ordering::SeqCst) {
                 // The wake-up connection (stop()'s reconnect): never answered.
