@@ -1283,4 +1283,139 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// B2 experiment (temporary — removed once the verdict drives the rework):
+    /// verify the handle-pool assumption for concurrent named-pipe serving.
+    /// Two `CreateNamedPipeW` calls on ONE name (`nMaxInstances = 4`), each
+    /// instance accepting a simultaneous client — the shape libuv/p4 use and
+    /// the module docs name as the E7S2 target. The CI log carries the
+    /// verdict; a failed assumption panics loudly.
+    #[test]
+    fn b2_experiment_handle_pool() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let name = format!(r"\\.\pipe\pi-rust-b2-{:x}", std::process::id());
+        let wname = wide(&name);
+
+        // Instance 1 creates the name (the FIRST flag, as take_with does).
+        let h1 = unsafe {
+            CreateNamedPipeW(
+                wname.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                4, // nMaxInstances: the pool
+                65536,
+                65536,
+                250,
+                ptr::null(),
+            )
+        };
+        let h1_ok = h1 != INVALID_HANDLE_VALUE;
+
+        // Instance 2: the same name, no FIRST flag — does it create a second
+        // instance, or fail because the name is taken?
+        let h2 = unsafe {
+            CreateNamedPipeW(
+                wname.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                4,
+                65536,
+                65536,
+                250,
+                ptr::null(),
+            )
+        };
+        let h2_ok = h2 != INVALID_HANDLE_VALUE;
+        let h2_err = if h2_ok { 0 } else { unsafe { GetLastError() } };
+        eprintln!("[B2] instance1={h1_ok} instance2={h2_ok} instance2_err={h2_err}");
+
+        if !h1_ok || !h2_ok {
+            if h2_ok {
+                unsafe { CloseHandle(h2) };
+            }
+            if h1_ok {
+                unsafe { CloseHandle(h1) };
+            }
+            panic!("[B2] handle-pool assumption FAILED: two CreateNamedPipeW on one name gave instance1={h1_ok} instance2={h2_ok} (err {h2_err})");
+        }
+
+        // Both instances exist. Can each accept a simultaneous client?
+        // Win32 handles are process-wide integers — safe across threads —
+        // but the raw `*mut c_void` is not `Send`. Cross the boundary as an
+        // `isize`: a `Send` newtype around the field would not help, because
+        // Rust 2021 disjoint capture grabs the bare `*mut c_void` field the
+        // closure touches, not the wrapper it lives in.
+        let h1_int = h1 as isize;
+        let h2_int = h2 as isize;
+        let (tx, rx) = mpsc::channel::<(&'static str, bool)>();
+        let tx_accept1 = tx.clone();
+        thread::spawn(move || {
+            let ok = unsafe { ConnectNamedPipe(h1_int as *mut c_void, ptr::null_mut()) } != 0;
+            let _ = tx_accept1.send(("accept1", ok));
+        });
+        let tx_accept2 = tx.clone();
+        thread::spawn(move || {
+            let ok = unsafe { ConnectNamedPipe(h2_int as *mut c_void, ptr::null_mut()) } != 0;
+            let _ = tx_accept2.send(("accept2", ok));
+        });
+
+        // Let the accepts post before the clients arrive.
+        thread::sleep(Duration::from_millis(300));
+
+        // Two clients connect.
+        for _ in 0..2 {
+            let name = name.clone();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let w = wide(&name);
+                let h = unsafe {
+                    CreateFileW(
+                        w.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        ptr::null_mut(),
+                    )
+                };
+                let ok = h != INVALID_HANDLE_VALUE;
+                let _ = tx.send(("client", ok));
+                if ok {
+                    unsafe { CloseHandle(h) };
+                }
+            });
+        }
+        drop(tx);
+
+        // Collect with a deadline — no hang.
+        let mut accepts = 0u32;
+        let mut clients = 0u32;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && (accepts < 2 || clients < 2) {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok((label, true)) if label.starts_with("accept") => accepts += 1,
+                Ok(("client", true)) => clients += 1,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        eprintln!("[B2] simultaneous: accepts={accepts} clients={clients}");
+
+        let ok = accepts == 2 && clients == 2;
+        if ok {
+            unsafe {
+                CloseHandle(h2);
+                CloseHandle(h1);
+            }
+        }
+        assert!(
+            ok,
+            "[B2] simultaneous ConnectNamedPipe FAILED: accepts={accepts} clients={clients}"
+        );
+    }
 }
