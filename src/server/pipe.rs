@@ -562,8 +562,12 @@ impl ChannelClient {
     /// the deadline" error.
     pub fn request(&mut self, req: &crate::server::Request, timeout: Duration) -> Result<Response> {
         let deadline = Instant::now() + timeout;
-        write_line(self.pipe, req.to_line().as_bytes(), deadline)
-            .context("writing the request to the pipe")?;
+        write_line(
+            self.pipe,
+            format!("{}\n", req.to_line()).as_bytes(),
+            deadline,
+        )
+        .context("writing the request to the pipe")?;
         let line = self
             .read_line(deadline)
             .context("reading the answer on the pipe")?
@@ -816,7 +820,7 @@ pub fn exchange(path: &Path, req: &crate::server::Request, timeout: Duration) ->
         ));
     };
     // Write the request.
-    let write = write_line(pipe, req.to_line().as_bytes(), deadline);
+    let write = write_line(pipe, format!("{}\n", req.to_line()).as_bytes(), deadline);
     if let Err(e) = write {
         unsafe { CloseHandle(pipe) };
         // Fix-round-2 #2: deadline exhaustion is a LIVE-but-not-draining
@@ -1069,7 +1073,7 @@ mod tests {
             let req = crate::server::Request::new("slow", json!({}));
             write_line(
                 client.pipe,
-                req.to_line().as_bytes(),
+                format!("{}\n", req.to_line()).as_bytes(),
                 Instant::now() + Duration::from_secs(5),
             )
             .unwrap();
