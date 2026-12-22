@@ -1182,6 +1182,38 @@ mod agent_dir_tests {
     }
 
     #[test]
+    fn ensure_agent_dir_on_an_existing_file_is_an_error() {
+        // e7s3 / CI run 51160696599 (the Windows refusal bound): a FILE at
+        // the dir path used to slip through the AlreadyExists swallow —
+        // POSIX failed later at the socket bind (ENOTDIR), Windows served
+        // over the file (the pipe name is a path hash — nothing failed)
+        // and the supervisor never refused. The check names the failure
+        // HERE; the file is left untouched.
+        use super::ensure_agent_dir;
+        let p =
+            std::env::temp_dir().join(format!("pi-rust-agentdir-file-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&p, b"not a directory").unwrap();
+        let err = ensure_agent_dir(&p).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("not a directory"),
+            "the error says the path is not a directory: {msg}"
+        );
+        let shown = p.display().to_string();
+        assert!(
+            msg.contains(shown.as_str()),
+            "the error names the path: {msg}"
+        );
+        assert!(!p.is_dir(), "the file is still not a dir");
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            b"not a directory",
+            "the file is untouched"
+        );
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
     fn flag_beats_env_and_home() {
         let p = resolve_agent_dir(
             Some(Path::new("/x/agent")),
@@ -1236,7 +1268,22 @@ pub fn ensure_agent_dir(path: &std::path::Path) -> Result<()> {
                     .with_context(|| format!("setting 0700 on agent dir {}", path.display()))?;
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Review round 1 / e7s3 (CI run 51160696599): the path EXISTS —
+            // but is it a DIRECTORY? A FILE at the dir path used to slip
+            // through this swallow: POSIX failed later at the socket bind
+            // (ENOTDIR — the serve child exited 1, the supervisor refused),
+            // but Windows names its pipe by a HASH of the path
+            // (path-independent) — nothing failed, the child served over a
+            // file data dir, and the supervisor's start-check never refused
+            // (the e7s3 refusal test's bound expired). The check names the
+            // failure HERE, in the shared code (the agent-dir and the
+            // server data-dir callers); the normal already-a-dir case is
+            // unchanged.
+            if !path.is_dir() {
+                bail!("{} exists but is not a directory", path.display());
+            }
+        }
         Err(e) => {
             return Err(e).with_context(|| format!("creating agent dir {}", path.display()));
         }

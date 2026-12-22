@@ -60,7 +60,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -132,6 +132,16 @@ impl Default for LockPolicy {
     }
 }
 
+/// The serve-thread registry (review round 1, BUG 1): `(serving, handles)`
+/// — `serving` marks a [`ServerChannel::serve`] in progress (a concurrent
+/// [`release`](ServerChannel::release) waits for it instead of closing
+/// handles under its threads), `handles` are the accept threads'
+/// [`std::thread::JoinHandle`]s — drained exactly once (the `Mutex` makes
+/// the hand-off single) and joined by serve()'s end OR by release()
+/// BEFORE the handles close: a live accept thread must never see a closed
+/// (and possibly reused) handle value.
+type ServeRegistry = (bool, Vec<std::thread::JoinHandle<()>>);
+
 /// The held channel: the pool of listening pipe instances, the logical
 /// socket path (the name's hash input — API parity with POSIX), the wide
 /// pipe name (the stop wake-up reconnects through it) and the stop flag.
@@ -145,6 +155,33 @@ pub struct ServerChannel {
     path: PathBuf,
     wname: Vec<u16>,
     stop: Arc<AtomicBool>,
+    serve: Mutex<ServeRegistry>,
+    serve_done: Condvar,
+}
+
+/// Review round 1, BUG 1 (the serve side): marks a
+/// [`ServerChannel::serve`] in progress so a concurrent
+/// [`release`](ServerChannel::release) waits for the serve's threads
+/// instead of closing handles under them. The flag clears on EVERY exit
+/// path (return or unwind — Drop) and wakes a waiting release.
+struct ServingGuard<'a> {
+    serve: &'a Mutex<ServeRegistry>,
+    done: &'a Condvar,
+}
+
+impl<'a> ServingGuard<'a> {
+    fn new(serve: &'a Mutex<ServeRegistry>, done: &'a Condvar) -> Self {
+        serve.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
+        Self { serve, done }
+    }
+}
+
+impl Drop for ServingGuard<'_> {
+    fn drop(&mut self) {
+        let mut registry = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+        registry.0 = false;
+        self.done.notify_all();
+    }
 }
 
 impl ServerChannel {
@@ -191,6 +228,11 @@ impl ServerChannel {
                 )
             };
             if pipe == INVALID_HANDLE_VALUE {
+                // Capture the Win32 error NOW (review round 1, BUG 3): the
+                // close loop below runs Win32 calls (CancelIoEx/CloseHandle)
+                // that CLOBBER the thread's last-error — reading it after
+                // would report the wrong code.
+                let err = last_error();
                 // A partial pool would still hold the name — close what
                 // was created, then report.
                 for inst in &instances {
@@ -202,7 +244,7 @@ impl ServerChannel {
                     // same family — a generous mapping fails safe: a
                     // squatted name blocks the start, it never takes a
                     // wrong channel).
-                    return match last_error() {
+                    return match err {
                         ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY | ERROR_ALREADY_EXISTS => {
                             Ok(Take::Held)
                         }
@@ -211,10 +253,7 @@ impl ServerChannel {
                         ),
                     };
                 }
-                bail!(
-                    "creating pool instance {i} of the pipe {name} failed (Win32 error {})",
-                    last_error()
-                );
+                bail!("creating pool instance {i} of the pipe {name} failed (Win32 error {err})");
             }
             instances.push(AtomicPtr::new(pipe));
         }
@@ -223,6 +262,8 @@ impl ServerChannel {
             path,
             wname,
             stop: Arc::new(AtomicBool::new(false)),
+            serve: Mutex::new((false, Vec::new())),
+            serve_done: Condvar::new(),
         }))
     }
 
@@ -266,6 +307,11 @@ impl ServerChannel {
             .iter()
             .map(|inst| inst.load(Ordering::SeqCst) as isize)
             .collect();
+        // Review round 1, BUG 1: register the serve as in-progress BEFORE
+        // spawning — a concurrent release() waits for the flag instead of
+        // closing handles under these threads. The guard clears it on
+        // every exit path (return or unwind).
+        let _serving = ServingGuard::new(&self.serve, &self.serve_done);
         let mut threads = Vec::with_capacity(handles.len());
         for handle in handles {
             let handler = Arc::clone(&handler);
@@ -274,10 +320,31 @@ impl ServerChannel {
                 accept_loop(handle as *mut c_void, &handler, &stop)
             }));
         }
-        for thread in threads {
+        // Hand the JoinHandles to the channel (review round 1, BUG 1): a
+        // concurrent release() may drain and join them instead — it waits
+        // for `serving`, so this serve's own join below normally finds
+        // them; the empty drain is the tolerated race.
+        self.serve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .extend(threads);
+        // Join: drain under the mutex, join OUTSIDE it (the accept threads
+        // never touch the mutex — no deadlock). Every handle is joined
+        // exactly once; a panicked accept thread fails the serve, but the
+        // rest are still joined — no thread outlives release().
+        let mine: Vec<std::thread::JoinHandle<()>> = {
+            let mut registry = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut registry.1)
+        };
+        let mut panicked = false;
+        for thread in mine {
             if thread.join().is_err() {
-                return Err(io::Error::other("a server channel accept thread panicked"));
+                panicked = true;
             }
+        }
+        if panicked {
+            return Err(io::Error::other("a server channel accept thread panicked"));
         }
         Ok(())
     }
@@ -290,6 +357,12 @@ impl ServerChannel {
     /// busy retry to catch IO posted between the loop's calls). Each wake
     /// connects one instance; the loop is bounded by the pool size and the
     /// 2 s deadline. The wake's errors mean no instance is waiting — fine.
+    /// A FINAL cancel sweeps the residual (review round 1, BUG 2): a
+    /// connection whose handler ran past the wake window may post a
+    /// blocking read after the first cancels — serve_connection's pre-read
+    /// stop re-check catches the flag, and this sweep catches a post
+    /// racing that re-check. Full airtightness remains the overlapped-
+    /// IO/IOCP upgrade path.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.cancel_pending_io();
@@ -320,8 +393,14 @@ impl ServerChannel {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            return; // nothing waiting (or the instances are mid-serve — the cancel/stop re-check ends them)
+            break; // nothing waiting (or the instances are mid-serve — the cancel/stop re-check ends them)
         }
+        // The final sweep (review round 1, BUG 2): cancel whatever is
+        // pending NOW — a blocking read posted after the loop's cancels
+        // (a handler that ran past the wake window, racing
+        // serve_connection's pre-read stop re-check) is caught here
+        // instead of hanging the accept thread past stop().
+        self.cancel_pending_io();
     }
 
     /// `CancelIoEx` on every live pool instance (the stop/release path — a
@@ -341,7 +420,44 @@ impl ServerChannel {
     /// out exactly once, so a second [`release`] — or the [`Drop`] — never
     /// runs a second `CloseHandle` on a value another live handle may have
     /// reused.
+    ///
+    /// Review round 1, BUG 1: release also STOPS and JOINS the serve
+    /// threads before closing — a live accept thread must never see a
+    /// closed (and possibly reused) handle value (the handle-reuse
+    /// use-after-free: a `WriteFile` on a reused value writes into an
+    /// unrelated object). It stops (the full stop shape — flag + cancels
+    /// + wakes), waits for any [`serve`](Self::serve) in progress (whose
+    /// threads exit on the stop; the `serving` flag makes the wait safe
+    /// even before serve stores its handles), drains + joins any handles
+    /// left, then swap-and-closes. **A never-returning handler would wedge
+    /// release** — the same exposure serve()'s own join already has (the
+    /// synchronous scaffolding's documented bound).
     pub fn release(&self) {
+        self.stop();
+        // Wait for any serve() in progress to finish joining (its threads
+        // exit on the stop above), then drain + join anything it left (a
+        // serve that ended abnormally). Drain under the mutex, join
+        // outside it — the accept threads never take the mutex (no
+        // deadlock). The no-serve-yet path finds nothing (idempotent).
+        {
+            let mut registry = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+            while registry.0 {
+                registry = self
+                    .serve_done
+                    .wait(registry)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> = self
+            .serve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .drain(..)
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
         for inst in &self.instances {
             close_instance(inst);
         }
@@ -459,6 +575,16 @@ fn serve_connection(
             };
             write_or_end(pipe, &response, stop)?;
         }
+        // Review round 1, BUG 2: re-check stop immediately BEFORE posting
+        // the blocking read — the loop-top check ran BEFORE the handlers;
+        // a handler running past stop()'s 2 s wake window would otherwise
+        // post a ReadFile no cancel ever touches (the #277 hang class, one
+        // layer down). A flag landing between THIS check and the post is
+        // caught by stop()'s final cancel (the live client keeps the
+        // instance BUSY, so the retry cancels reach it too).
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let mut got = 0u32;
         let ok = unsafe {
             ReadFile(
@@ -516,9 +642,12 @@ fn serve_connection(
 }
 
 /// Writes one response line; a client-gone error (fix-round-1 #1) or a
-/// stop is a normal connection end; a client that stopped draining (the
-/// slice write time-out) ends the connection — the POSIX side breaks on a
-/// write failure the same way (fix-round-1 #6).
+/// stop is a normal connection end; a write time-out ends the connection —
+/// the POSIX side breaks on a write failure the same way (fix-round-1 #6).
+/// (Review round 1, observation 1: the #277 finding proved the 250 ms slice
+/// time-out does NOT wake blocked READS on windows-latest; writes were
+/// never verified — on Windows the time-out branch is a best-effort
+/// fallback, the stop path carries the deadline.)
 fn write_or_end(pipe: PipeHandle, response: &Response, stop: &AtomicBool) -> io::Result<()> {
     match write_all(pipe, format!("{}\n", response.to_line()).as_bytes()) {
         Ok(()) => Ok(()),
@@ -1057,6 +1186,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Review round 1, BUG 4: a scope test whose client assert FAILS used
+    /// to deadlock to the CI cancel — stop is happy-path-only, and a
+    /// panicking assert leaves the serve thread joined-forever (the accept
+    /// threads block in ConnectNamedPipe with no stop). The guard's Drop
+    /// calls stop() during panic propagation; stop is idempotent, so the
+    /// happy path's explicit stop is unchanged.
+    struct StopGuard<'a>(&'a ServerChannel);
+
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "pi-e7s1w-{}-{}",
@@ -1112,6 +1255,7 @@ mod tests {
         let path = channel.path().to_path_buf();
         std::thread::scope(|s| {
             s.spawn(|| channel.serve(ping_handler).expect("serve"));
+            let _guard = StopGuard(&channel);
             let mut client = ChannelClient::connect(&path).unwrap();
             let r = client
                 .request(
@@ -1185,6 +1329,7 @@ mod tests {
                     })
                     .expect("serve")
             });
+            let _guard = StopGuard(&channel);
             // Client 1: ask `slow`, then close WITHOUT reading the answer.
             let client = ChannelClient::connect(&path).unwrap();
             let req = crate::server::Request::new("slow", json!({}));
@@ -1265,6 +1410,7 @@ mod tests {
         let path = channel.path().to_path_buf();
         std::thread::scope(|s| {
             s.spawn(|| channel.serve(ping_handler).expect("serve"));
+            let _guard = StopGuard(&channel);
             let mut client = ChannelClient::connect(&path).unwrap();
             let payload = vec![b'x'; MAX_LINE_BYTES + 4096];
             // The server closes the connection once the cap is passed —
@@ -1322,6 +1468,7 @@ mod tests {
                     })
                     .expect("serve")
             });
+            let _guard = StopGuard(&channel);
             let rep = exchange(
                 &path,
                 &crate::server::Request::new("hold", json!({})),
@@ -1360,6 +1507,7 @@ mod tests {
                     })
                     .expect("serve")
             });
+            let _guard = StopGuard(&channel);
             let mut client = ChannelClient::connect(&path).unwrap();
             let r = client
                 .request(
@@ -1398,6 +1546,53 @@ mod tests {
             Exchange::NobodyHeld => {}
             other => panic!("expected NobodyHeld, got {other:?}"),
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn release_while_serving_joins_the_threads_before_closing() {
+        // Review round 1, BUG 1 (HIGH): release()/Drop closed handles live
+        // accept threads may still use — the handle value the OS hands to
+        // another object (the idempotency test's 16-file churn proves the
+        // reuse is near-certain), so an in-flight WriteFile could write
+        // into an unrelated file/pipe. The fix: release() stops, JOINS the
+        // serve threads, and only then closes. This test runs release()
+        // WHILE serve is active: the server answered until the release's
+        // stop landed, the release completed cleanly (the threads joined —
+        // no panic, no corruption), serve() found its handles already
+        // taken (the tolerated empty drain) and returned — and after serve
+        // returned the name is free (a fresh take succeeds).
+        let dir = temp_dir("release-joins");
+        let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
+            panic!("take");
+        };
+        let path = channel.path().to_path_buf();
+        std::thread::scope(|s| {
+            s.spawn(|| channel.serve(ping_handler).expect("serve"));
+            let _guard = StopGuard(&channel);
+            // The server answers while serve is active.
+            match exchange(
+                &path,
+                &crate::server::Request::new("ping", json!({})),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            {
+                Exchange::Answered(r) => assert!(r.success, "the server answers: {r:?}"),
+                other => panic!("expected an answer, got {other:?}"),
+            }
+            // release() WHILE serve is active: stop → join the accept
+            // threads (they exit on the stop) → close. Pre-fix this closed
+            // under live threads. It completes here without panicking; the
+            // serve thread returns right after (its join found the handles
+            // already taken) and the scope ends.
+            channel.release();
+        });
+        // After serve returned, the name is free: a fresh take succeeds.
+        assert!(matches!(ServerChannel::take(&dir).unwrap(), Take::Taken(_)));
+        // Double release + Drop after the fact — idempotent no-ops.
+        channel.release();
+        drop(channel);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
