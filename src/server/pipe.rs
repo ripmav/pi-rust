@@ -24,17 +24,22 @@
 //! recorded here and in the implementer report. Until then a squatted
 //! name is reported as [`Take::Held`] (p4 reports the same).
 //!
-//! **Serving:** one pipe instance, connections served **one at a time**
-//! (libuv/p4 serve concurrently with overlapped IO + a handle pool — the
-//! synchronous single-handle shape is the scaffolding's; raising it is an
-//! E7S2 concern, recorded here). [`ServerChannel::stop`] sets the stop
-//! flag, cancels the pending IO (`CancelIoEx`, re-issued across the wake
-//! retries) and wakes a waiting accept with a client connect; the
-//! instance's 250 ms slice time-out ALSO wakes a blocked read/write with
-//! `ERROR_TIMEOUT`, so the serve loop notices the flag within one slice
-//! even when the cancel lands between IO calls (fix-round-1 #2). An
-//! in-flight connection ends with its IO cancel or the slice's stop
-//! re-check.
+//! **Serving:** a **handle pool** — [`PIPE_POOL_INSTANCES`] pipe instances
+//! on one name (the libuv/p4 shape; the B2 experiment verified it on
+//! windows-latest): one accept thread per instance, each waiting for a
+//! client (blocking [`ConnectNamedPipe`]) and serving it inline — up to
+//! [`PIPE_POOL_INSTANCES`] clients concurrently; a client past the pool
+//! waits `ERROR_PIPE_BUSY` (its connect/exchange retry covers the wait).
+//! POSIX is unbounded (a thread per connection); the bound is the
+//! synchronous scaffolding's — the unbounded shape is overlapped IO +
+//! IOCP, the documented upgrade path. [`ServerChannel::stop`] sets the
+//! stop flag, cancels the pending IO on every instance (`CancelIoEx`,
+//! re-issued across the wake retries) and wakes waiting accepts with
+//! client connects (bounded by the pool size + the 2 s deadline). The
+//! 250 ms slice time-out stays as a harmless fallback — the #277 finding:
+//! a blocked read does NOT wake on it, so the stop path, not the slice,
+//! carries the deadline. An in-flight connection ends with its IO cancel
+//! or the stop re-check.
 //!
 //! **Bounded lines:** a request line longer than
 //! [`MAX_LINE_BYTES`](crate::server::MAX_LINE_BYTES) (1 MiB) is answered
@@ -80,6 +85,16 @@ use crate::server::{ensure_data_dir, socket_path, MAX_LINE_BYTES};
 
 type PipeHandle = windows_sys::Win32::Foundation::HANDLE;
 
+/// The instance pool size (`nMaxInstances`): up to this many clients are
+/// served concurrently (one pipe instance each); a client past the pool
+/// waits `ERROR_PIPE_BUSY` (the connect/exchange retries cover it). POSIX
+/// has no such bound (a thread per connection); the bound is the
+/// synchronous scaffolding's — raising it to unbounded needs overlapped IO
+/// + IOCP (libuv's shape), the documented upgrade path. The B2 experiment
+/// verified the pool mechanics on windows-latest (2 simultaneous clients
+/// on 2 instances of one name).
+const PIPE_POOL_INSTANCES: usize = 8;
+
 /// The outcome of taking the channel: [`Take::Taken`] (this process holds
 /// it) or [`Take::Held`] (another process holds the pipe's name — p4:
 /// "any process holds the pipe's name"; the key proof that would tell
@@ -117,15 +132,16 @@ impl Default for LockPolicy {
     }
 }
 
-/// The held channel: the listening pipe instance, the logical socket path
-/// (the name's hash input — API parity with POSIX), the wide pipe name
-/// (the stop wake-up reconnects through it) and the stop flag. The handle
-/// is an [`AtomicPtr`] so the channel is `Sync` (the serve loop runs on
-/// another thread) and [`ServerChannel::release`] can take it exactly
-/// once (fix-round-1 #3 — a double `CloseHandle` on a reused value).
+/// The held channel: the pool of listening pipe instances, the logical
+/// socket path (the name's hash input — API parity with POSIX), the wide
+/// pipe name (the stop wake-up reconnects through it) and the stop flag.
+/// The handles are [`AtomicPtr`]s so the channel is `Sync` (the serve
+/// threads run on other threads) and [`ServerChannel::release`] can take
+/// each exactly once (fix-round-1 #3 — a double `CloseHandle` on a reused
+/// value).
 #[derive(Debug)]
 pub struct ServerChannel {
-    pipe: AtomicPtr<c_void>,
+    instances: Vec<AtomicPtr<c_void>>,
     path: PathBuf,
     wname: Vec<u16>,
     stop: Arc<AtomicBool>,
@@ -147,41 +163,67 @@ impl ServerChannel {
         let wname = wide(&name);
         // libuv's `uv_pipe_bind`: the FIRST instance with
         // FILE_FLAG_FIRST_PIPE_INSTANCE — a taken name fails
-        // ERROR_ACCESS_DENIED (→ Held). Byte mode + wait (the NDJSON
-        // framing is manual, as on POSIX); libuv's buffer sizes; a 250 ms
-        // slice time-out so a blocked read/write wakes ERROR_TIMEOUT and
-        // the serve loop re-checks stop (fix-round-1 #2/#6 — the cancel
-        // alone cannot catch IO posted between the loop's calls).
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                wname.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1, // one instance: connections are served one at a time
-                65536,
-                65536,
-                250,
-                ptr::null(),
-            )
-        };
-        if pipe != INVALID_HANDLE_VALUE {
-            return Ok(Take::Taken(ServerChannel {
-                pipe: AtomicPtr::new(pipe),
-                path,
-                wname,
-                stop: Arc::new(AtomicBool::new(false)),
-            }));
-        }
-        // The name-taken signal (libuv maps ACCESS_DENIED → EADDRINUSE =
-        // "held"; BUSY/ALREADY_EXISTS are the same family — a generous
-        // mapping fails safe: a squatted name blocks the start, it never
-        // takes a wrong channel).
-        match last_error() {
-            ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY | ERROR_ALREADY_EXISTS => Ok(Take::Held),
-            err => {
-                bail!("creating the first instance of the pipe {name} failed (Win32 error {err})")
+        // ERROR_ACCESS_DENIED (→ Held); the pool's remaining instances are
+        // plain CreateNamedPipeW calls on the same name (the B2 experiment
+        // verified the shape on windows-latest). Byte mode + wait (the NDJSON
+        // framing is manual, as on POSIX); libuv's buffer sizes; the 250 ms
+        // slice time-out stays as a harmless fallback (the #277 finding: a
+        // blocked read does NOT wake on it — the stop path carries the
+        // deadline).
+        let mut instances: Vec<AtomicPtr<c_void>> = Vec::with_capacity(PIPE_POOL_INSTANCES);
+        for i in 0..PIPE_POOL_INSTANCES {
+            let flags = PIPE_ACCESS_DUPLEX
+                | if i == 0 {
+                    FILE_FLAG_FIRST_PIPE_INSTANCE
+                } else {
+                    0
+                };
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    wname.as_ptr(),
+                    flags,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_POOL_INSTANCES as u32, // the pool
+                    65536,
+                    65536,
+                    250,
+                    ptr::null(),
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                // A partial pool would still hold the name — close what
+                // was created, then report.
+                for inst in &instances {
+                    close_instance(inst);
+                }
+                if i == 0 {
+                    // The name-taken signal (libuv maps ACCESS_DENIED →
+                    // EADDRINUSE = "held"; BUSY/ALREADY_EXISTS are the
+                    // same family — a generous mapping fails safe: a
+                    // squatted name blocks the start, it never takes a
+                    // wrong channel).
+                    return match last_error() {
+                        ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY | ERROR_ALREADY_EXISTS => {
+                            Ok(Take::Held)
+                        }
+                        err => bail!(
+                            "creating the first instance of the pipe {name} failed (Win32 error {err})"
+                        ),
+                    };
+                }
+                bail!(
+                    "creating pool instance {i} of the pipe {name} failed (Win32 error {})",
+                    last_error()
+                );
             }
+            instances.push(AtomicPtr::new(pipe));
         }
+        Ok(Take::Taken(ServerChannel {
+            instances,
+            path,
+            wname,
+            stop: Arc::new(AtomicBool::new(false)),
+        }))
     }
 
     /// The channel's logical socket path (`<data-dir>/server.sock` — the
@@ -201,69 +243,59 @@ impl ServerChannel {
         )
     }
 
-    /// The serve loop: waits for a client ([`ConnectNamedPipe`], blocking),
-    /// serves the connection to completion (one at a time — the module
-    /// docs' limitation), waits again; ends on [`ServerChannel::stop`].
+    /// The serve loop: one accept thread per pool instance — each waits
+    /// for a client ([`ConnectNamedPipe`], blocking), serves the connection
+    /// inline (one at a time per instance — up to [`PIPE_POOL_INSTANCES`]
+    /// concurrent clients), waits again; ends on [`ServerChannel::stop`].
+    /// A thread's fatal accept error is logged and ends THAT instance's
+    /// loop — the pool keeps serving on the rest (fix-round-1 #1's shape
+    /// raised from the connection to the instance).
     pub fn serve<F>(&self, handler: F) -> io::Result<()>
     where
         F: Fn(crate::server::Request) -> Response + Send + Sync + 'static,
     {
         let handler: Arc<dyn Fn(crate::server::Request) -> Response + Send + Sync> =
             Arc::new(handler);
-        while !self.stop.load(Ordering::SeqCst) {
-            let pipe = self.pipe.load(Ordering::SeqCst);
-            let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
-            if ok == 0 {
-                let err = last_error();
-                if err == ERROR_OPERATION_ABORTED && self.stop.load(Ordering::SeqCst) {
-                    break; // stopped while waiting (the cancel landed)
-                }
-                if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                    continue; // a client vanished mid-connect — keep waiting
-                }
-                if err != ERROR_PIPE_CONNECTED {
-                    return Err(io::Error::from_raw_os_error(err as i32));
-                }
-                // ERROR_PIPE_CONNECTED (535): a client reached the pipe before
-                // ConnectNamedPipe ran — the spawn-then-connect race in the
-                // tests, and any real client that arrives first. The instance
-                // IS connected; fall through and serve it. Treating this
-                // "already connected" report as fatal ended the whole serve
-                // loop — the #277 Windows hang.
-            }
-            if self.stop.load(Ordering::SeqCst) {
-                // The wake-up connection (stop()'s reconnect): never answered.
-                unsafe { DisconnectNamedPipe(pipe) };
-                break;
-            }
-            let served = serve_connection(pipe, &handler, &self.stop);
-            unsafe { DisconnectNamedPipe(pipe) };
-            if let Err(e) = served {
-                // One connection's failure must not end the whole serve loop
-                // (fix-round-1 #1): log it and keep serving.
-                crate::corelog::line(&format!(
-                    "[core] server channel: connection ended with an error: {e}"
-                ));
+        // Win32 handles are process-wide integers — safe across threads —
+        // but the raw `*mut c_void` is not `Send`. Cross the boundary as an
+        // `isize` (the B2 experiment's shape): a `Send` newtype around the
+        // field would not help, because Rust 2021 disjoint capture grabs
+        // the bare field the closure touches, not the wrapper it lives in.
+        let handles: Vec<isize> = self
+            .instances
+            .iter()
+            .map(|inst| inst.load(Ordering::SeqCst) as isize)
+            .collect();
+        let mut threads = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let handler = Arc::clone(&handler);
+            let stop = Arc::clone(&self.stop);
+            threads.push(std::thread::spawn(move || {
+                accept_loop(handle as *mut c_void, &handler, &stop)
+            }));
+        }
+        for thread in threads {
+            if thread.join().is_err() {
+                return Err(io::Error::other("a server channel accept thread panicked"));
             }
         }
         Ok(())
     }
 
     /// Ends [`ServerChannel::serve`] (idempotent): sets the stop flag,
-    /// cancels the pending IO ([`CancelIoEx`] — the blocked accept OR the
-    /// in-flight connection's read/write), then wakes a `ConnectNamedPipe`
-    /// posted *after* the cancel with a client connect (the race the cancel
-    /// alone cannot close — the cancel is re-issued on every busy retry to
-    /// catch IO posted between the loop's calls; and the instance's 250 ms
-    /// slice time-out wakes any blocked IO within one slice, so the loop
-    /// notices the flag even when neither lands first — fix-round-1 #2).
-    /// The wake's errors mean no instance is waiting — fine.
+    /// cancels the pending IO on EVERY pool instance ([`CancelIoEx`] — a
+    /// blocked accept OR an in-flight connection's read/write), then wakes
+    /// accepts waiting in `ConnectNamedPipe` with client connects (the race
+    /// the cancel alone cannot close — the cancel is re-issued on every
+    /// busy retry to catch IO posted between the loop's calls). Each wake
+    /// connects one instance; the loop is bounded by the pool size and the
+    /// 2 s deadline. The wake's errors mean no instance is waiting — fine.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        let pipe = self.pipe.load(Ordering::SeqCst);
-        unsafe { CancelIoEx(pipe, ptr::null()) };
+        self.cancel_pending_io();
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
+        let mut woken = 0usize;
+        while woken < PIPE_POOL_INSTANCES {
             let h = unsafe {
                 CreateFileW(
                     self.wname.as_ptr(),
@@ -277,32 +309,41 @@ impl ServerChannel {
             };
             if h != INVALID_HANDLE_VALUE {
                 unsafe { CloseHandle(h) };
-                return;
+                woken += 1;
+                continue;
             }
             let err = last_error();
             if err == ERROR_PIPE_BUSY && Instant::now() < deadline {
                 // Re-issue the cancel each round: IO posted AFTER the first
                 // cancel is caught here (fix-round-1 #2).
-                unsafe { CancelIoEx(pipe, ptr::null()) };
+                self.cancel_pending_io();
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            return; // nothing waiting (or the instance is mid-serve — the cancel/slice ends it)
+            return; // nothing waiting (or the instances are mid-serve — the cancel/stop re-check ends them)
         }
     }
 
-    /// Frees the pipe's name with the handle (the kernel does the rest —
+    /// `CancelIoEx` on every live pool instance (the stop/release path — a
+    /// blocked accept or an in-flight connection's IO).
+    fn cancel_pending_io(&self) {
+        for inst in &self.instances {
+            let h = inst.load(Ordering::SeqCst);
+            if h != INVALID_HANDLE_VALUE {
+                unsafe { CancelIoEx(h, ptr::null()) };
+            }
+        }
+    }
+
+    /// Frees the pipe's name with the handles (the kernel does the rest —
     /// there is no file to unlink, p4). **Genuinely idempotent** (the
-    /// POSIX side's dev+ino guard, fix-round-1 #3): the handle is swapped
+    /// POSIX side's dev+ino guard, fix-round-1 #3): every handle is swapped
     /// out exactly once, so a second [`release`] — or the [`Drop`] — never
     /// runs a second `CloseHandle` on a value another live handle may have
     /// reused.
     pub fn release(&self) {
-        let h = self.pipe.swap(INVALID_HANDLE_VALUE, Ordering::SeqCst);
-        if h != INVALID_HANDLE_VALUE {
-            // Cancelling first keeps a blocked IO off the closing handle.
-            unsafe { CancelIoEx(h, ptr::null()) };
-            unsafe { CloseHandle(h) };
+        for inst in &self.instances {
+            close_instance(inst);
         }
     }
 }
@@ -310,6 +351,56 @@ impl ServerChannel {
 impl Drop for ServerChannel {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// One instance's accept loop: wait for a client (blocking
+/// [`ConnectNamedPipe`]), serve the connection inline, wait again; ends on
+/// [`ServerChannel::stop`] or a fatal accept error (logged — the pool's
+/// other instances keep serving).
+fn accept_loop(
+    pipe: PipeHandle,
+    handler: &Arc<dyn Fn(crate::server::Request) -> Response + Send + Sync>,
+    stop: &AtomicBool,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
+        if ok == 0 {
+            let err = last_error();
+            if err == ERROR_OPERATION_ABORTED && stop.load(Ordering::SeqCst) {
+                break; // stopped while waiting (the cancel landed)
+            }
+            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+                continue; // a client vanished mid-connect — keep waiting
+            }
+            if err != ERROR_PIPE_CONNECTED {
+                crate::corelog::line(&format!(
+                    "[core] server channel: an instance's accept loop ended with an error: {} (Win32 error {err})",
+                    io::Error::from_raw_os_error(err as i32)
+                ));
+                return;
+            }
+            // ERROR_PIPE_CONNECTED (535): a client reached the pipe before
+            // ConnectNamedPipe ran — the spawn-then-connect race in the
+            // tests, and any real client that arrives first. The instance
+            // IS connected; fall through and serve it. Treating this
+            // "already connected" report as fatal ended the whole serve
+            // loop — the #277 Windows hang.
+        }
+        if stop.load(Ordering::SeqCst) {
+            // The wake-up connection (stop()'s reconnect): never answered.
+            unsafe { DisconnectNamedPipe(pipe) };
+            break;
+        }
+        let served = serve_connection(pipe, handler, stop);
+        unsafe { DisconnectNamedPipe(pipe) };
+        if let Err(e) = served {
+            // One connection's failure must not end the instance's loop
+            // (fix-round-1 #1): log it and keep serving.
+            crate::corelog::line(&format!(
+                "[core] server channel: connection ended with an error: {e}"
+            ));
+        }
     }
 }
 
@@ -585,9 +676,11 @@ impl ChannelClient {
     }
 
     /// Graceful disconnect: closes the handle (the server's pending read
-    /// fails `ERROR_BROKEN_PIPE` and the connection ends).
-    pub fn disconnect(self) {
+    /// fails `ERROR_BROKEN_PIPE` and the connection ends). The handle is
+    /// swapped out, so [`Drop`] never closes it a second time.
+    pub fn disconnect(mut self) {
         unsafe { CloseHandle(self.pipe) };
+        self.pipe = INVALID_HANDLE_VALUE;
     }
 
     /// Reads one NDJSON line within `deadline`; `Ok(None)` = EOF before
@@ -669,6 +762,20 @@ impl ChannelClient {
         };
         unsafe { CloseHandle(event) };
         outcome
+    }
+}
+
+/// A dropped client closes its handle (the swap in
+/// [`ChannelClient::disconnect`] keeps the close single): a client dropped
+/// WITHOUT disconnecting would otherwise keep its connection open until the
+/// process exits — on the pool that wedges its instance slot (the #277
+/// hang's amplifier: a panicked test client leaked its handle and the
+/// server's read never woke).
+impl Drop for ChannelClient {
+    fn drop(&mut self) {
+        if self.pipe != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(self.pipe) };
+        }
     }
 }
 
@@ -930,6 +1037,17 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Cancels and closes one instance handle exactly once (the swap makes a
+/// second run a no-op — fix-round-1 #3). Cancelling first keeps a blocked
+/// IO off the closing handle.
+fn close_instance(inst: &AtomicPtr<c_void>) {
+    let h = inst.swap(INVALID_HANDLE_VALUE, Ordering::SeqCst);
+    if h != INVALID_HANDLE_VALUE {
+        unsafe { CancelIoEx(h, ptr::null()) };
+        unsafe { CloseHandle(h) };
+    }
+}
+
 fn last_error() -> u32 {
     unsafe { GetLastError() }
 }
@@ -1042,7 +1160,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "temporary for #277 diagnosis - the lib run must complete so the four failing serve-tests print their panics; drop once the server slice-time-out fix lands"]
     fn a_client_closing_mid_answer_does_not_kill_the_server() {
         // Fix-round-1 #1 (HIGH): a client that closes mid-answer
         // (fire-and-forget, or its deadline expired) made `WriteFile` fail
@@ -1282,140 +1399,5 @@ mod tests {
             other => panic!("expected NobodyHeld, got {other:?}"),
         }
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// B2 experiment (temporary — removed once the verdict drives the rework):
-    /// verify the handle-pool assumption for concurrent named-pipe serving.
-    /// Two `CreateNamedPipeW` calls on ONE name (`nMaxInstances = 4`), each
-    /// instance accepting a simultaneous client — the shape libuv/p4 use and
-    /// the module docs name as the E7S2 target. The CI log carries the
-    /// verdict; a failed assumption panics loudly.
-    #[test]
-    fn b2_experiment_handle_pool() {
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let name = format!(r"\\.\pipe\pi-rust-b2-{:x}", std::process::id());
-        let wname = wide(&name);
-
-        // Instance 1 creates the name (the FIRST flag, as take_with does).
-        let h1 = unsafe {
-            CreateNamedPipeW(
-                wname.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                4, // nMaxInstances: the pool
-                65536,
-                65536,
-                250,
-                ptr::null(),
-            )
-        };
-        let h1_ok = h1 != INVALID_HANDLE_VALUE;
-
-        // Instance 2: the same name, no FIRST flag — does it create a second
-        // instance, or fail because the name is taken?
-        let h2 = unsafe {
-            CreateNamedPipeW(
-                wname.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                4,
-                65536,
-                65536,
-                250,
-                ptr::null(),
-            )
-        };
-        let h2_ok = h2 != INVALID_HANDLE_VALUE;
-        let h2_err = if h2_ok { 0 } else { unsafe { GetLastError() } };
-        eprintln!("[B2] instance1={h1_ok} instance2={h2_ok} instance2_err={h2_err}");
-
-        if !h1_ok || !h2_ok {
-            if h2_ok {
-                unsafe { CloseHandle(h2) };
-            }
-            if h1_ok {
-                unsafe { CloseHandle(h1) };
-            }
-            panic!("[B2] handle-pool assumption FAILED: two CreateNamedPipeW on one name gave instance1={h1_ok} instance2={h2_ok} (err {h2_err})");
-        }
-
-        // Both instances exist. Can each accept a simultaneous client?
-        // Win32 handles are process-wide integers — safe across threads —
-        // but the raw `*mut c_void` is not `Send`. Cross the boundary as an
-        // `isize`: a `Send` newtype around the field would not help, because
-        // Rust 2021 disjoint capture grabs the bare `*mut c_void` field the
-        // closure touches, not the wrapper it lives in.
-        let h1_int = h1 as isize;
-        let h2_int = h2 as isize;
-        let (tx, rx) = mpsc::channel::<(&'static str, bool)>();
-        let tx_accept1 = tx.clone();
-        thread::spawn(move || {
-            let ok = unsafe { ConnectNamedPipe(h1_int as *mut c_void, ptr::null_mut()) } != 0;
-            let _ = tx_accept1.send(("accept1", ok));
-        });
-        let tx_accept2 = tx.clone();
-        thread::spawn(move || {
-            let ok = unsafe { ConnectNamedPipe(h2_int as *mut c_void, ptr::null_mut()) } != 0;
-            let _ = tx_accept2.send(("accept2", ok));
-        });
-
-        // Let the accepts post before the clients arrive.
-        thread::sleep(Duration::from_millis(300));
-
-        // Two clients connect.
-        for _ in 0..2 {
-            let name = name.clone();
-            let tx = tx.clone();
-            thread::spawn(move || {
-                let w = wide(&name);
-                let h = unsafe {
-                    CreateFileW(
-                        w.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
-                        0,
-                        ptr::null(),
-                        OPEN_EXISTING,
-                        0,
-                        ptr::null_mut(),
-                    )
-                };
-                let ok = h != INVALID_HANDLE_VALUE;
-                let _ = tx.send(("client", ok));
-                if ok {
-                    unsafe { CloseHandle(h) };
-                }
-            });
-        }
-        drop(tx);
-
-        // Collect with a deadline — no hang.
-        let mut accepts = 0u32;
-        let mut clients = 0u32;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && (accepts < 2 || clients < 2) {
-            match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok((label, true)) if label.starts_with("accept") => accepts += 1,
-                Ok(("client", true)) => clients += 1,
-                Ok(_) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        eprintln!("[B2] simultaneous: accepts={accepts} clients={clients}");
-
-        let ok = accepts == 2 && clients == 2;
-        if ok {
-            unsafe {
-                CloseHandle(h2);
-                CloseHandle(h1);
-            }
-        }
-        assert!(
-            ok,
-            "[B2] simultaneous ConnectNamedPipe FAILED: accepts={accepts} clients={clients}"
-        );
     }
 }
