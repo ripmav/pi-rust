@@ -291,6 +291,9 @@ impl ServerChannel {
     /// A thread's fatal accept error is logged and ends THAT instance's
     /// loop — the pool keeps serving on the rest (fix-round-1 #1's shape
     /// raised from the connection to the instance).
+    /// serve() must not be called concurrently — the registry is
+    /// single-serve-shaped (a concurrent second serve's handles could be
+    /// drained by the first's join; handle-safe, undefined semantics).
     pub fn serve<F>(&self, handler: F) -> io::Result<()>
     where
         F: Fn(crate::server::Request) -> Response + Send + Sync + 'static,
@@ -1549,20 +1552,34 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn release_while_serving_joins_the_threads_before_closing() {
+    /// Review round 2 (the discrimination gap): every assertion below ALSO
+    /// passed on the PRE-fix code — pre-fix release closed the handles
+    /// under the live accept threads, and close_instance's CancelIoEx woke
+    /// them with ERROR_OPERATION_ABORTED while stop was UNSET → each of the
+    /// 8 instances took the fatal-log branch ("an instance's accept loop
+    /// ended with an error") and exited cleanly. The corelog capture (the
+    /// coreext/bridge sink-swap pattern — SINK_LOCK serializes it) asserts
+    /// ZERO such lines: pre-fix guarantees ~8, post-fix none (the threads
+    /// exit via the ABORTED-with-stop-set clean break).
+    #[tokio::test]
+    async fn release_while_serving_joins_the_threads_before_closing() {
         // Review round 1, BUG 1 (HIGH): release()/Drop closed handles live
         // accept threads may still use — the handle value the OS hands to
         // another object (the idempotency test's 16-file churn proves the
         // reuse is near-certain), so an in-flight WriteFile could write
-        // into an unrelated file/pipe. The fix: release() stops, JOINS the
-        // serve threads, and only then closes. This test runs release()
+        // into an unrelated file/pipe. The fix: release() stops, joins any
+        // handles it finds, and only then closes. This test runs release()
         // WHILE serve is active: the server answered until the release's
-        // stop landed, the release completed cleanly (the threads joined —
-        // no panic, no corruption), serve() found its handles already
-        // taken (the tolerated empty drain) and returned — and after serve
-        // returned the name is free (a fresh take succeeds).
+        // stop landed, the release completed cleanly (no panic, no
+        // corruption — its drain always finds the vec empty here: the
+        // `serving` gate clears only at serve's return, AFTER serve's own
+        // take+join, so release never touches a live serve's handles), and
+        // serve() — its own take+join still finding its handles — returned;
+        // after serve returned the name is free (a fresh take succeeds).
+        let _guard = crate::corelog::SINK_LOCK.lock().await;
         let dir = temp_dir("release-joins");
+        let log_path = dir.join("corelog.txt");
+        crate::corelog::set_log_file(&log_path);
         let Take::Taken(channel) = ServerChannel::take(&dir).unwrap() else {
             panic!("take");
         };
@@ -1581,11 +1598,14 @@ mod tests {
                 Exchange::Answered(r) => assert!(r.success, "the server answers: {r:?}"),
                 other => panic!("expected an answer, got {other:?}"),
             }
-            // release() WHILE serve is active: stop → join the accept
-            // threads (they exit on the stop) → close. Pre-fix this closed
-            // under live threads. It completes here without panicking; the
-            // serve thread returns right after (its join found the handles
-            // already taken) and the scope ends.
+            // release() WHILE serve is active: stop → wait out the serving
+            // gate → drain → close. Pre-fix this closed under live threads.
+            // It completes here without panicking; the serve thread returns
+            // right after (its own take+join finds its handles still in the
+            // registry — the serving gate PREVENTS release from draining a
+            // live serve's handles: `serving` clears only at serve's return,
+            // AFTER serve's own join, so release's drain always finds the
+            // vec empty) and the scope ends.
             channel.release();
         });
         // After serve returned, the name is free: a fresh take succeeds.
@@ -1593,6 +1613,19 @@ mod tests {
         // Double release + Drop after the fact — idempotent no-ops.
         channel.release();
         drop(channel);
+        // The capture: ZERO fatal accept-loop lines across the whole test
+        // (the pre-fix shape logs one per instance here).
+        let got = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let fatal = got
+            .lines()
+            .filter(|l| l.contains("accept loop ended with an error"))
+            .count();
+        assert_eq!(
+            fatal, 0,
+            "release-joins must not log the ABORTED-with-stop-unset fatal (the pre-fix shape logs one per instance): {got:?}"
+        );
+        crate::corelog::reset();
+        drop(_guard);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
