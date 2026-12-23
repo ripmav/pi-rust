@@ -43,6 +43,21 @@ Notes:
   write-time-out half, the route runs through the same slice assumption),
   and the release-idempotency test widens the handle-reuse window to a
   burst of 16 live handles (fix-round-2 #4); both join the CI runtime pass.
+  #277 fix-round notes (the Windows-hang diagnosis): the slice time-out
+  assumption was **false on `windows-latest`** — a blocked client-side read
+  never wakes on it (finding 6's probe hung past its 300 ms deadline), so
+  the client's `connect`/`read_line`/`write_line`/`exchange` now run
+  overlapped IO waited on with the real deadline (`CancelIoEx` + a bounded
+  await before handle reuse); `serve` treats `ERROR_PIPE_CONNECTED` (535)
+  as "already connected" (the spawn-then-connect race ended the whole loop)
+  and the request newline that was missing is sent. The remaining hang —
+  the e2e's second connection while the first client is still connected —
+  was the single-instance serve shape: the channel is now a **handle pool**
+  (`PIPE_POOL_INSTANCES` instances, one accept thread per instance, the B2
+  experiment's verified shape), `stop()` cancels + wakes every instance,
+  `ChannelClient` closes its handle on drop (a leaked handle wedged a pool
+  slot — the hang's amplifier). The B2 diagnostic test is removed; the
+  mid-answer serve test is un-ignored.
 - **Bounded request lines** (fix-round-1 #5): both platforms cap a request line
   at `MAX_LINE_BYTES` (1 MiB, `src/server/mod.rs`) — an over-cap line is
   answered with a typed error (best effort) and the connection closes; the
@@ -68,9 +83,13 @@ Notes:
   key/nonce proof (anti name-squat by another user) is a hardening follow-up
   (E7S2/E7S6). Until then a squatted pipe name is reported as `Take::Held`
   (p4 reports the same — "another process holds the pipe's name").
-- **One connection at a time** (Windows): the pipe channel serves connections
-  serially (single pipe instance); libuv/p4 serve concurrently (overlapped IO +
-  a handle pool) — raising that is an E7S2 concern, documented in `pipe.rs`.
+- **Concurrent connections** (Windows): the pipe channel serves up to
+  `PIPE_POOL_INSTANCES` (8) clients concurrently — one pool instance each,
+  one accept thread per instance (the libuv/p4 shape; the B2 experiment
+  verified it on `windows-latest`). A client past the pool waits
+  `ERROR_PIPE_BUSY` (the connect/exchange retries cover it); POSIX is
+  unbounded (a thread per connection). The unbounded Windows shape is
+  overlapped IO + IOCP — the documented upgrade path, recorded in `pipe.rs`.
 - **Short paths**: a data dir whose socket path exceeds `MAX_SOCKET_PATH_BYTES`
   (108 Linux/Android, 103 elsewhere) fails with a typed error naming E7S6 —
   p4's symlink short path is E7S6's, not this story's.

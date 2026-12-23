@@ -55,6 +55,19 @@ fn ping_handler(req: Request) -> Response {
     }
 }
 
+/// Review round 1, BUG 4: a scope test whose client assert FAILS used to
+/// deadlock to the CI cancel — the serve thread is joined-forever (stop is
+/// happy-path-only; the accept threads block in ConnectNamedPipe with no
+/// stop). The guard's Drop calls stop() during panic propagation; stop is
+/// idempotent, so the happy path's explicit stop is unchanged.
+struct StopGuard<'a>(&'a ServerChannel);
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 /// The acceptance e2e: connect/ask/answer over a real socket — a server on
 /// the channel, a client asking and answering over the wire, the private
 /// dir, and the release leaving nothing behind.
@@ -84,6 +97,7 @@ fn e2e_connect_ask_answer_over_a_real_socket() {
     let path = channel.path().to_path_buf();
     std::thread::scope(|s| {
         s.spawn(|| channel.serve(ping_handler).expect("serve"));
+        let _guard = StopGuard(&channel);
         // Ask + answer, several requests on one connection.
         let mut client = ChannelClient::connect(&path).unwrap();
         let r = client
@@ -140,6 +154,7 @@ fn e2e_second_instance_detects_the_running_server() {
     let path = channel.path().to_path_buf();
     std::thread::scope(|s| {
         s.spawn(|| channel.serve(ping_handler).expect("serve"));
+        let _guard = StopGuard(&channel);
         match exchange(
             &path,
             &Request::new("ping", json!({})),
@@ -181,6 +196,7 @@ fn e2e_stale_lock_is_cleaned_up() {
     let p = channel.path().to_path_buf();
     std::thread::scope(|s| {
         s.spawn(|| channel.serve(ping_handler).expect("serve"));
+        let _guard = StopGuard(&channel);
         match exchange(
             &p,
             &Request::new("ping", json!({})),
@@ -234,6 +250,7 @@ fn e2e_framing_round_trips_nested_and_unicode_params() {
                 })
                 .expect("serve")
         });
+        let _guard = StopGuard(&channel);
         let params = json!({"text": "grüße\nzwei zeilen", "nested": {"a": [1, 2, {"b": null}]}});
         let mut client = ChannelClient::connect(&path).unwrap();
         let r = client
