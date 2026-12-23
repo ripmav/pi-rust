@@ -7,8 +7,10 @@ answer is recorded (ADR, story, tenet or `AGENTS.md`), the row is deleted in tha
 
 | ID | Status | Decision | Options | Assumed until decided | Blocks |
 |---|---|---|---|---|---|
+| D31 | open | E7S4's worker entry: how is the forked worker process spawned (D26a)? | (a) the same `pi-rust` binary in a hidden internal mode (`pi-rust __worker --session <id> --data-dir <dir>`) — the rust-native „forked worker“ (a separate OS process; POSIX `fork()` is unsafe in a multithreaded Rust process); (b) an in-process task (rejected by D26a — no crash boundary); (c) a separate worker binary | (a) — spawn the same binary in a hidden `__worker` mode that boots the agent runtime for one session, connects to the server, heartbeats, idle-stops; hidden from `--help` | E7S4, E7S5 |
+| D32 | open | E7S4's worker↔server IPC: reuse the E7S1 channel or a separate socket? | (a) reuse the E7S1 channel (Unix socket + framing) — the worker connects as a client; worker-control messages (heartbeat / session events / stop / crash-report) extend the channel; (b) a separate worker IPC socket/protocol (p4's `ipcLink` analogue) | (a) — reuse the E7S1 channel + add the worker-control message types; a second socket only if the channel genuinely cannot carry it (reported) | E7S4 |
 
-(No open decisions — D27–D30 were answered 2026-12-17 and recorded; see the history below.)
+(D27–D30 recorded 2026-12-17 — see the history below; D31–D32 are open for E7S4.)
 
 Also open but non-blocking: the server-command name/branding (`pi-rust serve` vs a separate `p4`-style binary) is a UX choice for E7S5.
 
