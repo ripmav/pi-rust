@@ -120,6 +120,26 @@ flowchart LR
   discovered user Rust peers, which join as peers #1..N in discovery scan
   order over the same transport seam.
 
+## Server control (E7, ADR 0008)
+
+The p4-shaped server runs as `pi-rust serve` (the foreground daemon on the
+private `server.sock` channel — E7S1/E7S2) under `pi-rust supervise` (the
+detached supervisor: process group, crash-restart 1/2/4/8/16 s, start-check
+refusal — E7S3), with one worker per session (E7S4). Since E7S5 the
+user-facing control surface is `pi-rust start|stop|restart|status|list|paths`:
+`start`/`stop`/`restart` drive the SUPERVISOR process (the pid-file contract
+`<data-dir>/supervisor.pid` — a live recorded pid refuses a second
+supervisor; stop = SIGTERM on POSIX / a `stop.request` file the supervisor's
+poller consumes on Windows, which also terminates the recorded child),
+while `status`/`list`/`paths` are CHANNEL queries (the `list` + `paths`
+commands join `ping`/`status` + the worker-control set; `stop` is NOT a
+channel command — it must work while the serve child crash-loops, the socket
+silent). `list` enumerates the session store through the existing listing;
+`paths` reports the CURRENT (provisional E7S1) resolved paths as-is — the
+E7S6 layout rework is not pre-implemented. Details: ADR 0008, the E7 epic
+rows in [`epics.md`](./epics.md), the test matrices in [`tests/`](./tests/)
+(`e7s5-server-control-cli.md` and siblings).
+
 ## Extension path — current (TS via sidecar, Rust as peers)
 
 - **Discovery** (owned by the CORE since WP-1208, ADR 0004): `<cwd>/.pi/extensions`

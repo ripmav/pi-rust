@@ -15,9 +15,43 @@
 //!
 //! **Launch (D30 — open, assumed until decided):** `pi-rust supervise`
 //! is the spawnable entry (the story's e2e "crash → restart" needs one);
-//! the user-facing control CLI (`start/stop/restart/list/paths`) stays
-//! E7S5 and will wrap this entry. D29 (open): `serve` itself stays
-//! FOREGROUND — the backgrounding/detaching lives HERE.
+//! the user-facing control CLI ([`crate::server_control`]) wraps it since
+//! E7S5. D29 (open): `serve` itself stays FOREGROUND — the
+//! backgrounding/detaching lives HERE.
+//!
+//! **E7S5 — the pid file + the stop mechanism (the control contract):**
+//! `start` spawns this process and needs to find it again to stop it;
+//! the channel alone is not enough (a crash-looping child leaves the
+//! socket silent — the stop must still work, D-2). The supervisor
+//! therefore writes `<data-dir>/supervisor.pid` (create_new; a recorded
+//! pid that is no longer alive — or unparseable — is replaced, the
+//! stale-pid cleanup; a LIVE recorded pid is a refusal: a second
+//! supervisor on the same data dir exits 1 naming it, so two never
+//! coexist — the pid file's lean stand-in for p4's `supervisor.sock`,
+//! D-3 forbids the second socket) and removes it on exit (own-pid
+//! guard). `stop` reads the pid file and stops this process
+//! GRACEFULLY: POSIX sends SIGTERM (the E7S3 signal path — the watcher
+//! kills the child's process group); Windows writes
+//! `<data-dir>/stop.request`, which a poller thread (every
+//! [`STOP_POLL`]) consumes — a detached Windows supervisor's console is
+//! not reliably reachable from another process, and the file works
+//! while the serve child crash-loops (the poller is independent of the
+//! child's state). The poller runs on EVERY platform (the POSIX path is
+//! the safety net + the cross-platform e2e coverage of the Windows
+//! mechanism); a stop request found at startup is cleared (it targeted
+//! the supervisor that owned the dir when it was written). The pid file
+//! lives in the private (0700) data dir — the trust is the OS user (the
+//! E7S1 model, no token). The pid-reuse limit (a recorded pid reused by
+//! an unrelated process reads as live) is documented in
+//! `crate::server_control`.
+//!
+//! **Stdio (the spawner's choice, E7S5):** `start` spawns this process
+//! with stdin/stdout null and stderr INHERITED — the supervised chain
+//! must outlive its spawner, so its stderr is never a pipe owned by
+//! `start` (a closed pipe would fail every later lifecycle write —
+//! `eprintln!` panics on a write error — and take the server down);
+//! the inherited stderr is the user's terminal or a file (the p4
+//! log-file layout stays an E7S6 follow-up).
 //!
 //! **Detachment + process group (POSIX):** on startup the supervisor
 //! calls `setsid(2)` — it becomes its own session leader and thus leads
@@ -123,8 +157,10 @@
 //! `--data-dir` (a managed run never touches the real home dir).
 //!
 //! **Out of this story (per the epic):** the control CLI
-//! `start/stop/restart/list/paths` (E7S5 — `supervise` is the spawnable
-//! mechanism, not the product surface), session/worker spawning + IPC
+//! `start/stop/restart/list/paths` (E7S5 — landed in
+//! [`crate::server_control`]; `supervise` stays the spawnable mechanism,
+//! the pid file + the stop-request poller are its contract with the
+//! control CLI), session/worker spawning + IPC
 //! (E7S4), the file-layout rework (E7S6), the session-store bridge
 //! (E7S7), the Windows job-object group kill (documented above), and any
 //! change to `serve`/`status` (E7S2 — settled; the supervisor wraps).
@@ -181,6 +217,23 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The grace a child gets to end gracefully (release its lock) before
 /// the SIGKILL escalation.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// The supervisor's pid-file name inside the data dir (the E7S5 control
+/// contract — [`claim_supervisor_pid_file`]/[`remove_supervisor_pid_file`]):
+/// `start`/`stop` find the supervisor through it; the file lives in the
+/// private (0700) data dir (the trust is the OS user — no token).
+pub const SUPERVISOR_PID_NAME: &str = "supervisor.pid";
+
+/// The stop-request file name inside the data dir (the E7S5 Windows stop
+/// mechanism — a detached supervisor's console is not reachable from
+/// another process; the poller thread consumes the file, see the module
+/// docs).
+pub const STOP_REQUEST_NAME: &str = "stop.request";
+
+/// The stop-request poll cycle (the E7S5 Windows stop mechanism; mirrors
+/// the worker sweeper's cycle — a stop request is answered within one
+/// cycle).
+const STOP_POLL: Duration = Duration::from_millis(250);
 
 /// SIGTERM — 15 on Linux, macOS and the BSDs (the targets this builds
 /// for); raw ABI, no `libc` crate (the stdlib-first rule).
@@ -407,8 +460,11 @@ it after a crash with exponential backoff (1/2/4/8/16 s, capped; reset
 after a healthy run), and REFUSES a build that will not start (exit
 code: the child's). A server exiting RESTART_EXIT (75) is started again
 at once. Stop the supervisor with SIGINT/SIGTERM (POSIX) — it kills the
-child's process group; the control CLI (start/stop/...) lands with
-E7S5.
+child's process group; the control CLI (pi-rust start/stop/restart)
+drives it (E7S5). The pid file <data-dir>/supervisor.pid names this
+process to the control CLI; a live recorded pid refuses a second
+supervisor. Windows's cross-process stop is a stop.request file in the
+data dir (the poller consumes it).
 
 Options:
   --data-dir <dir>     the private data dir holding server.sock (default:
@@ -481,7 +537,9 @@ fn val(args: &[String], i: &mut usize, flag: &str) -> Result<String> {
 /// group (the group-kill safety gate — computed once at startup).
 struct SupervisorState {
     stopping: AtomicBool,
-    #[cfg_attr(not(unix), allow(dead_code))] // the Windows stop needs no pid/group
+    // The current child pid — the POSIX fallback target AND the Windows
+    // stop-request path's termination target (the poller kills the child
+    // by pid: a detached Windows child has no console to ctrl-c).
     child_pid: AtomicU32,
     #[cfg_attr(not(unix), allow(dead_code))] // the group-kill gate is POSIX-only
     group_leader: bool,
@@ -541,13 +599,14 @@ impl SupervisorState {
             });
         }
         // Windows: console ctrl-c reaches the serve child directly (the
-        // child traps it — the E7S2 graceful path); a detached Windows
-        // stop is "kill the supervisor" (documented lean deviation —
-        // the job-object group kill is the follow-up).
+        // child traps it — the E7S2 graceful path); the detached stop
+        // request carries the child termination itself
+        // (`terminate_recorded_child`, called by the poller AFTER
+        // `stop()` — the ctrl-c path keeps the console behaviour, the
+        // file path kills the child the kernel-frees-the-pipe-name way).
     }
 
     /// The current child pid (0 = none right now).
-    #[cfg_attr(not(unix), allow(dead_code))]
     fn current_child_pid(&self) -> Option<u32> {
         match self.child_pid.load(Relaxed) {
             0 => None,
@@ -559,10 +618,217 @@ impl SupervisorState {
 /// Whether a process (same user — the trust boundary) is still alive:
 /// `kill(pid, 0)` — 0 = alive; on one's OWN child a failure is ESRCH
 /// (gone); EPERM cannot happen (same user) and would read as "gone"
-/// too (the lean reading — documented).
+/// too (the lean reading — documented). The E7S5 pid-file contract's
+/// liveness probe (`start`'s refusal, `stop`'s pre-check, the claim's
+/// stale-pid cleanup) — pub(crate) for [`crate::server_control`].
 #[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     unsafe { kill(pid as std::os::raw::c_int, 0) == 0 }
+}
+
+/// The Windows twin of [`process_alive`] (the E7S5 pid-file contract):
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+/// `GetExitCodeProcess` — a NULL handle means no such process (or no
+/// access; same user ⇒ gone), a non-`STILL_ACTIVE` exit code means the
+/// process ended (its object may still exist while handles are open —
+/// the exit code is the truth). windows-sys is already the channel's
+/// dependency (D-8 — no new crate, no new feature: `Win32_System_Threading`
+/// is declared in Cargo.toml).
+#[cfg(windows)]
+pub(crate) fn process_alive(pid: u32) -> bool {
+    // STILL_ACTIVE (259) — the Windows convention (winbase.h): the exit
+    // code of a still-running process. Declared locally (the constant is
+    // a convention, not an export the channel needed).
+    const STILL_ACTIVE: u32 = 259;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        // The inherit flag is `windows_sys::core::BOOL` = i32 in
+        // windows-sys 0.101 (NOT `bool` — 0 = FALSE; the isolated
+        // x86_64-pc-windows-msvc type-check caught the `false` first).
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE;
+        CloseHandle(handle);
+        alive
+    }
+}
+
+// ── the E7S5 pid file + the stop-request poller ─────────────────────────
+
+/// The supervisor's pid-file path (`<data-dir>/supervisor.pid`).
+pub(crate) fn supervisor_pid_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SUPERVISOR_PID_NAME)
+}
+
+/// The stop-request path (`<data-dir>/stop.request`).
+pub(crate) fn stop_request_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(STOP_REQUEST_NAME)
+}
+
+/// The recorded supervisor pid (None = absent, unreadable or
+/// unparseable — the claim treats all three as "no live supervisor").
+pub(crate) fn read_supervisor_pid(data_dir: &Path) -> Option<u32> {
+    let content = std::fs::read_to_string(supervisor_pid_path(data_dir)).ok()?;
+    content.split_whitespace().next()?.parse().ok()
+}
+
+/// What claiming the pid file decided (the second-supervisor refusal —
+/// the pid file's lean stand-in for p4's `supervisor.sock`, D-3).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PidClaim {
+    /// This process owns the pid file now.
+    Claimed,
+    /// A LIVE supervisor owns it (pid) — the refusal input.
+    LiveOther(u32),
+}
+
+/// Claims `<data-dir>/supervisor.pid` (create_new) with the stale-pid
+/// cleanup: a recorded pid that is no longer alive — or content that
+/// will not parse — is replaced (the previous supervisor died without
+/// removing it); a LIVE recorded pid is [`PidClaim::LiveOther`] (the
+/// caller refuses — two supervisors never coexist on one data dir). A
+/// claim/removal race between two simultaneous starts converges (the
+/// loser sees the winner's live pid on the next attempt).
+pub(crate) fn claim_supervisor_pid_file(data_dir: &Path) -> Result<PidClaim> {
+    let path = supervisor_pid_path(data_dir);
+    for _ in 0..3 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", std::process::id());
+                return Ok(PidClaim::Claimed);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("opening the supervisor pid file {}", path.display()))
+            }
+        }
+        // The file exists: a live recorded pid is another supervisor;
+        // a dead/unparseable one is a crashed holder's — replaced.
+        match read_supervisor_pid(data_dir) {
+            Some(pid) if process_alive(pid) => return Ok(PidClaim::LiveOther(pid)),
+            _ => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    bail!(
+        "the supervisor pid file {} stayed contested — another process keeps claiming it",
+        path.display()
+    )
+}
+
+/// Removes the supervisor's pid file on exit — ONLY while it still
+/// names this process (the own-guard, the channel take guard's token
+/// pattern's pid twin: a file that changed hands is not ours to remove).
+/// Best effort (the stale-pid cleanup is the backstop).
+pub(crate) fn remove_supervisor_pid_file(data_dir: &Path) {
+    if read_supervisor_pid(data_dir) == Some(std::process::id()) {
+        let _ = std::fs::remove_file(supervisor_pid_path(data_dir));
+    }
+}
+
+/// Asks the supervisor of `data_dir` to stop (the E7S5 stop mechanism —
+/// [`crate::server_control::stop`]'s signal half): POSIX sends SIGTERM
+/// to the recorded pid (the E7S3 path — the watcher kills the child's
+/// process group; ESRCH — the supervisor ended in the race — reads as
+/// done, the caller's bounded wait decides); Windows writes the
+/// stop-request file the supervisor's poller consumes (the content —
+/// the target pid — is for diagnosis; the presence is the signal).
+#[cfg(unix)]
+pub(crate) fn request_stop(_data_dir: &Path, target_pid: u32) -> Result<()> {
+    let rc = unsafe { kill(target_pid as std::os::raw::c_int, SIGTERM) };
+    if rc != 0 {
+        let errno = std::io::Error::last_os_error();
+        // ESRCH (3): the supervisor is gone — not a stop failure (the
+        // caller's wait phase sees the dead pid + the released
+        // channel and reports the truth either way).
+        if errno.raw_os_error() == Some(3) {
+            return Ok(());
+        }
+        bail!("signalling the supervisor (pid {target_pid}) failed: {errno}");
+    }
+    Ok(())
+}
+
+/// The Windows twin of [`request_stop`]: the stop-request file the
+/// supervisor's poller consumes (the content — the target pid — is for
+/// diagnosis; the presence is the signal).
+#[cfg(windows)]
+pub(crate) fn request_stop(data_dir: &Path, target_pid: u32) -> Result<()> {
+    let path = stop_request_path(data_dir);
+    std::fs::write(&path, format!("{target_pid}\n"))
+        .with_context(|| format!("writing the stop request {}", path.display()))
+}
+
+/// Spawns the stop-request poller (the E7S5 Windows stop mechanism —
+/// the file is the cross-process stop a detached supervisor can hear;
+/// the thread runs on EVERY platform: the POSIX path is the safety net
+/// and the cross-platform e2e coverage of the Windows mechanism). The
+/// thread lives until the process ends (the same posture as the parked
+/// signal watcher — `main`'s `process::exit` ends it); a stop request
+/// sets the stopping flag (the idempotent shutdown path) and, on
+/// Windows, terminates the recorded child by pid (a detached Windows
+/// child has no console to ctrl-c — TerminateProcess is the
+/// kernel-frees-the-pipe-name path, the E7S1 release), then consumes
+/// the file (a failed removal just re-fires the idempotent stop).
+fn spawn_stop_poller(data_dir: PathBuf, state: Arc<SupervisorState>) -> Result<()> {
+    std::thread::Builder::new()
+        .name("stop-poller".to_string())
+        .spawn(move || {
+            let path = stop_request_path(&data_dir);
+            loop {
+                if path.exists() {
+                    state.stop();
+                    #[cfg(windows)]
+                    terminate_recorded_child(&state);
+                    let _ = std::fs::remove_file(&path);
+                }
+                std::thread::sleep(STOP_POLL);
+            }
+        })
+        .context("spawning the stop-request poller thread")?;
+    Ok(())
+}
+
+/// Terminates the recorded serve child by pid (the E7S5 Windows stop
+/// path — the poller calls it AFTER [`SupervisorState::stop`]; the
+/// ctrl-c path does NOT (the console reaches the child there — the
+/// E7S3 behaviour stays)). The pid-reuse window (the child dies AND is
+/// reaped AND its pid is reused between the record and the open) is the
+/// same theoretical class as the POSIX escalation's documented one —
+/// microseconds wide, and Windows does not recycle a pid immediately.
+#[cfg(windows)]
+fn terminate_recorded_child(state: &SupervisorState) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let Some(pid) = state.current_child_pid() else {
+        return; // no child right now (a backoff gap) — nothing to kill
+    };
+    unsafe {
+        // OpenProcess returns NULL on failure (NOT INVALID_HANDLE_VALUE
+        // — that is the CreateFile/CreateNamedPipe convention); a NULL
+        // handle means the child is gone (or no access — same user ⇒
+        // gone): nothing to do. The inherit flag is BOOL = i32 (0 =
+        // FALSE — see the `process_alive` twin's note).
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return;
+        }
+        let _ = TerminateProcess(handle, 1);
+        CloseHandle(handle);
+    }
 }
 
 /// Whether the current process leads its process group (`getpgid(0) ==
@@ -599,48 +865,89 @@ fn detach_into_own_session() -> bool {
 
 // ── supervise (the entry) ────────────────────────────────────────────────
 
-/// `pi-rust supervise` — the detached supervisor (D30 entry). Detaches
-/// (POSIX), spawns the `serve` child, restarts it after a crash
-/// (1/2/4/8/16 s backoff), refuses a start that will not come up, and
-/// kills the child's group on SIGINT/SIGTERM. Exit codes per the repo
-/// convention: 0 clean (stop / graceful shutdown), the child's code on
-/// a start-check refusal (p4 parity), 1 fatal (a spawn failure, a
-/// silent start).
+/// `pi-rust supervise` — the detached supervisor (D30 entry). The E7S5
+/// pid phase runs FIRST (the data dir privately created, a leftover
+/// stop request cleared, `supervisor.pid` claimed — a live recorded pid
+/// refuses: exit 1; a dir that cannot work refuses with the start-check
+/// wording), then detaches (POSIX), spawns the `serve` child, restarts
+/// it after a crash (1/2/4/8/16 s backoff), refuses a start that will
+/// not come up, and kills the child's group on SIGINT/SIGTERM or a
+/// stop.request file. Exit codes per the repo convention: 0 clean (stop /
+/// graceful shutdown), the child's code on a start-check refusal (p4
+/// parity), 1 fatal (a spawn failure, a silent start, the pid-phase
+/// refusals). The pid file is removed on EVERY exit path (the own-pid
+/// guard — a hard kill's leftover is the stale-pid cleanup's input).
 pub async fn supervise(args: &[String]) -> Result<i32> {
     let Some(parsed) = parse_supervise_args(args)? else {
         println!("{SUPERVISE_HELP}");
         return Ok(0);
     };
-    // The detach FIRST (before any spawn — the session/group must be
-    // led when the child is spawned so the child joins it).
-    let group_leader = detach_into_own_session();
     let data_dir = match parsed.data_dir {
         Some(d) => d,
         None => crate::server::provisional_data_dir()?,
     };
+    // The E7S5 pid phase BEFORE the detach (the detach's constraint is
+    // "before the child spawn" — the refusals must land before any
+    // spawn): the dir first (0700 when pi-rust creates it — the same
+    // rule the child's take follows; a dir that cannot work refuses
+    // here with the start-check wording), then a leftover stop request
+    // cleared (it targeted the supervisor that owned the dir when it
+    // was written), then the pid claim.
+    crate::server::ensure_data_dir(&data_dir).with_context(|| {
+        format!(
+            "the data dir {} cannot work — refusing to start a build that will not start",
+            data_dir.display()
+        )
+    })?;
+    let _ = std::fs::remove_file(stop_request_path(&data_dir));
+    match claim_supervisor_pid_file(&data_dir)? {
+        PidClaim::Claimed => {}
+        PidClaim::LiveOther(pid) => {
+            say(&format!(
+                "another supervisor already runs on {} (pid {pid}) — refusing to start a second one",
+                data_dir.display()
+            ));
+            return Ok(1);
+        }
+    }
     // Resolve the data dir ONCE (the child must not re-resolve a
     // different one — the start-check probes THIS dir's channel).
     let parsed = SuperviseArgs {
-        data_dir: Some(data_dir),
+        data_dir: Some(data_dir.clone()),
         ..parsed
     };
+    // The detach (before any spawn — the session/group must be led when
+    // the child is spawned so the child joins it).
+    let group_leader = detach_into_own_session();
     let state = Arc::new(SupervisorState::new(group_leader));
     // The signal watcher BEFORE the loop: a stop arriving during the
     // first start-check must be caught (the E7S2 stopper ordering).
     let watcher_state = Arc::clone(&state);
     let watcher = tokio::spawn(async move { wait_for_shutdown_signal(watcher_state).await });
+    // The stop-request poller (the E7S5 Windows stop mechanism — every
+    // platform; spawned after the watcher so the signal handlers are up
+    // before a file-triggered stop can signal the group). A spawn
+    // failure is fatal (the Windows stop would have no mechanism) — and
+    // takes the pid file with it (the claim above must not leak).
+    if let Err(e) = spawn_stop_poller(data_dir.clone(), Arc::clone(&state)) {
+        remove_supervisor_pid_file(&data_dir);
+        return Err(e);
+    }
     let loop_state = Arc::clone(&state);
     let loop_parsed = parsed;
     // The loop is blocking (std Child::wait, the poll sleeps) — the
     // spawn_blocking task is the supervision; the watcher ends with the
     // process.
     let supervision = tokio::task::spawn_blocking(move || run_supervision(loop_parsed, loop_state));
-    let code = match supervision.await {
-        Ok(result) => result?,
-        Err(e) => bail!("the supervision task failed: {e}"),
+    let result = match supervision.await {
+        Ok(result) => result,
+        Err(e) => Err(anyhow::anyhow!("the supervision task failed: {e}")),
     };
     watcher.abort();
-    Ok(code)
+    // The pid file goes on EVERY exit path (clean, refusal, error — the
+    // own-pid guard inside).
+    remove_supervisor_pid_file(&data_dir);
+    result
 }
 
 /// The supervision loop (the p4 `supervise` function's shape, lean):
@@ -953,6 +1260,96 @@ async fn wait_for_shutdown_signal(state: Arc<SupervisorState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh temp dir (the pid-file tests — no socket binds here, so
+    /// the short-path budget does not apply; the 8-hex keeps them unique).
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "pi-e7s3-{}-{}",
+            tag,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A pid that is dead AND reaped (a spawned short-lived child) — the
+    /// stale-pid cleanup's input (the reuse window is negligible; the
+    /// test runs immediately).
+    fn dead_pid() -> u32 {
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    /// The E7S5 pid-file contract: claim (create_new), the stale-pid
+    /// cleanup (a dead or unparseable recorded pid is replaced), the
+    /// live-pid refusal (a second supervisor), and the removal own-guard
+    /// (a foreign pid file is not ours to remove).
+    #[test]
+    fn the_pid_file_claim_replaces_a_stale_pid_and_refuses_a_live_one() {
+        let dir = temp_dir("pid");
+        // Absent → claimed, our pid recorded.
+        assert_eq!(claim_supervisor_pid_file(&dir).unwrap(), PidClaim::Claimed);
+        assert_eq!(read_supervisor_pid(&dir), Some(std::process::id()));
+        // A live recorded pid (ours — the guard is the liveness, not the
+        // identity) → LiveOther (the refusal input).
+        assert_eq!(
+            claim_supervisor_pid_file(&dir).unwrap(),
+            PidClaim::LiveOther(std::process::id())
+        );
+        // A DEAD recorded pid → replaced (the stale-pid cleanup).
+        std::fs::write(supervisor_pid_path(&dir), format!("{}\n", dead_pid())).unwrap();
+        assert_eq!(claim_supervisor_pid_file(&dir).unwrap(), PidClaim::Claimed);
+        // Unparseable content → replaced too (not a live supervisor).
+        std::fs::write(supervisor_pid_path(&dir), b"not a pid\n").unwrap();
+        assert_eq!(claim_supervisor_pid_file(&dir).unwrap(), PidClaim::Claimed);
+        // The removal own-guard: a foreign pid stays, our own goes.
+        std::fs::write(supervisor_pid_path(&dir), b"4242\n").unwrap();
+        remove_supervisor_pid_file(&dir);
+        assert!(
+            supervisor_pid_path(&dir).exists(),
+            "a foreign pid file is not ours to remove"
+        );
+        std::fs::write(
+            supervisor_pid_path(&dir),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        remove_supervisor_pid_file(&dir);
+        assert!(
+            !supervisor_pid_path(&dir).exists(),
+            "our own pid file is removed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The POSIX stop mechanism: SIGTERM to the recorded pid (the E7S3
+    /// path — a spawned sleeper ends on the signal, not clean). The
+    /// Windows twin (the stop-request file) is covered by the e2e on the
+    /// Windows runner (the write is trivial; the poller is the logic).
+    #[cfg(unix)]
+    #[test]
+    fn request_stop_signals_the_recorded_pid() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn the sleeper");
+        // The data dir is irrelevant on POSIX (the signal needs no file).
+        request_stop(std::path::Path::new("/nonexistent"), child.id()).unwrap();
+        let status = child.wait().expect("wait for the sleeper");
+        assert!(
+            !status.success(),
+            "the SIGTERM ended the process (a signal death, not clean): {status}"
+        );
+    }
 
     /// A test `Ended` (the log wording is the production path's job —
     /// the decision tests assert the code/wait, not the message).

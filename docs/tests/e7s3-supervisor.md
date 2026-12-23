@@ -11,7 +11,7 @@ branch `feat/e7s3-supervisor`, PR pending)
 | ID   | Scenario                                              | Input / setup                                                                                          | Expected result                                                                                                                              | Test name                                          |
 | ---- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
 | S-01 | e2e the full lifecycle arc: start → crash → restart → graceful stop | the built binary's `supervise` as a test-managed child (no PTY, cross-platform); the kill gated on the supervisor's OWN served line (`the server serves (pid N)`); the serve child hard-killed by pid after the gate; `status` polled throughout | the serve child comes up (the served line names it; `status` answers with the payload field set, same pid); the process-group shape (POSIX, `ps`-proven): the supervisor leads its group (pgid == its pid — the setsid detach) and the serve child JOINED it; the hard kill → the supervisor restarts (first backoff 1 s — the second served line, a NEW pid, a fresh `status` answer); the graceful stop (POSIX, `kill -TERM` to the SUPERVISOR): it exits clean (0), the serve child's process group is dead (the pid is gone), the channel lock is released (the socket file is gone) and `status` reads "not running" | `e2e_supervise_starts_serve_and_restarts_after_crash` (the POSIX signal/group assertions are `#[cfg(unix)]` — the start/crash/restart arc is cross-platform) |
-| S-02 | The start-check refuses a build that will not start   | the data dir is an existing FILE (the E7S1 take cannot work — the serve child exits before serving); the supervisor's stderr captured | the supervisor ENDS with the child's exit code (p4: "the supervisor ends with its exit code" — exit 1), names the refusal ("refusing" on its stderr), and does NOT loop (bounded: still running past the bound = the test fails — a retry loop would take ~31 s, p4's TRIES schedule; the refusal was immediate) | `e2e_start_check_refuses_a_build_that_will_not_start` |
+| S-02 | The start-check refuses a build that will not start   | the data dir is an existing FILE (the E7S1 take cannot work — since E7S5 the supervisor's OWN pid phase refuses it BEFORE any spawn: the `ensure_data_dir` fails with the start-check wording); the supervisor's stderr captured | the supervisor ENDS with exit 1 (p4: "the supervisor ends with its exit code" — pre-E7S5: the serve child's take failed and the supervisor ended with the child's code; the code, the wording and the bound are unchanged), names the refusal ("refusing" on its stderr), and does NOT loop (bounded: still running past the bound = the test fails — a retry loop would take ~31 s, p4's TRIES schedule; the refusal was immediate) | `e2e_start_check_refuses_a_build_that_will_not_start` |
 | S-03 | The channel is usable under supervision               | its own supervision (the S-01 spawn shape) running; the library client drives a `ping` round-trip over the E7S1 channel (the exact path the start-check rides) | the `ping` answers (`{"pong": true, "pid": …}` — the serve child's pid from the status payload); the supervisor stops clean (`kill -TERM` + reap) | `e2e_ping_answers_under_supervision` |
 | S-04 | The help path is clean                                | `pi-rust supervise --help`                                                                               | exit 0; the usage line + the options (no side effects — no detach, no child)                                                                    | `e2e_supervise_help_is_clean`                      |
 | S-05 | The CLI help stays byte-exact                         | `tests/cli_help.rs` (existing) — `pi-rust --help` vs the `docs/cli-reference.md` fence                 | the `supervise` subcommand row is in both, byte for byte (the USAGE + the fence updated in lockstep)                                          | `cli_reference_matches_help_output` (existing)     |
@@ -21,7 +21,7 @@ branch `feat/e7s3-supervisor`, PR pending)
 | S-09 | Unit: the start-check decision                        | `Starts::next` over the end shapes: a first start that dies before serving; a clean exit (0) before/after serving; a served start that crashes; restarts that die before serving (the TRIES schedule) | the first start's death ENDS the supervision with the child's code (the refusal — no loop); exit 0 ends clean; a served crash waits on the backoff; post-served pre-serving deaths retry 1/2/4/8/16 s (5 tries — p4's `TRIES`), then give up; a start that serves clears the failed count | `a_first_start_that_dies_before_serving_is_refused` + `failed_restarts_are_tried_five_times_then_given_up` |
 | S-10 | Unit: the argument parsing + the child command        | `parse_supervise_args` / `serve_child_args`                                                             | supervise: `--data-dir`/`--agent-dir`/`--session-dir` captured; `--help` → the help sentinel; an unknown argument and a missing value are typed errors; the child command = the same binary's `serve` with the dirs passed through (the supervisor wraps, it does not modify) | `the_argument_parsing_covers_the_surface` + `the_child_command_carries_the_dirs` |
 | S-11 | Unit: the process-group helpers (POSIX)               | `getpgid(0)` / `kill(-pgid, 0)` / `kill(pid, 0)` — the raw ABI surface (no `libc` crate)                | the caller belongs to a group; its own group probes (signal 0 — no delivery); a pid that leads no group fails the probe (ESRCH — the `process_alive` reading); the group-leader gate reads consistently with std's pid | `the_process_group_helpers_work` (`#[cfg(unix)]`) |
-| S-12 | e2e a SECOND supervisor on the same data dir is refused, not looped | supervisor #1 served + ready (its child holds the channel); supervisor #2 spawned on the SAME data dir (fresh agent dir, piped stderr); the refusal bound (15 s — a looper fails the test) | exit non-zero (the child's code — the refusal); stderr WITHOUT the misread served line ("the server serves" — the discriminator) and WITH the supervisor's OWN refusal wording ("did not come up" — NOT bare "refusing", which child #2's inherited "already runs … refusing" line would also satisfy); supervisor #1 still serves (the SAME pid — the hardening never disturbs the single-supervisor case); POSIX: supervisor #1 TERM'd + reaped in the test body before any Drop (the LIFO guard-order note — #2's guard owns the shared data dir) | `e2e_a_second_supervisor_on_the_same_data_dir_is_refused_not_looping` |
+| S-12 | e2e a SECOND supervisor on the same data dir is refused, not looped | supervisor #1 served + ready (its child holds the channel + the pid file); supervisor #2 spawned on the SAME data dir (fresh agent dir, piped stderr); the refusal bound (15 s — a looper fails the test) | exit non-zero (exit 1 — the refusal); stderr WITHOUT the misread served line ("the server serves" — the discriminator) and WITH the E7S5 pid-file refusal wording ("already runs" — since E7S5 the pid-file claim refuses BEFORE any spawn: a live recorded pid; the pid-match logic itself stays pinned by the unit test `a_ping_answer_counts_as_served_only_when_it_echoes_the_child_pid`); supervisor #1 still serves (the SAME pid — the refusal never disturbs the single-supervisor case); POSIX: supervisor #1 TERM'd + reaped in the test body before any Drop (the LIFO guard-order note — #2's guard owns the shared data dir) | `e2e_a_second_supervisor_on_the_same_data_dir_is_refused_not_looping` |
 
 Notes:
 
@@ -55,22 +55,30 @@ Notes:
   data dir (a second `supervise` — child #1's server answers the shared
   `server.sock`) is nobody's served: pre-fix it read as a served crash →
   the crash path's endless respawn loop; now the child's death reads as
-  the first-start refusal (S-12 is the regression test — verified to fail
-  pre-fix at the 15 s bound). p4 prevents the same scenario at two
+  the first-start refusal (S-12 was the regression test — verified to fail
+  pre-fix at the 15 s bound; since E7S5 the pid-file claim refuses a
+  second supervisor BEFORE any spawn, so the scenario's loop path is
+  unreachable through the e2e — the pid-match logic itself stays pinned
+  by the unit test). p4 prevents the same scenario at two
   levels (supervisor.ts:3-4, :9-10 — "another server on the directory");
-  the pid-match is the lean half — the other half (`supervisor.sock`)
-  is the E7S5 residual below. The TRIES give-up line is p4's wording
+  the pid-match is the lean half — the other half (p4's
+  `supervisor.sock`: the startup refusal + the stop-discovery handle)
+  landed with E7S5 as the pid file's lean stand-in (D-3 — no second
+  socket; see the E7S5 residual note below). The TRIES give-up line is p4's wording
   (`supervisor.ts:206` — pinned by a unit test; the first-start refusal
   wording is unchanged).
 - **Windows runtime verification (the lean equivalent — documented
   deviation):** Windows has no `setsid`/process groups in the std
   surface — the supervisor stays a plain process; console ctrl-c reaches
   BOTH the supervisor and the serve child (the child traps it — the E7S2
-  graceful path), so a foreground stop works; a detached Windows stop is
-  "kill the supervisor" (the kernel frees the pipe's name at child exit
-  — the E7S1 path). Whole-tree kills would need Windows job objects
+  graceful path), so a foreground stop works; a detached Windows stop
+  since E7S5 is the `stop.request` file the supervisor's poller
+  consumes (it terminates the recorded child by pid — the kernel frees
+  the pipe's name, the E7S1 path; the E7S3 "kill the supervisor" residual
+  is discharged for the graceful path — see the E7S5 test doc's
+  mechanism note). Whole-tree kills would need Windows job objects
   (`windows-sys` `Win32_System_JobObjects`) — a FLAGGED follow-up
-  (E7S5/E7S6 hardening), not a new dependency here. The crash → restart
+  (E7S6 hardening), not a new dependency here. The crash → restart
   arc (S-01's cross-platform part) is the Windows story surface; the
   signal/group assertions are `#[cfg(unix)]`. The crash-kill itself is
   portable (`kill -KILL` on POSIX, `taskkill /F` on Windows — bug-review
@@ -113,26 +121,34 @@ Notes:
 - **Residual lines (bug-review finding 1 — the loop paths that remain
   after the pid-match; all bounded, none a bug today):** (a) the
   restart-window race — `supervise` #2 starts while supervisor #1's
-  child is DOWN (backoff/restart gap): child #2 legitimately takes the
-  channel and serves; supervisor #1's next child sees Held and dies
-  unserved AFTER a served start → the 5× TRIES path (~31 s) → give-up
-  (p4's line) → supervisor #1 exits while #2 continues. Bounded, and
-  NOT coverable by the pid-match (no misread — the child really exited
-  1); `supervisor.sock` is the answer — it refuses the second
-  supervisor AT STARTUP (so two supervisors never coexist) and is the
-  E7S5 `stop` discovery handle (p4: "so `p4 stop` finds it also while no
-  server runs between two starts" — supervisor.ts:3-4) — handed to
-  **E7S5**. (b) the RESTART_EXIT-spam note — a child exiting 75
-  immediately → RestartNow with no wait and no give-up (p4-exact
-  parity); UNREACHABLE today (no producer until E7S5's restart surface);
-  a restart-wait floor is the E7S5 hardening.
+  child is DOWN (backoff/restart gap): pre-E7S5 both supervisors could
+  coexist (child #2 legitimately takes the channel and serves;
+  supervisor #1's next child sees Held and dies unserved AFTER a served
+  start → the 5× TRIES path → give-up). Since E7S5 the pid-file claim
+  closes the coexistence window: #1 is ALIVE during the backoff gap
+  (its pid file is live) → #2 is REFUSED at startup (S-12) — two
+  supervisors never coexist. The remaining bounded path: a HARD-KILLED
+  #1 (stale pid file — replaced, #2 proceeds) whose orphaned child still
+  holds the channel → #2's child dies unserved → the TRIES path →
+  give-up (p4's line). p4's answer was `supervisor.sock` (the startup
+  refusal + the `p4 stop` discovery handle — supervisor.ts:3-4, "so `p4
+  stop` finds it also while no server runs between two starts") —
+  E7S5 delivered that role as the pid file's lean stand-in (D-3 — no
+  second socket); see the E7S5 test doc. (b) the RESTART_EXIT-spam note
+  — a child exiting 75 immediately → RestartNow with no wait and no
+  give-up (p4-exact parity); UNREACHABLE today (E7S5's restart surface
+  is the CLI stop+start — no 75 producer exists); a restart-wait floor
+  is a hardening follow-up.
 - **Logging (lean deviation):** p4 writes `logs/server.log` + a
   `start.json` failure record; the lean equivalent prints supervisor
   lines to stderr (the lifecycle: `the server starts (pid N)`, `the
   server serves (pid N)`, the restart/refusal reasons — the p4 `exit N`
   / `signal S` wording included) and lets `serve`'s own corelog stand.
-  The log-file layout + the start-failure state file are follow-ups
-  (E7S5/E7S6).
+  E7S5's `start` spawns `supervise` with stderr INHERITED (the
+  supervised chain must outlive its spawner — a pipe owned by `start`
+  would panic every later lifecycle write; the user's terminal keeps the
+  lines visible). The log-file layout + the start-failure state file
+  stay follow-ups (E7S6).
 - **Data dir (PROVISIONAL until E7S6):** `--data-dir` or the E7S1
   provisional platform dir; the start-check probes that dir's
   `server.sock`; the SHORT temp dirs (the E7S1 socket-path rule) the e2e

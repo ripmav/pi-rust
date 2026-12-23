@@ -16,8 +16,10 @@
 //!
 //! **Lifecycle (D29):** `serve` runs FOREGROUND — no daemonizing, no
 //! detach, no supervisor (that is E7S3); the worker lifecycle is E7S4
-//! (D26a — see below), the control CLI (`start/stop/restart/list/paths`) stays
-//! E7S5, the file-layout rework stays E7S6 (the provisional data-dir
+//! (D26a — see below), the control CLI (`start/stop/restart/list/paths`)
+//! is E7S5 ([`crate::server_control`] — it wraps `serve`/`supervise`;
+//! the channel gained `list`+`paths` for it), the file-layout rework
+//! stays E7S6 (the provisional data-dir
 //! from E7S1 stays, see below). Graceful shutdown on SIGINT/SIGTERM
 //! (Windows: the console ctrl-c event) stops the serve loop and releases
 //! the lock ([`ServerChannel::release`](crate::server::ServerChannel::release)
@@ -48,7 +50,29 @@
 //! echo) + `status` as the USER-facing surface; E7S4 added the internal
 //! worker-control set (`worker.spawn` + `worker.hello`/`heartbeat`/
 //! `event`/`stop`/`crash` — the IPC surface, not user-facing commands);
-//! the full control surface stays E7S5.
+//! E7S5 grew the user-facing set with `list` (the session listing — the
+//! existing [`crate::session::list_roots`] over the daemon's store roots,
+//! the `--list-sessions` field set) + `paths` (the resolved paths as the
+//! daemon resolves them TODAY — the provisional E7S1 dirs; the E7S6
+//! layout rework is not pre-implemented). The control CLI that drives
+//! them ([`crate::server_control`] `start/stop/restart/list/paths`;
+//! `status` stays E7S2) is E7S5 — `stop` is NOT a channel command (the
+//! supervisor's pid file is the stop handle — D-2/D-4).
+//!
+//! **`list`/`paths` payload shapes** (the E7S5 contract, documented here
+//! as the field sets grow):
+//!
+//! - `list`: a JSON ARRAY of session objects — one per session file
+//!   under the store roots, the `--list-sessions` NDJSON row's field set
+//!   (`file`, `id`, `cwd`, `name`, `parentSession`, `updated`,
+//!   `entries`; D-5 — the existing listing's shape, most recently
+//!   modified first).
+//! - `paths`: an object — `data_dir`, `agent_dir`, `settings_path`
+//!   (`<agent_dir>/settings.json`), `mcp_path` (`<agent_dir>/mcp.json`),
+//!   `auth_path` (`<agent_dir>/auth.json`), `store_path` (the primary
+//!   root), `store_roots` (every root scanned) and `socket`
+//!   (`<data_dir>/server.sock` — the channel's logical path; on Windows
+//!   the pipe name's hash input, the E7S1 posture).
 //!
 //! **Status payload field set** (the `status` answer's `data`; open per
 //! D27, documented here as the contract):
@@ -75,7 +99,8 @@
 //! dir (the e2e drives it).
 //!
 //! **Out of this story (per the epic — E7S2's own scope note):**
-//! supervisor/detach/backoff (E7S3), the control CLI (E7S5),
+//! supervisor/detach/backoff (E7S3), the control CLI (E7S5 — landed;
+//! the daemon's part of it is the `list`/`paths` handlers above),
 //! file-layout rework (E7S6), the session-store bridge (E7S7). Session/
 //! worker spawning + IPC WAS out of E7S2 (the daemon's hold is lean,
 //! D28) — it landed with E7S4 (the worker lifecycle above); the pi-rust
@@ -107,7 +132,7 @@ worker lifecycle (E7S4 — D26a): one worker process per session
 (`worker.spawn` over the channel), idle-stop, crash cleanup (the server
 keeps serving). Stop it with SIGINT/SIGTERM (Windows: ctrl-c) — the
 graceful shutdown releases the lock. The control CLI
-(start/stop/restart/list/paths) lands with E7S5.
+(start/stop/restart/list/paths) drives it (E7S5).
 
 Options:
   --data-dir <dir>     the private data dir holding server.sock (default: the
@@ -184,6 +209,48 @@ impl DaemonHold {
             "session_count": crate::session::list_roots(&self.store_roots).len(),
         })
     }
+
+    /// The `list` payload (E7S5 — the D27 command set's growth): a JSON
+    /// ARRAY of session objects — the `--list-sessions` NDJSON row's
+    /// field set (`file`/`id`/`cwd`/`name`/`parentSession`/`updated`/
+    /// `entries` — D-5: the existing listing's shape, most recently
+    /// modified first), read on demand through the SAME listing
+    /// (unreadable/unparseable files skipped there — the `status`
+    /// payload's rule, one source for both counts).
+    pub fn sessions_payload(&self) -> Value {
+        json!(crate::session::list_roots(&self.store_roots)
+            .iter()
+            .map(|s| json!({
+                "file": s.path.to_string_lossy(),
+                "id": s.id,
+                "cwd": s.cwd,
+                "name": s.name,
+                "parentSession": s.parent_session,
+                "updated": s.updated,
+                "entries": s.entries,
+            }))
+            .collect::<Vec<_>>())
+    }
+
+    /// The `paths` payload (E7S5): the resolved paths AS THE DAEMON
+    /// RESOLVES THEM TODAY — the provisional E7S1 dirs (the E7S6 layout
+    /// rework is not pre-implemented): the data dir, the agent dir, the
+    /// config-path components (`settings.json`/`mcp.json`/`auth.json`
+    /// under the agent dir — the files the config/auth code reads), the
+    /// store roots and the socket path (the channel's logical path — on
+    /// Windows the pipe name's hash input, the E7S1 posture).
+    pub fn paths_payload(&self) -> Value {
+        json!({
+            "data_dir": self.data_dir.display().to_string(),
+            "agent_dir": self.agent_dir.display().to_string(),
+            "settings_path": self.agent_dir.join("settings.json").display().to_string(),
+            "mcp_path": self.agent_dir.join("mcp.json").display().to_string(),
+            "auth_path": self.agent_dir.join("auth.json").display().to_string(),
+            "store_path": self.store_roots.first().map(|p| p.display().to_string()),
+            "store_roots": self.store_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "socket": crate::server::socket_path(&self.data_dir).display().to_string(),
+        })
+    }
 }
 
 /// Milliseconds of precision for the uptime seconds (the payload stays
@@ -192,10 +259,10 @@ fn round_ms(secs: f64) -> f64 {
     (secs * 1000.0).round() / 1000.0
 }
 
-/// The channel handler (D27: `ping` + `status`; E7S4: the worker-control
+/// The channel handler (D27: `ping` + `status`; E7S5: `list` + `paths`
+/// — the user-facing control surface's queries; E7S4: the worker-control
 /// commands + `worker.spawn` — the internal IPC surface; anything else
-/// is a typed unknown-command error — the user-facing control surface
-/// stays E7S5).
+/// is a typed unknown-command error).
 fn handle(daemon: &DaemonHold, workers: &WorkerRegistry, req: Request) -> Response {
     match req.command.as_str() {
         "ping" => Response::ok(req.id, "ping", Some(json!({"pong": true, "pid": daemon.pid}))),
@@ -207,6 +274,12 @@ fn handle(daemon: &DaemonHold, workers: &WorkerRegistry, req: Request) -> Respon
             payload["worker_count"] = json!(workers.worker_count());
             Response::ok(req.id, "status", Some(payload))
         }
+        // E7S5: the control CLI's queries — the session listing (the
+        // existing listing over the daemon's store roots) + the resolved
+        // paths (as the daemon resolves them today; the E7S6 rework is
+        // not pre-implemented).
+        "list" => Response::ok(req.id, "list", Some(daemon.sessions_payload())),
+        "paths" => Response::ok(req.id, "paths", Some(daemon.paths_payload())),
         "worker.spawn" => match param_str(&req, "session") {
             Ok(session) => match workers.spawn(&session) {
                 Ok(spawned) => Response::ok(
@@ -283,7 +356,7 @@ fn handle(daemon: &DaemonHold, workers: &WorkerRegistry, req: Request) -> Respon
         other => Response::err(
             req.id,
             other,
-            format!("unknown command {other} — the server answers ping, status and the worker-control set (the control surface lands with E7S5)"),
+            format!("unknown command {other} — the server answers ping, status, list, paths and the worker-control set"),
         ),
     }
 }
@@ -801,6 +874,69 @@ mod tests {
         );
         assert!(!bad.success);
         assert!(bad.error.unwrap().contains("no valid session id"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_list_and_paths_handlers_answer_the_control_surface() {
+        // E7S5: the D27 set's growth — `list` + `paths` over the same
+        // hold (the e2e drives them through the real channel).
+        let (dir, agent, hold) = hold_with_sessions("e7s5", 2);
+        let workers = test_registry(&dir, &agent);
+        // list: the array of the --list-sessions field set (2 real
+        // files — the store written through the v3 writer).
+        let list = handle(&hold, &workers, Request::new("list", json!({})));
+        assert!(list.success);
+        let arr = list.data.unwrap().as_array().expect("array").clone();
+        assert_eq!(arr.len(), 2);
+        for s in &arr {
+            for key in [
+                "file",
+                "id",
+                "cwd",
+                "name",
+                "parentSession",
+                "updated",
+                "entries",
+            ] {
+                assert!(s.get(key).is_some(), "the row lacks {key}: {s}");
+            }
+        }
+        // The count matches the status payload's (one listing source —
+        // the same `list_roots` call backs both).
+        let st = handle(&hold, &workers, Request::new("status", json!({})));
+        assert_eq!(st.data.unwrap()["session_count"], json!(arr.len()));
+        // paths: the resolved set (the provisional dirs as-is — E7S6 is
+        // not pre-implemented).
+        let paths = handle(&hold, &workers, Request::new("paths", json!({})));
+        assert!(paths.success);
+        let p = paths.data.unwrap();
+        for key in [
+            "data_dir",
+            "agent_dir",
+            "settings_path",
+            "mcp_path",
+            "auth_path",
+            "store_path",
+            "store_roots",
+            "socket",
+        ] {
+            assert!(p.get(key).is_some(), "the payload lacks {key}: {p}");
+        }
+        assert_eq!(PathBuf::from(p["data_dir"].as_str().unwrap()), dir);
+        assert_eq!(PathBuf::from(p["agent_dir"].as_str().unwrap()), agent);
+        assert_eq!(
+            PathBuf::from(p["socket"].as_str().unwrap()),
+            dir.join("server.sock")
+        );
+        assert_eq!(
+            PathBuf::from(p["settings_path"].as_str().unwrap()),
+            agent.join("settings.json")
+        );
+        assert_eq!(
+            PathBuf::from(p["auth_path"].as_str().unwrap()),
+            agent.join("auth.json")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

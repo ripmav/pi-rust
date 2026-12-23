@@ -251,6 +251,19 @@ subcommands:
                             run the server under the E7S3 supervisor: detaches, leads a process
                             group, restarts the serve child after a crash (backoff 1/2/4/8/16 s),
                             refuses a start that will not come up; stop it with SIGINT/SIGTERM
+  start [--data-dir <dir>] [--agent-dir <dir>] [--session-dir <dir>]
+                            start the server under the supervisor (E7S5): refuses when a server is
+                            already managed (pid file live or the channel answers), spawns
+                            `supervise`, waits until the server serves (exit 0)
+  stop [--data-dir <dir>]
+                            stop the supervised server (E7S5): SIGTERM to the supervisor (POSIX) or
+                            a stop-request file it polls (Windows); waits for exit + lock release
+  restart [--data-dir <dir>] [--agent-dir <dir>] [--session-dir <dir>]
+                            stop (if running) then start (E7S5) — from cold: plain start
+  list [--data-dir <dir>] [--json]
+                            ask the running server for its session list (E7S5; exit 1 when none runs)
+  paths [--data-dir <dir>] [--json]
+                            ask the running server for its resolved paths (E7S5; exit 1 when none runs)
 
 env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR (session dir, upstream name), PI_OFFLINE (offline mode marker), PI_RUST_SIDECAR (sidecar entry), PI_RUST_NODE (node binary).
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
@@ -334,8 +347,9 @@ pub async fn run() -> Result<i32> {
     }
     // E7S2: `pi-rust serve` — the server daemon (foreground per D29; the
     // socket lock + the lean hold + ping/status per D27/D28) and
-    // `pi-rust status` — its client. The control CLI (start/stop/
-    // restart/list/paths) stays E7S5; D27–D29 stay open for confirmation.
+    // `pi-rust status` — its client. The control CLI that wraps them
+    // (start/stop/restart/list/paths) landed with E7S5 (the dispatch
+    // below); D27–D29 stay open for confirmation.
     if args.first().map(String::as_str) == Some("serve") {
         return crate::server_cli::serve(&args[1..]).await;
     }
@@ -345,7 +359,7 @@ pub async fn run() -> Result<i32> {
     // E7S4: `pi-rust __worker` — the HIDDEN worker mode (D31, open:
     // assumed (a)): the same binary spawned as one session's worker
     // process (D26a crash boundary). Internal — NOT in --help (the
-    // worker mode is not user-facing; the control CLI is E7S5).
+    // worker mode is not user-facing; the control CLI is E7S5, below).
     if args.first().map(String::as_str) == Some("__worker") {
         return crate::worker::worker_main(&args[1..]).await;
     }
@@ -353,9 +367,29 @@ pub async fn run() -> Result<i32> {
     // it WRAPS the E7S2 `serve` daemon (the child holds the store +
     // the channel), leads its process group, restarts it after a crash
     // (1/2/4/8/16 s backoff), refuses a start that will not come up.
-    // The control CLI (start/stop/restart/list/paths) stays E7S5.
+    // The control CLI (start/stop/restart/list/paths) wraps THIS since
+    // E7S5 (the dispatch below).
     if args.first().map(String::as_str) == Some("supervise") {
         return crate::server_supervisor::supervise(&args[1..]).await;
+    }
+    // E7S5: `pi-rust start|stop|restart|list|paths` — the control CLI
+    // (D-2: process control around the supervisor + channel queries;
+    // the pid file <data-dir>/supervisor.pid is the stop handle — the
+    // stop-request file is the Windows cross-process stop).
+    if args.first().map(String::as_str) == Some("start") {
+        return crate::server_control::start(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("stop") {
+        return crate::server_control::stop(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("restart") {
+        return crate::server_control::restart(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("list") {
+        return crate::server_control::list(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("paths") {
+        return crate::server_control::paths(&args[1..]);
     }
     let mut ext_dirs: Vec<String> = Vec::new();
     let mut agent_dir: Option<PathBuf> = None;
