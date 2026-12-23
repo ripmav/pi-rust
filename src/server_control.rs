@@ -33,8 +33,12 @@
 //! the reason are surfaced (the supervisor's own refusal lines went to
 //! the inherited stderr) → exit 1. The poll ceiling ([`START_DEADLINE`],
 //! 90 s) covers the 1/2/4/8/16 s backoff + the start-check; in practice
-//! the supervisor resolves within ~35 s on every path (it refuses or
-//! serves or gives up — the ceiling is the safety net).
+//! the supervisor resolves within ~35 s on the COMMON paths (it refuses,
+//! serves, or gives up — the review Q5: the exotic child that stays
+//! alive near the start-check timeout on every retry can push the
+//! resolution past the ceiling — 6 × 30 s checks + 31 s of waits ≈
+//! 211 s; the deadline message is then the safety net, and it is safe +
+//! actionable: the supervisor keeps running, `pi-rust stop` reaches it).
 //!
 //! **`stop [--data-dir]`:** reads `<data-dir>/supervisor.pid` (the
 //! supervisor's E7S5 contract — the private 0700 data dir, trust = the
@@ -52,13 +56,17 @@
 //! there is no supervised process for `stop` to stop (documented
 //! limit). **The pid-reuse limit:** a recorded pid reused by an
 //! unrelated process reads as live — the stop then signals/writes for a
-//! process that is not the supervisor; the bounded wait ends with the
-//! timeout message (the recorded pid is gone from the supervisor's
-//! side). The window needs the OS to recycle the exact pid while the
-//! data dir still holds its file — documented, not solved here (the
-//! E7S1 trust model: the 0700 dir's owner is the threat model's only
-//! actor). `stop` never removes the pid file (the supervisor's
-//! removal + the stale-pid cleanup own that — `stop` stays a reader).
+//! process that is not the supervisor: if the reused process SURVIVES
+//! the ask, the bounded wait ends with the timeout message; if it dies
+//! from it (or was already gone), the wait reads the dead pid + the
+//! released channel and `stop` reports success having stopped nothing
+//! (the review Q4 — the old "ends with the timeout message" claim was
+//! accurate only for the surviving case). The window needs the OS to
+//! recycle the exact pid while the data dir still holds its file —
+//! documented, not solved here (the E7S1 trust model: the 0700 dir's
+//! owner is the threat model's only actor). `stop` never removes the
+//! pid file (the supervisor's removal + the stale-pid cleanup own that
+//! — `stop` stays a reader).
 //!
 //! **`restart [--data-dir] [--agent-dir] [--session-dir]`:** stop (if
 //! running) then start; cold → plain start; the exit code is start's.
@@ -105,11 +113,14 @@ use crate::server::{exchange, provisional_data_dir, socket_path, Exchange, Reque
 use crate::server_supervisor::{process_alive, read_supervisor_pid, request_stop};
 
 /// The serving poll ceiling for `start` (the scope's ~90 s: the
-/// supervisor resolves within ~35 s on every path — it refuses a
+/// supervisor resolves within ~35 s on the COMMON paths — it refuses a
 /// silent start at [`START_CHECK_TIMEOUT`
 /// (`crate::server_supervisor`)], retries failed starts on the TRIES
-/// schedule, or serves; the ceiling is the safety net for loaded
-/// runners).
+/// schedule, or serves; the review Q5: an exotic child alive near the
+/// start-check timeout on EVERY retry can exceed the ceiling (~211 s) —
+/// the ceiling stays the safety net for loaded runners and that case,
+/// and its message is actionable: the supervisor keeps running,
+/// `pi-rust stop` reaches it).
 const START_DEADLINE: Duration = Duration::from_secs(90);
 
 /// The gap between `start`'s serving polls (the supervisor's

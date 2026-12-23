@@ -559,6 +559,76 @@ fn e2e_start_check_refuses_a_build_that_will_not_start() {
     // re-kill).
 }
 
+/// The start-check Died path RESTORED (the bug-review Q3): a serve
+/// child that DIES BEFORE SERVING ends the supervision with the
+/// child's exit code — a REGULAR FILE at `<data-dir>/server.sock` (the
+/// data dir is fine — the supervisor's E7S5 pid phase passes; the
+/// serve child's E7S1 probe bails "is not a socket"). Since E7S5 the
+/// S-02 refusal lands at the supervisor's OWN pid phase (the broken
+/// dir refused BEFORE any spawn), so the start_check → Died →
+/// Action::End(code) → exit wiring lost its e2e — this restores it.
+/// POSIX-only: the Windows channel is a named pipe whose name is a
+/// hash of the socket path — a file at the path is inert there (the
+/// child would serve over the pipe; the `ensure_agent_dir` test's own
+/// comment records the divergence).
+#[test]
+#[cfg(unix)]
+fn e2e_a_child_that_dies_before_serving_ends_with_the_child_code() {
+    let data_dir = temp_dir("died");
+    // The regular file at the socket path (the E7S1 probe: "is not a
+    // socket; remove it if no pi-rust server runs there").
+    std::fs::write(socket_path(&data_dir), b"not a socket").unwrap();
+    let agent_dir = temp_dir("died-agent");
+    let mut cmd = Command::new(BIN);
+    cmd.args(["supervise", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let started = Instant::now();
+    let mut sup = supervise_child(cmd, data_dir.clone(), agent_dir.clone(), true);
+    // The supervisor must END (refuse) — within the bound (the first
+    // start dies in milliseconds; the p4 shape ends with the child's
+    // code — a retry loop would take ~31 s and fails the bound).
+    let status = sup.wait_exit_bounded(REFUSAL_TIMEOUT);
+    assert!(
+        !status.success(),
+        "the refusal exits non-zero (the start-check): {status}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the supervisor ends with the child's exit code (p4 parity)"
+    );
+    // The refusal names it: the supervisor's OWN line (the "refusing"
+    // wording — the first-start death) AND the child's reason on the
+    // inherited stderr ("is not a socket" — the probe's bail: the child
+    // died at the take for exactly this reason).
+    let stderr_text = sup.stderr_text();
+    assert!(
+        stderr_text.contains("refusing"),
+        "the refusal names it: {stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("is not a socket"),
+        "the child's own reason is on the inherited stderr: {stderr_text}"
+    );
+    // The bound: the refusal was immediate (the child died in
+    // milliseconds — no TRIES loop: a FIRST start that dies before
+    // serving is the refusal, not a retry).
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the refusal was immediate (elapsed {:?})",
+        started.elapsed()
+    );
+    // The Drop guard removes the dirs (the supervisor is reaped — no
+    // re-kill; the "not a socket" file goes with the data dir).
+}
+
 /// The duplicate-supervisor regression (bug-review finding 1): a SECOND
 /// `supervise` on the SAME data dir must be REFUSED, not looped. Since
 /// E7S5 the refusal is STRONGER and lands EARLIER: the supervisor

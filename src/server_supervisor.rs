@@ -38,8 +38,10 @@
 //! while the serve child crash-loops (the poller is independent of the
 //! child's state). The poller runs on EVERY platform (the POSIX path is
 //! the safety net + the cross-platform e2e coverage of the Windows
-//! mechanism); a stop request found at startup is cleared (it targeted
-//! the supervisor that owned the dir when it was written). The pid file
+//! mechanism); a stop request found at startup is cleared AFTER a
+//! successful pid claim (it targeted the supervisor that owned the dir
+//! when it was written — and a REFUSED second supervisor must not clear
+//! the LIVE first one's ask, the review Q1). The pid file
 //! lives in the private (0700) data dir — the trust is the OS user (the
 //! E7S1 model, no token). The pid-reuse limit (a recorded pid reused by
 //! an unrelated process reads as live) is documented in
@@ -51,7 +53,13 @@
 //! `start` (a closed pipe would fail every later lifecycle write —
 //! `eprintln!` panics on a write error — and take the server down);
 //! the inherited stderr is the user's terminal or a file (the p4
-//! log-file layout stays an E7S6 follow-up).
+//! log-file layout stays an E7S6 follow-up). The inherited stderr still
+//! dies with its TERMINAL (bug-review r1 finding 3): POSIX `setsid`
+//! shields the chain from SIGHUP, but once the spawning tty is gone the
+//! inherited fd fails writes with EIO — an idle server survives
+//! (nothing writes), the next lifecycle/log write panics and takes the
+//! chain down (a graceful `stop` still succeeds — its file ops never
+//! touch stderr). Redirect stderr to a file until E7S6's log layout.
 //!
 //! **Detachment + process group (POSIX):** on startup the supervisor
 //! calls `setsid(2)` — it becomes its own session leader and thus leads
@@ -581,11 +589,15 @@ impl SupervisorState {
             }
             // The escalation: after the grace, SIGKILL the child pid if
             // it is still alive (kill(pid, 0) — a failed probe on one's
-            // OWN child means ESRCH: it is gone; the pid-reuse window
-            // is closed because the loop keeps the child unreaped until
-            // it ends). The pid is read NOW (the stopping flag is set —
-            // no new child is spawned after this point) and moved into
-            // the thread.
+            // OWN child means ESRCH: it is gone). The pid is read NOW
+            // (the stopping flag is set — no new child is spawned after
+            // this point) and moved into the thread. The record the pid
+            // comes from is cleared the moment the loop reaps a child —
+            // `Died` BEFORE the retry waits (bug-review r1 finding 1:
+            // pre-fix a pre-serving death kept the record through the
+            // gaps and this thread could SIGKILL a dead, possibly
+            // REUSED pid), served after the wait — so a stop landing in
+            // a retry gap reads NO child here.
             let pid = self.current_child_pid();
             std::thread::spawn(move || {
                 std::thread::sleep(SHUTDOWN_GRACE);
@@ -612,6 +624,21 @@ impl SupervisorState {
             0 => None,
             pid => Some(pid),
         }
+    }
+
+    /// Clears the child record — the loop's single clearing point (bug-
+    /// review r1 finding 1's root). A child that ended — died BEFORE
+    /// serving (`StartCheck::Died`, reaped by the start-check's
+    /// `try_wait`) OR ended after serving (reaped by the loop's wait) —
+    /// is no longer named. The stop paths (the Windows
+    /// [`terminate_recorded_child`], the POSIX escalation above) read
+    /// through [`current_child_pid`](Self::current_child_pid): with the
+    /// record cleared they find NO child — even across a retry gap.
+    /// (Pre-fix the `Died` arm kept the record through the `Action::Wait`
+    /// gaps — up to ~31 s across the schedule — and a stop landing there
+    /// could open/signal a dead, possibly REUSED pid.)
+    fn clear_child_pid(&self) {
+        self.child_pid.store(0, Relaxed);
     }
 }
 
@@ -671,11 +698,24 @@ pub(crate) fn stop_request_path(data_dir: &Path) -> PathBuf {
     data_dir.join(STOP_REQUEST_NAME)
 }
 
-/// The recorded supervisor pid (None = absent, unreadable or
-/// unparseable — the claim treats all three as "no live supervisor").
+/// The recorded supervisor pid (None = absent, unreadable, unparseable
+/// OR out of range — the claim treats all of them as "no live
+/// supervisor"). The range guard (bug-review r1 finding 2): a recorded
+/// `0` or a pid ≥ 2^31 is no process pid — POSIX `kill` reads 0 as the
+/// CALLER's process group (`kill(0, SIGTERM)` would signal the stop
+/// command's own shell job) and anything ≥ 2^31 wraps negative through
+/// `as c_int` (a group/broadcast signal); rejecting them here keeps
+/// every consumer (`request_stop`'s SIGTERM, `process_alive`'s probe,
+/// the claim's stale cleanup) single-process. A tampered pid file is
+/// outside the 0700-dir trust model (self-harm only) — the guard is
+/// the belt that keeps the documented single-process limit honest.
 pub(crate) fn read_supervisor_pid(data_dir: &Path) -> Option<u32> {
     let content = std::fs::read_to_string(supervisor_pid_path(data_dir)).ok()?;
-    content.split_whitespace().next()?.parse().ok()
+    let pid: u32 = content.split_whitespace().next()?.parse().ok()?;
+    if pid == 0 || pid >= 1 << 31 {
+        return None;
+    }
+    Some(pid)
 }
 
 /// What claiming the pid file decided (the second-supervisor refusal —
@@ -805,10 +845,16 @@ fn spawn_stop_poller(data_dir: PathBuf, state: Arc<SupervisorState>) -> Result<(
 /// Terminates the recorded serve child by pid (the E7S5 Windows stop
 /// path — the poller calls it AFTER [`SupervisorState::stop`]; the
 /// ctrl-c path does NOT (the console reaches the child there — the
-/// E7S3 behaviour stays)). The pid-reuse window (the child dies AND is
-/// reaped AND its pid is reused between the record and the open) is the
-/// same theoretical class as the POSIX escalation's documented one —
-/// microseconds wide, and Windows does not recycle a pid immediately.
+/// E7S3 behaviour stays)). The record is cleared the moment the loop
+/// reaps a child ([`SupervisorState::clear_child_pid`] — `Died`: BEFORE
+/// the retry waits; served: after the wait), so the "no child right
+/// now" guard below holds across a backoff/retry gap; the residual
+/// pid-reuse window is the instant between a child's death and the
+/// loop's clearing (the loop reaps promptly — microseconds wide), the
+/// same documented class as the POSIX escalation's (Windows does not
+/// recycle a pid immediately). Pre-fix the `Died` arm kept the record
+/// through the retry gaps — a stop landing there could open/signal a
+/// dead, possibly REUSED pid (bug-review r1 finding 1).
 #[cfg(windows)]
 fn terminate_recorded_child(state: &SupervisorState) {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -890,16 +936,19 @@ pub async fn supervise(args: &[String]) -> Result<i32> {
     // "before the child spawn" — the refusals must land before any
     // spawn): the dir first (0700 when pi-rust creates it — the same
     // rule the child's take follows; a dir that cannot work refuses
-    // here with the start-check wording), then a leftover stop request
-    // cleared (it targeted the supervisor that owned the dir when it
-    // was written), then the pid claim.
+    // here with the start-check wording), then the pid claim; a leftover
+    // stop request is cleared only AFTER a successful claim (the review
+    // Q1: pre-fix the removal ran BEFORE the claim — a REFUSED second
+    // supervisor deleted a stop.request pending for the LIVE first one.
+    // A successful #2 clearing its predecessor's request post-claim is
+    // equally correct: the predecessor is gone — that is why the claim
+    // succeeded).
     crate::server::ensure_data_dir(&data_dir).with_context(|| {
         format!(
             "the data dir {} cannot work — refusing to start a build that will not start",
             data_dir.display()
         )
     })?;
-    let _ = std::fs::remove_file(stop_request_path(&data_dir));
     match claim_supervisor_pid_file(&data_dir)? {
         PidClaim::Claimed => {}
         PidClaim::LiveOther(pid) => {
@@ -910,6 +959,7 @@ pub async fn supervise(args: &[String]) -> Result<i32> {
             return Ok(1);
         }
     }
+    let _ = std::fs::remove_file(stop_request_path(&data_dir));
     // Resolve the data dir ONCE (the child must not re-resolve a
     // different one — the start-check probes THIS dir's channel).
     let parsed = SuperviseArgs {
@@ -980,6 +1030,14 @@ fn run_supervision(parsed: SuperviseArgs, state: Arc<SupervisorState>) -> Result
                 say(&format!("the server serves (pid {})", child.id()));
             }
             StartCheck::Died(status) => {
+                // The child is dead AND REAPED (the start-check's
+                // `try_wait`): the record must not name it through the
+                // `Action::Wait` retry gaps — a stop landing there (the
+                // Windows terminate / the POSIX escalation) would
+                // open/signal a dead, possibly REUSED pid (bug-review r1
+                // finding 1). The served path clears the record the same
+                // way after its wait.
+                state.clear_child_pid();
                 let ended = Ended {
                     code: status.code().unwrap_or(1),
                     served: false,
@@ -1041,7 +1099,7 @@ fn run_supervision(parsed: SuperviseArgs, state: Arc<SupervisorState>) -> Result
                 return Err(e).context("waiting for the serve child");
             }
         };
-        state.child_pid.store(0, Relaxed);
+        state.clear_child_pid();
         if state.stopping.load(Relaxed) {
             say("the server was stopped — releasing");
             return Ok(0);
@@ -1329,6 +1387,63 @@ mod tests {
             "our own pid file is removed"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The out-of-range recorded pid (bug-review r1 finding 2): `0` —
+    /// POSIX `kill(0, …)` signals the CALLER's process group — and any
+    /// pid ≥ 2^31 (which wraps negative through `as c_int` → a
+    /// group/broadcast signal) read as UNPARSEABLE: the stale-cleanup
+    /// path owns them (the claim REPLACES the file — pre-fix `0` read
+    /// as a LIVE recorded pid, because `kill(0, 0)` probes the caller's
+    /// own group → `LiveOther(0)` → a refusal no start could recover
+    /// from). A normal pid reads.
+    #[test]
+    fn an_out_of_range_recorded_pid_reads_as_unparseable() {
+        let dir = temp_dir("pidrange");
+        let contents = ["0\n", "2147483648\n", "4294967295\n"]; // u32::MAX
+        for content in contents {
+            std::fs::write(supervisor_pid_path(&dir), content.as_bytes()).unwrap();
+            assert_eq!(
+                read_supervisor_pid(&dir),
+                None,
+                "{content:?} is not a recordable pid"
+            );
+            // The stale cleanup owns it: the claim REPLACES the file.
+            assert_eq!(claim_supervisor_pid_file(&dir).unwrap(), PidClaim::Claimed);
+        }
+        // A normal pid still reads (the guard is the range, not the parse).
+        std::fs::write(supervisor_pid_path(&dir), b"4242\n").unwrap();
+        assert_eq!(read_supervisor_pid(&dir), Some(4242));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pre-serving death clears the child record (bug-review r1
+    /// finding 1): the `Died` arm's first act and the served path's
+    /// clearing go through the SAME named root — afterwards the stop
+    /// paths (the Windows `terminate_recorded_child`, the POSIX
+    /// escalation) read NO child, even across a retry gap (pre-fix a
+    /// child that died BEFORE serving kept its pid recorded through the
+    /// `Action::Wait` gaps — up to ~31 s across the schedule — and a
+    /// stop landing there could open/signal a dead, possibly REUSED
+    /// pid). The wiring itself is the one-line call at the `Died` arm;
+    /// the state root is what every stop path consumes.
+    #[test]
+    fn a_child_that_died_before_serving_is_not_named_by_the_stop_paths() {
+        let state = SupervisorState::new(false);
+        // The spawn records the child (`spawn_serve_child`).
+        state.child_pid.store(4242, Relaxed);
+        assert_eq!(state.current_child_pid(), Some(4242));
+        // The Died arm (pre-serving, reaped by the start-check) and the
+        // served path clear through the same root:
+        state.clear_child_pid();
+        assert_eq!(
+            state.current_child_pid(),
+            None,
+            "a reaped child is not named — a retry gap reads no child"
+        );
+        // Idempotent (a repeated clear / a second stop changes nothing).
+        state.clear_child_pid();
+        assert_eq!(state.current_child_pid(), None);
     }
 
     /// The POSIX stop mechanism: SIGTERM to the recorded pid (the E7S3

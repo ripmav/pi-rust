@@ -20,23 +20,40 @@
 //! matrix is `docs/tests/e7s5-server-control-cli.md`.
 //!
 //! Harness notes:
-//! - Every `pi-rust` invocation captures stdout through a pipe and
-//!   stderr through a TEMP FILE — `start` spawns `supervise` with stderr
-//!   INHERITED (the supervised chain must outlive its spawner — a pipe
-//!   owned by the CLI process would fail every later lifecycle write),
-//!   and a pipe would block the capture's EOF on the success path; the
-//!   file has no EOF semantics and the capture stays clean on every
-//!   path (the refusal tests additionally assert the lines the
-//!   supervisor itself wrote there).
+//! - Every `pi-rust` invocation captures stdout AND stderr through
+//!   TEMP FILES, and the wait is BOUNDED (the bug-5 fixes — run
+//!   51359294143: the windows-latest suite burned 31 min in an
+//!   unbounded `wait_with_output` on a `start` call; 3 of the 5 tests
+//!   passed, the 2 invoking `pi-rust start` hung). The pipe lesson:
+//!   `start` spawns `supervise` with stderr INHERITED (the supervised
+//!   chain must outlive its spawner — a pipe owned by the CLI process
+//!   would fail every later lifecycle write), and a stdout PIPE never
+//!   reaches EOF on Windows when the CLI spawns the long-lived chain —
+//!   CreateProcess hands every inheritable handle to the child (POSIX's
+//!   CLOEXEC discipline does not exist there), so the pipe's write end
+//!   survives inside `supervise`/`serve` after `start` exits and the
+//!   capture's read blocks forever. A file has no EOF semantics; the
+//!   bounded wait (the per-invocation [`RUN_CLI_TIMEOUT`]) fails the
+//!   test naming the invocation instead of hanging the suite (the
+//!   product's own worst paths sit below it: start ≤ ~95 s, stop ≤
+//!   ~35 s). The refusal tests additionally assert the lines the
+//!   supervisor itself wrote to the stderr file.
 //! - The serve pid comes from the `status` payload / the start
 //!   confirmation; the supervisor pid from `<data-dir>/supervisor.pid`
 //!   (the contract's name — pinned here, the E7S3 module owns the code).
 //! - Platform gating follows the e7s3 pattern: the POSIX signal/group
 //!   assertions are `#[cfg(unix)]`; the stop-request mechanism is
 //!   cross-platform (the poller); the Windows pid liveness uses
-//!   `tasklist` (the e7s3 `hard_kill_pid` posture's reader twin).
+//!   `tasklist /FO CSV` with the pid matched as a WHOLE second field
+//!   (the e7s3 `hard_kill_pid` posture's reader twin — the old
+//!   digits-matching-anywhere reading false-positived on the mem-usage
+//!   column, the bug-review question 7; a spawn failure or a non-zero
+//!   exit reads as NOT alive, never a silent "alive").
 //! - Determinism on loaded CI runners: every wait polls with a generous
-//!   budget (30 s ready / 10 s gone); no long sleeps.
+//!   budget (30 s ready / 10 s gone / 120 s per invocation); no long
+//!   sleeps — and every wait is BOUNDED with a failure message naming
+//!   the phase: the [`phase`] markers turn any bounded failure into a
+//!   named phase (cargo prints a failed test's captured output).
 
 use pi_rust::server::{exchange, socket_path, Exchange, Request, ServerChannel, Take};
 use serde_json::{json, Value};
@@ -53,12 +70,29 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// bounded its own wait — this is the test's independent proof).
 const GONE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The per-invocation bound for one `pi-rust` call (bug-5 fix — run
+/// 51359294143's windows hang): every CLI path is bounded in the
+/// product itself (start ≤ ~95 s — the 90 s serving deadline + one
+/// probe; stop ≤ ~35 s — the 30 s stop deadline + a probe), so a call
+/// past this bound is hung — the child is killed and the test FAILS
+/// naming the invocation. A test fails in ~2 min, never hangs.
+const RUN_CLI_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The per-phase progress marker (bug-5 instrumentation): cargo prints
+/// a FAILED test's captured output, so the markers turn any bounded
+/// failure into a named phase (run 51359294143 showed 31 minutes of
+/// silence after "running 5 tests" — the markers say exactly where the
+/// test was). Cheap: one `eprintln!` per phase.
+fn phase(what: &str) {
+    eprintln!("[e7s5] phase: {what}");
+}
+
 /// A SHORT temp dir on purpose (the E7S1 rule — the data dir + the
 /// server's temporary socket name must fit the socket-path limit; the
 /// symlink fix is E7S6's): `pi-e7s5-e2e-<tag>-<6hex>` is ≤ 25 for every
-/// BINDING tag below (`lc`/`pid`/`stf`/`uns` — temp ≤ 100, margin ≥ 3);
-/// the agent dirs never bind (the socket lives in the data dir). The 6
-/// hex digits keep the dirs unique per run.
+/// BINDING tag below (`lc`/`pid`/`stf`/`uns`/`srq` — temp ≤ 100, margin
+/// ≥ 3); the agent dirs never bind (the socket lives in the data dir).
+/// The 6 hex digits keep the dirs unique per run.
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "pi-e7s5-e2e-{}-{}",
@@ -131,12 +165,25 @@ fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(not(unix))]
     {
+        // `tasklist /FO CSV` — the pid matched as a WHOLE second CSV
+        // field: the old digits-matching-anywhere reading
+        // false-positived on the mem-usage column ("12,345 K" contains
+        // "1234" — the bug-review question 7 → a flaky "alive" →
+        // `wait_gone` burned its bound on a dead pid). A spawn failure
+        // or a non-zero exit reads as NOT alive (never a silent
+        // "alive" — the post-wait assertion is the honest proof).
         let out = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output();
         match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
             Err(_) => false,
+            Ok(o) if !o.status.success() => false,
+            Ok(o) => {
+                let needle = format!(",\"{pid}\",");
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|line| line.contains(&needle))
+            }
         }
     }
 }
@@ -177,12 +224,14 @@ fn write_sessions(agent_dir: &Path, specs: &[(&str, Option<&str>)]) {
     }
 }
 
-/// One `pi-rust` invocation: stdout captured through a pipe, stderr
-/// through a temp file (the `start`-spawns-`supervise`-with-inherited-
-/// stderr shape — a pipe would block the capture's EOF on the success
-/// path; the file has no EOF semantics). The env markers are removed
-/// (the e7s2/e7s3 posture — the explicit `--data-dir`/`--agent-dir`
-/// flags drive the run).
+/// One `pi-rust` invocation: stdout AND stderr captured through temp
+/// FILES (the bug-5 fixes — see the module doc's harness notes: a
+/// stdout pipe never reaches EOF on Windows when the CLI spawns the
+/// long-lived supervise chain — the inherited-handle leak — and an
+/// unbounded wait hangs the suite), the wait BOUNDED by
+/// [`RUN_CLI_TIMEOUT`]. The env markers are removed (the e7s2/e7s3
+/// posture — the explicit `--data-dir`/`--agent-dir` flags drive the
+/// run).
 struct CliOut {
     success: bool,
     code: Option<i32>,
@@ -191,27 +240,50 @@ struct CliOut {
 }
 
 fn run_cli(args: &[&str]) -> CliOut {
-    let err_path = std::env::temp_dir().join(format!(
-        "pi-e7s5-err-{}.log",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
+    let tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let out_path = std::env::temp_dir().join(format!("pi-e7s5-out-{tag}.log"));
+    let err_path = std::env::temp_dir().join(format!("pi-e7s5-err-{tag}.log"));
+    let out_file = std::fs::File::create(&out_path).expect("create the stdout capture");
     let err_file = std::fs::File::create(&err_path).expect("create the stderr capture");
-    let child = Command::new(BIN)
+    let mut child = Command::new(BIN)
         .args(args)
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("PI_CODING_AGENT_SESSION_DIR")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file))
         .spawn()
         .expect("spawn pi-rust");
-    let out = child.wait_with_output().expect("wait for pi-rust");
+    // The BOUNDED wait (bug-5 fix): try_wait polling — on expiry the
+    // child is killed and the failure names the invocation (the
+    // [`phase`] markers printed above say where the test was). Killing
+    // the CLI does NOT reach a detached supervise chain — the Cleanup
+    // guard's stop backstop owns that on a failed test.
+    let deadline = Instant::now() + RUN_CLI_TIMEOUT;
+    let status = loop {
+        match child.try_wait().expect("try_wait on pi-rust") {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "pi-rust {args:?} did not exit within {RUN_CLI_TIMEOUT:?} — killed \
+                         (the phase markers above name where the test hung)"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
     let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
     let _ = std::fs::remove_file(&err_path);
     CliOut {
-        success: out.status.success(),
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        success: status.success(),
+        code: status.code(),
+        stdout,
         stderr,
     }
 }
@@ -282,8 +354,8 @@ fn wait_ready(data_dir: &Path, mut child: Option<&mut Child>) -> Value {
 
 /// Waits until a spawned child exits within `bound` (the e7s3 refusal
 /// bound's shape — a process still running past the bound fails the
-/// test).
-fn wait_exit_bounded(child: &mut Child, bound: Duration) -> ExitStatus {
+/// test; `what` names the phase in the failure).
+fn wait_exit_bounded(child: &mut Child, bound: Duration, what: &str) -> ExitStatus {
     let deadline = Instant::now() + bound;
     loop {
         match child.try_wait().expect("try_wait on the child") {
@@ -291,7 +363,7 @@ fn wait_exit_bounded(child: &mut Child, bound: Duration) -> ExitStatus {
             None => {
                 assert!(
                     Instant::now() < deadline,
-                    "the child is still running after {bound:?}"
+                    "{what}: the child is still running after {bound:?}"
                 );
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -435,6 +507,7 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
 
     // A1: the cold start — exit 0, the confirmation names the serve pid,
     // the pid file names the supervisor.
+    phase("lifecycle: cold start — pi-rust start spawned, awaiting the serving confirmation");
     let started = run_cli(&["start", "--data-dir", &dir, "--agent-dir", &agent]);
     assert!(
         started.success,
@@ -444,6 +517,7 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
     let pid1 = confirmation_pid(&started.stdout);
     let sup_pid = read_pid_file(&data_dir).expect("the pid file names the supervisor");
     assert!(pid_alive(sup_pid), "the recorded supervisor is alive");
+    phase("lifecycle: start confirmed (serve pid {pid1}, supervisor pid {sup_pid}) — status/list/paths queries");
 
     // A4 (regression): `status` answers — the payload's pid is the
     // confirmation's pid; the store is the fixture's.
@@ -537,6 +611,7 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
     // A1's second half: the second `start` while running → exit 1, the
     // clear "already runs" message (the channel-answering case; the
     // pid-file-live-but-silent case is the next test).
+    phase("lifecycle: second start — expecting the 'already runs' refusal");
     let second = run_cli(&["start", "--data-dir", &dir, "--agent-dir", &agent]);
     assert_eq!(second.code, Some(1), "the second start refuses");
     assert!(
@@ -547,6 +622,7 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
 
     // A3: `restart` — the NEW serving server (the pid changes; the
     // store survives; the queries still answer).
+    phase("lifecycle: restart — expecting a NEW serving server");
     let restarted = run_cli(&["restart", "--data-dir", &dir, "--agent-dir", &agent]);
     assert!(
         restarted.success,
@@ -567,8 +643,11 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
         3
     );
 
+    phase("lifecycle: restart confirmed (serve pid {pid2}) — queries over the new server");
+
     // A2: `stop` — exit 0; the supervisor AND the serve child are gone;
     // the pid file is gone; the lock is released and re-takeable.
+    phase("lifecycle: stop — expecting supervisor + child gone, lock released");
     let stopped = run_cli(&["stop", "--data-dir", &dir]);
     assert!(
         stopped.success,
@@ -594,6 +673,7 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
     );
     assert_channel_released(&data_dir);
     assert_lock_retakeable(&data_dir);
+    phase("lifecycle: supervisor + child gone, lock released — not-running / no-server exit codes");
 
     // A2's tail: `stop` when not running → exit 1, the clear message.
     let stop_again = run_cli(&["stop", "--data-dir", &dir]);
@@ -616,6 +696,7 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
     }
 
     // A3's tail: `restart` from cold = start (a NEW pid, serving).
+    phase("lifecycle: cold restart = start");
     let cold = run_cli(&["restart", "--data-dir", &dir, "--agent-dir", &agent]);
     assert!(
         cold.success,
@@ -627,6 +708,7 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
     assert_eq!(status_json(&data_dir)["pid"], json!(pid3));
     // The guard's stop (the Drop-less explicit tail — the dirs go with
     // the guard regardless).
+    phase("lifecycle: final stop");
     let stopped3 = run_cli(&["stop", "--data-dir", &dir]);
     assert!(
         stopped3.success,
@@ -653,6 +735,7 @@ fn e2e_start_refuses_when_pid_file_live_and_socket_silent() {
     // The live-pid refusal: the channel is silent (no server was ever
     // started — the crash-loop shape), the pid file names a LIVE
     // process (the test's own — the trust is the OS user, the 0700 dir).
+    phase("pid-file: live-pid refusal — start must refuse");
     std::fs::write(
         supervisor_pid_file(&data_dir),
         format!("{}\n", std::process::id()),
@@ -678,6 +761,7 @@ fn e2e_start_refuses_when_pid_file_live_and_socket_silent() {
     // The stale-pid cleanup: a DEAD recorded pid is replaced — `start`
     // proceeds (the crash-loop case's mirror: a crashed supervisor's
     // leftover does not block the next start).
+    phase("pid-file: stale-pid cleanup — start must proceed + replace the file");
     let dead = dead_pid();
     std::fs::write(supervisor_pid_file(&data_dir), format!("{dead}\n")).unwrap();
     let started = run_cli(&["start", "--data-dir", &dir, "--agent-dir", &agent]);
@@ -691,6 +775,7 @@ fn e2e_start_refuses_when_pid_file_live_and_socket_silent() {
     assert_ne!(sup_pid, dead, "the stale file was replaced");
     assert!(pid_alive(sup_pid), "the new supervisor is alive");
     // Cleanup (the guard-less explicit stop — the test owns the dirs).
+    phase("pid-file: cleanup stop");
     let stopped = run_cli(&["stop", "--data-dir", &dir]);
     assert!(stopped.success, "the stop exits 0: {}", stopped.stderr);
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -714,6 +799,7 @@ fn e2e_stop_request_file_stops_the_supervisor_gracefully() {
     let _cleanup = Cleanup::new(data_dir.clone(), agent_dir.clone());
     // `supervise` spawned directly (the e7s3 harness shape — the test
     // holds the Child; the pid file + the stop file are the contract's).
+    phase("stop-request: spawning supervise directly");
     let mut child = Command::new(BIN)
         .args([
             "supervise",
@@ -732,6 +818,7 @@ fn e2e_stop_request_file_stops_the_supervisor_gracefully() {
     let payload = wait_ready(&data_dir, Some(&mut child));
     let serve_pid = payload["pid"].as_u64().expect("the payload's pid") as u32;
     let sup_pid = read_pid_file(&data_dir).expect("the pid file names the supervisor");
+    phase("stop-request: serving confirmed — writing the stop.request");
 
     // The stop request (what `stop` writes on Windows — the poller
     // consumes it on every platform).
@@ -739,7 +826,12 @@ fn e2e_stop_request_file_stops_the_supervisor_gracefully() {
 
     // The supervisor exits CLEAN (0 — the graceful path; the bound is
     // the loaded-runner posture).
-    let status = wait_exit_bounded(&mut child, READY_TIMEOUT);
+    phase("stop-request: waiting for the supervisor's clean exit");
+    let status = wait_exit_bounded(
+        &mut child,
+        READY_TIMEOUT,
+        "the stop request did not stop the supervisor",
+    );
     assert!(
         status.success(),
         "the graceful stop exits clean (got {status})"
@@ -755,12 +847,71 @@ fn e2e_stop_request_file_stops_the_supervisor_gracefully() {
     );
     // The serve child is gone + the channel released + the lock
     // re-takeable (the cross-platform proofs).
+    phase("stop-request: supervisor gone — child gone, channel released, lock retakeable");
     wait_gone(serve_pid);
     assert!(!pid_alive(serve_pid), "the serve child is gone");
     assert_channel_released(&data_dir);
     assert_lock_retakeable(&data_dir);
     let _ = std::fs::remove_dir_all(&data_dir);
     let _ = std::fs::remove_dir_all(&agent_dir);
+}
+
+/// The startup-cleanup ordering (the review Q1): a REFUSED second
+/// supervisor must NOT delete a `stop.request` pending for the LIVE
+/// first supervisor — pre-fix the removal ran BEFORE the pid claim, so
+/// the refusal's own startup deleted the live supervisor's stop ask (a
+/// `stop` then timed out on a healthy server). The fix clears the
+/// request only AFTER a successful claim. Deterministic shape: the pid
+/// file names a live stand-in (the test's own pid — the trust is the OS
+/// user, the 0700 dir) with a stop.request beside it; the second
+/// `supervise` refuses at the claim and the request SURVIVES.
+#[test]
+fn e2e_a_refused_second_supervisor_keeps_a_pending_stop_request() {
+    let data_dir = temp_dir("srq");
+    // NOTE: no Cleanup guard — the pid file names a stand-in (the test
+    // process), NOT a live supervisor: the guard's CLI-stop backstop
+    // would signal the harness itself. The refused `supervise` spawns
+    // nothing and exits immediately (no orphan to guard); the cleanup
+    // is explicit (a mid-test panic leaks the temp dir — harmless).
+    std::fs::write(
+        supervisor_pid_file(&data_dir),
+        format!("{}\n", std::process::id()),
+    )
+    .unwrap();
+    std::fs::write(
+        stop_request_file(&data_dir),
+        format!("{}\n", std::process::id()),
+    )
+    .unwrap();
+    phase("srq: spawning the second supervise — expecting the pid-claim refusal");
+    let mut child = Command::new(BIN)
+        .args(["supervise", "--data-dir", &data_dir.display().to_string()])
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pi-rust supervise");
+    let status = wait_exit_bounded(&mut child, READY_TIMEOUT, "the refused second supervisor");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the second supervisor refuses at the pid claim"
+    );
+    phase("srq: refusal done — asserting the pending stop.request survived");
+    assert!(
+        stop_request_file(&data_dir).exists(),
+        "the REFUSED second supervisor kept the stop request pending for the live \
+         first supervisor (pre-fix the startup cleanup deleted it before the claim)"
+    );
+    assert!(
+        supervisor_pid_file(&data_dir).exists(),
+        "the refusal changed nothing else (the stand-in pid file stays)"
+    );
+    let _ = std::fs::remove_file(stop_request_file(&data_dir));
+    let _ = std::fs::remove_file(supervisor_pid_file(&data_dir));
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 /// The documented limit: a server answering WITHOUT a live supervisor
@@ -774,6 +925,7 @@ fn e2e_stop_refuses_an_unsupervised_server() {
     let agent_dir = temp_dir("uns-agent");
     let dir = data_dir.display().to_string();
     let agent = agent_dir.display().to_string();
+    phase("unsupervised: spawning the foreground serve");
     let serve = Command::new(BIN)
         .args(["serve", "--data-dir", &dir, "--agent-dir", &agent])
         .env_remove("PI_CODING_AGENT_DIR")
@@ -797,6 +949,7 @@ fn e2e_stop_refuses_an_unsupervised_server() {
     );
     // No pid file exists (the foreground serve never wrote one).
     assert!(read_pid_file(&data_dir).is_none());
+    phase("unsupervised: ready — stop/restart must refuse");
 
     let stopped = run_cli(&["stop", "--data-dir", &dir]);
     assert_eq!(
@@ -820,6 +973,7 @@ fn e2e_stop_refuses_an_unsupervised_server() {
     // The foreground server kept serving (the refusal did not disturb
     // it) — then the test stops it (the e7s2 pattern: POSIX SIGTERM,
     // Windows kill — the kernel frees the pipe's name).
+    phase("unsupervised: stopping the foreground serve");
     let payload = status_json(&data_dir);
     assert!(payload["pid"].is_number());
     #[cfg(unix)]
@@ -854,6 +1008,7 @@ fn e2e_stop_refuses_an_unsupervised_server() {
 /// spawn).
 #[test]
 fn e2e_control_help_is_clean() {
+    phase("help: every control subcommand --help");
     for (cmd, usage) in [
         ("start", "Usage: pi-rust start"),
         ("stop", "Usage: pi-rust stop"),
