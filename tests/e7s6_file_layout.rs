@@ -237,6 +237,25 @@ fn link_name(data_dir: &Path) -> String {
     hex[..16].to_string()
 }
 
+/// The macOS link folder — the REAL per-user temporary folder
+/// (`getconf DARWIN_USER_TEMP_DIR` + the family): the product reads NO
+/// variable on macOS (p4's rule — its darwin branch precedes the
+/// XDG_RUNTIME_DIR branch), so the test's fake stand-in is never
+/// consulted there and the link lands HERE (bug-round-1 CI-1 — the test
+/// must assert + clean up where the product ACTUALLY places it). The
+/// trust check mirrors the product's (getconf's output is another
+/// program's); the hash name is deterministic per data dir — safe.
+#[cfg(target_os = "macos")]
+fn macos_link_folder() -> PathBuf {
+    let out = std::process::Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .expect("running getconf DARWIN_USER_TEMP_DIR");
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(said.starts_with('/'), "getconf said {said:?}");
+    PathBuf::from(said).join("pi-rust")
+}
+
 /// The platform's default STATE/CACHE kinds under a home (the layout
 /// table — the XDG vars are removed by [`TestEnv::apply`], so these are
 /// the pinned defaults; macOS reads no variable).
@@ -484,15 +503,7 @@ fn e2e_a_deep_data_dir_serves_and_answers_through_the_short_link() {
     // safe to assert + clean up there.
     phase("assert: the short link");
     #[cfg(target_os = "macos")]
-    let folder = {
-        let out = std::process::Command::new("/usr/bin/getconf")
-            .arg("DARWIN_USER_TEMP_DIR")
-            .output()
-            .expect("running getconf DARWIN_USER_TEMP_DIR");
-        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        assert!(said.starts_with('/'), "getconf said {said:?}");
-        PathBuf::from(said).join("pi-rust")
-    };
+    let folder = macos_link_folder();
     #[cfg(not(target_os = "macos"))]
     let folder = runtime.join("pi-rust");
     let link = folder.join(link_name(&data));
@@ -649,6 +660,15 @@ fn e2e_a_supervised_start_and_stop_round_trip_through_a_deep_data_dir() {
     assert!(!after.success, "no server answers after the stop");
 
     cleanup.done();
+    // The macOS link lives in the REAL per-user temp folder (outside the
+    // test's root): the supervised run MAKES one (the deep data dir is
+    // over the limit) even though this test asserts no link — remove it
+    // explicitly (bug-round-1 CI-1's note: a leftover would litter the
+    // per-user temp; the next run remakes it anyway — deterministic
+    // hash name — but the test leaves no litter). Linux's link sits
+    // under `root` (removed with it).
+    #[cfg(target_os = "macos")]
+    let _ = std::fs::remove_file(macos_link_folder().join(link_name(&data)));
     let _ = std::fs::remove_dir_all(&root);
 }
 
