@@ -3,9 +3,12 @@
 //! WP11/E5S14: the crate grew a lib target so programs can embed an agent
 //! session in-process — [`sdk`] is the curated public API (the Rust
 //! counterpart of the upstream `createAgentSession` TypeScript SDK, see
-//! `docs/sdk.md`). The rest of the modules stay crate-private: the SDK is
-//! the only supported embedding surface, and the CLI/RPC/TUI surfaces keep
-//! using the internals through the `pi-rust` binary.
+//! `docs/sdk.md`). E7S1 added [`server`], the p4 server-architecture
+//! foundation (the private socket channel, ADR 0008) — public as the
+//! namespace the E7 stories build on (and the E7 integration tests drive).
+//! The rest of the modules stay crate-private: the SDK is the only
+//! supported embedding surface for agent sessions, and the CLI/RPC/TUI
+//! surfaces keep using the internals through the `pi-rust` binary.
 
 pub(crate) mod agent;
 pub(crate) mod auth;
@@ -42,6 +45,11 @@ pub(crate) mod tui;
 
 /// The in-process embedding SDK (WP11/E5S14).
 pub mod sdk;
+
+/// The private server channel — the p4 server architecture foundation
+/// (E7S1, ADR 0008): unix domain socket / named pipe in a private data
+/// dir, NDJSON framing, the socket doubling as the single-instance lock.
+pub mod server;
 
 /// The CLI entry point — the `pi-rust` binary's `main` wraps this (the
 /// process-level `PI_*` markers stay in `main.rs`, next to `process::exit`).

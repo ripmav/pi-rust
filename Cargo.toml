@@ -37,3 +37,22 @@ rquickjs = "0.15.0"
 # (dlopen, manifest verification, the vtable trampolines) lives in pi-ext —
 # one FFI boundary owner.
 pi-ext = { path = "pi-ext" }
+
+[target.'cfg(windows)'.dependencies]
+# E7S1 — FLAGGED new dependency (the one expected exception to stdlib-first,
+# per the WP brief): Windows named pipes have NO std binding, and the p4
+# channel needs one (local-pipe.ts). windows-sys is the raw Win32 surface,
+# feature-gated to exactly the pipe calls the channel makes. Windows-only
+# target: the Linux/macOS builds never compile or link it.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    # REQUIRED despite no security API being called: windows-sys 0.61 gates
+    # CreateFileW / CreateNamedPipeW behind Win32_Security (their signatures
+    # carry *const SECURITY_ATTRIBUTES). Removing it (completeness review F2)
+    # broke the Windows build — fix-round-1 restored it (verified via the
+    # x86_64-pc-windows-msvc cross-check).
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+] }
