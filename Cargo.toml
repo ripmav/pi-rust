@@ -44,7 +44,7 @@ pi-ext = { path = "pi-ext" }
 # channel needs one (local-pipe.ts). windows-sys is the raw Win32 surface,
 # feature-gated to exactly the pipe calls the channel makes. Windows-only
 # target: the Linux/macOS builds never compile or link it.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     # REQUIRED despite no security API being called: windows-sys 0.61 gates
     # CreateFileW / CreateNamedPipeW behind Win32_Security (their signatures
