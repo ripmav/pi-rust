@@ -75,7 +75,11 @@ const GONE_TIMEOUT: Duration = Duration::from_secs(10);
 /// product itself (start ≤ ~95 s — the 90 s serving deadline + one
 /// probe; stop ≤ ~35 s — the 30 s stop deadline + a probe), so a call
 /// past this bound is hung — the child is killed and the test FAILS
-/// naming the invocation. A test fails in ~2 min, never hangs.
+/// naming the invocation. A test fails in ~2 min, never hangs. The one
+/// composed worst case: `restart` = stop + start in ONE call (a stop near
+/// the 30 s deadline + a start near 90 s ≈ 121-122 s — marginally over
+/// this bound); no test drives it (restarts run against healthy/cold
+/// dirs — seconds); even then, a NAMED failure, not a hang.
 const RUN_CLI_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The per-phase progress marker (bug-5 instrumentation): cargo prints
@@ -402,8 +406,12 @@ fn assert_lock_retakeable(data_dir: &Path) {
 /// (a live supervisor the stop did not reach — TERM it; POSIX: the
 /// watcher kills the group), then the direct child's kill (the group
 /// form on POSIX — the e7s3 guard's order: a hard-killed supervisor must
-/// not orphan its serve child), then the dirs. No orphan leaks across a
-/// failed test on any platform.
+/// not orphan its serve child), then the dirs. What this guarantees is
+/// NO CROSS-TEST INTERFERENCE, not zero orphans: later tests use unique
+/// dirs (the 6-hex tags), so a leftover cannot collide with them — but
+/// the backstop relies on the product's graceful stop/TERM path, and a
+/// WEDGED supervisor on Windows (taskkill /F) orphans its serve child:
+/// the wedged-supervisor orphan class is documented, not prevented.
 struct Cleanup {
     data_dir: PathBuf,
     agent_dir: PathBuf,

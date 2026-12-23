@@ -912,13 +912,14 @@ fn detach_into_own_session() -> bool {
 // ── supervise (the entry) ────────────────────────────────────────────────
 
 /// `pi-rust supervise` — the detached supervisor (D30 entry). The E7S5
-/// pid phase runs FIRST (the data dir privately created, a leftover
-/// stop request cleared, `supervisor.pid` claimed — a live recorded pid
-/// refuses: exit 1; a dir that cannot work refuses with the start-check
-/// wording), then detaches (POSIX), spawns the `serve` child, restarts
-/// it after a crash (1/2/4/8/16 s backoff), refuses a start that will
-/// not come up, and kills the child's group on SIGINT/SIGTERM or a
-/// stop.request file. Exit codes per the repo convention: 0 clean (stop /
+/// pid phase runs FIRST (the data dir privately created — a dir that
+/// cannot work refuses with the start-check wording, `supervisor.pid`
+/// claimed — a live recorded pid refuses: exit 1, then a leftover stop
+/// request cleared only AFTER a successful claim — a refused #2 keeps
+/// the live #1's ask), then detaches (POSIX), spawns the `serve` child,
+/// restarts it after a crash (1/2/4/8/16 s backoff), refuses a start
+/// that will not come up, and kills the child's group on SIGINT/SIGTERM
+/// or a stop.request file. Exit codes per the repo convention: 0 clean (stop /
 /// graceful shutdown), the child's code on a start-check refusal (p4
 /// parity), 1 fatal (a spawn failure, a silent start, the pid-phase
 /// refusals). The pid file is removed on EVERY exit path (the own-pid
