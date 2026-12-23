@@ -223,22 +223,47 @@ pub fn data_dir_for(flag: Option<PathBuf>) -> Result<PathBuf> {
 /// the HOME dir or a FILESYSTEM ROOT (p4 `files.ts` `checkOwnPlace` —
 /// E7S6; the check runs on the REAL path, so a symlink to home is
 /// refused too).
+///
+/// The refusal runs BEFORE the create (bug-round-2 — windows L-04, CI
+/// run 51426783734): `ensure_agent_dir`'s `create_dir` on a WINDOWS
+/// drive root (`C:\`) fails with ACCESS_DENIED (os error 5 — the caller
+/// may not modify the drive root) instead of AlreadyExists, so an
+/// ensure-FIRST order died on the permission operation (`creating agent
+/// dir C:\: Access is denied`) before the typed refusal could fire —
+/// POSIX reaches the refusal either way (`mkdir("/")` → EEXIST). The
+/// check is best-effort on a NOT-yet-existing dir ([`check_own_place`]),
+/// so the first-run create is unchanged and the 0700 rule still applies
+/// when the dir is created.
 pub fn ensure_data_dir(path: &Path) -> Result<()> {
-    crate::config::ensure_agent_dir(path)?;
     // The home check is skipped (not failed) when `$HOME` cannot be
     // read: a `--data-dir` run under a HOME-less environment still gets
     // the root refusal.
-    check_own_place(path, home_dir().ok().as_deref())
+    check_own_place(path, home_dir().ok().as_deref())?;
+    crate::config::ensure_agent_dir(path)?;
+    Ok(())
 }
 
 /// p4's `checkOwnPlace`: the data dir must be a directory of pi-rust's
 /// own — not the home dir, not a filesystem's root (the PURE form —
 /// the home is given, so the refusals are testable without touching
 /// process env).
+///
+/// BEST-EFFORT on a path that does not exist YET (bug-round-2): the
+/// first-run data dir is not created when the check runs, and its
+/// canonicalize fails with NotFound — such a path is neither the home
+/// dir nor a filesystem root (both exist), so the check passes and the
+/// caller's ensure creates it (0700). Any OTHER canonicalize failure
+/// (an unresolvable component) still propagates with its context.
 fn check_own_place(path: &Path, home: Option<&Path>) -> Result<()> {
-    let real = path
-        .canonicalize()
-        .with_context(|| format!("resolving the real path of the data dir {}", path.display()))?;
+    let real = match path.canonicalize() {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("resolving the real path of the data dir {}", path.display())
+            });
+        }
+    };
     if let Some(home) = home {
         if let Ok(real_home) = home.canonicalize() {
             if real == real_home {
@@ -250,6 +275,10 @@ fn check_own_place(path: &Path, home: Option<&Path>) -> Result<()> {
             }
         }
     }
+    // The root check holds on the canonicalized form on EVERY platform:
+    // `parent()` is None when the LAST component is a root (std's rule,
+    // `Path::parent`), which covers POSIX `/` and the WINDOWS verbatim
+    // root `\\?\C:\` (canonicalize's shape for `C:\`) alike.
     if real.parent().is_none() {
         bail!(
             "the data dir {} is a filesystem root — pi-rust's data dir must be a directory of \
@@ -419,5 +448,52 @@ mod tests {
         check_own_place(&data, Some(&home)).unwrap();
         check_own_place(&data, None).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn check_own_place_skips_a_not_yet_existing_dir() {
+        // The best-effort half (bug-round-2): the first-run data dir
+        // does not exist yet when the refusal check runs — such a path
+        // is neither the home dir nor a filesystem root (both exist),
+        // so the check PASSES and the caller's ensure creates it (the
+        // 0700 rule applies on the create — pinned in
+        // `ensure_data_dir_is_private_and_idempotent`, whose first call
+        // now takes this very path). An ensure-first-then-check order
+        // would have refused a missing path with the canonicalize
+        // error instead — the first-run create would break.
+        let root =
+            std::env::temp_dir().join(format!("pi-rust-e7s6-own-missing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let missing = root.join("not-yet-created");
+        check_own_place(&missing, Some(&home)).unwrap();
+        check_own_place(&missing, None).unwrap();
+        // The create still works after the skip (the full first-run flow).
+        ensure_data_dir(&missing).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_drive_root_refusal_fires_before_the_create_on_windows() {
+        // bug-round-2's windows gate (CI run 51426783734, L-04): the
+        // ensure-first order died on `create_dir("C:\")` → ACCESS_DENIED
+        // (os error 5 — not AlreadyExists), so the typed refusal never
+        // fired. `C:\` canonicalizes to the verbatim root `\\?\C:\`
+        // (last component a root → `parent()` None), so the refusal
+        // fires — from `check_own_place` AND from `ensure_data_dir`
+        // itself (the refusal-before-the-create order, the regression
+        // pin for the fix).
+        let err = check_own_place(Path::new(r"C:\"), None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("filesystem root"),
+            "the root refusal: {err:#}"
+        );
+        let err = ensure_data_dir(Path::new(r"C:\")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("filesystem root"),
+            "the ensure-level refusal (before any create): {err:#}"
+        );
     }
 }
