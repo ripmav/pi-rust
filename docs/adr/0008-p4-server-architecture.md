@@ -22,6 +22,15 @@ The PO answered four decisions (D23–D26, 2026-12-15) that determine how p4's a
 - **D26a — worker topology: fork.** Each session's worker is a **forked process** (isolation + crash boundary, like p4), not an in-process task.
 - **D26b — session store: keep JSONL v3.** pi-rust's existing `src/session.rs` JSONL v3 store stays. A Durable-like store is adopted only if a later story needs it; E7S7 is a compat/migration story and optional.
 
+## Implementation decisions (2026-12-17, user-confirmed)
+
+Four finer-grained decisions for the E7 server scaffolding were raised during the E7S2/E7S3 implementation; the user confirmed all of them on 2026-12-17 (each option (a) — the lean split the code already implements):
+
+- **D27 — channel command set: minimal.** The E7S2 channel carries `ping` (liveness echo) + `status` (daemon identity, pid, uptime, data dir, store roots, session count); `start/stop/restart/list/paths` stay in E7S5 (the control CLI).
+- **D28 — the daemon's hold is lean.** The daemon holds the session store (JSONL v3, D26b) + the agent-dir as managed objects and reports them in `status`; the session/worker lifecycle stays in E7S4 (D26a).
+- **D29 — `serve` runs foreground.** The e2e spawns it as a managed child; backgrounding/detaching comes with E7S3 (the supervisor), like the p4 split — `serve` does not self-daemonize.
+- **D30 — `pi-rust supervise` is the spawnable supervisor entry.** The detached supervisor process itself (p4's shape); E7S5's user-facing `start/stop/restart/list/paths` wrap it.
+
 ## Consequences
 
 - E7 stays a testable scaffolding epic; the full p4 product surface (web, multi-user, plugins) is deferred to follow-up epics rather than blocked on.
