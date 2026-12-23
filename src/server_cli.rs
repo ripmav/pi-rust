@@ -69,7 +69,9 @@
 //!   modified first).
 //! - `paths`: an object — `data_dir`, `agent_dir` (the CONFIG kind —
 //!   the agent dir, M-2), `state_dir` + `cache_dir` (the STATE/CACHE
-//!   kinds — mapped + reported, NOT created, M-3 — the E7S6 layout),
+//!   kinds — mapped + reported, NOT created, M-3 — the E7S6 layout;
+//!   null when home cannot be resolved — a HOME-less `--data-dir` run
+//!   degrades the REPORTED kinds, bug-round-1 #4),
 //!   `settings_path` (`<agent_dir>/settings.json`), `mcp_path`
 //!   (`<agent_dir>/mcp.json`), `auth_path` (`<agent_dir>/auth.json`),
 //!   `store_path` (the primary root), `store_roots` (every root scanned),
@@ -90,8 +92,8 @@
 //! | `uptime_s`      | number     | seconds since the server started (ms precision)   |
 //! | `data_dir`      | string     | the private data dir holding `server.sock`        |
 //! | `agent_dir`     | string     | the managed agent dir                             |
-//! | `state_dir`     | string     | the STATE kind (E7S6 — mapped, not created)       |
-//! | `cache_dir`     | string     | the CACHE kind (E7S6 — mapped, not created)       |
+//! | `state_dir`     | string/null | the STATE kind (E7S6 — mapped, not created; null under the HOME-less degradation — bug-round-1 #4) |
+//! | `cache_dir`     | string/null | the CACHE kind (E7S6 — mapped, not created; null under the same degradation) |
 //! | `store_path`    | string     | the primary session-store root (`store_roots[0]`, the default `<agent_dir>/sessions`) |
 //! | `store_roots`   | string[]   | every session-store root scanned (default + a settings/flag `sessionDir`; overlapping roots deduped — see `dedup_store_roots`) |
 //! | `session_count` | number     | session files under the roots (JSONL v3, D26b)    |
@@ -215,8 +217,19 @@ impl DaemonHold {
             "uptime_s": round_ms(self.started.elapsed().as_secs_f64()),
             "data_dir": self.layout.data.display().to_string(),
             "agent_dir": self.layout.config.display().to_string(),
-            "state_dir": self.layout.state.display().to_string(),
-            "cache_dir": self.layout.cache.display().to_string(),
+            // The E7S6 kinds: null when home cannot be resolved (a
+            // HOME-less `--data-dir` run degrades the REPORTED kinds —
+            // bug-round-1 #4; the human form renders `-`).
+            "state_dir": self
+                .layout
+                .state
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            "cache_dir": self
+                .layout
+                .cache
+                .as_ref()
+                .map(|p| p.display().to_string()),
             "store_path": self.store_roots.first().map(|p| p.display().to_string()),
             "store_roots": self.store_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "session_count": crate::session::list_roots(&self.store_roots).len(),
@@ -261,8 +274,17 @@ impl DaemonHold {
         json!({
             "data_dir": self.layout.data.display().to_string(),
             "agent_dir": self.layout.config.display().to_string(),
-            "state_dir": self.layout.state.display().to_string(),
-            "cache_dir": self.layout.cache.display().to_string(),
+            // Null under the same degradation as `status`'s kinds.
+            "state_dir": self
+                .layout
+                .state
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            "cache_dir": self
+                .layout
+                .cache
+                .as_ref()
+                .map(|p| p.display().to_string()),
             "settings_path": self.layout.config.join("settings.json").display().to_string(),
             "mcp_path": self.layout.config.join("mcp.json").display().to_string(),
             "auth_path": self.layout.config.join("auth.json").display().to_string(),
@@ -459,16 +481,35 @@ pub async fn serve(args: &[String]) -> Result<i32> {
     // The daemon reports the FULL layout (the E7S5 `paths` contract):
     // the override moves the DATA kind alone; state/cache stay canonical
     // (nothing creates or reads them — M-3).
-    let resolved = crate::server::layout::resolve(&agent_dir)?;
-    let data_dir = match parsed.data_dir {
-        Some(d) => d,
-        None => resolved.data.clone(),
+    //
+    // The resolution is LAZY (bug-round-1 #4): with --data-dir present,
+    // home is NOT hard-required — a stripped-env run (systemd/cron) must
+    // serve on its explicit dir (pre-E7S6 the provisional resolver ran
+    // only in the flag-ABSENT arm; an eager `resolve` here regressed
+    // that, and the managed `start` flow surfaced it as a misleading
+    // "refusing to start a build that will not start"). With the flag,
+    // state/cache resolve best-effort and DEGRADE (None — the reporters
+    // render them null/`-`) when home is unset; without the flag, the
+    // resolution is required exactly as before (the error propagates).
+    let (data_dir, state, cache) = match parsed.data_dir {
+        Some(d) => {
+            let best_effort = crate::server::layout::resolve(&agent_dir).ok();
+            (
+                d,
+                best_effort.as_ref().and_then(|l| l.state.clone()),
+                best_effort.as_ref().and_then(|l| l.cache.clone()),
+            )
+        }
+        None => {
+            let resolved = crate::server::layout::resolve(&agent_dir)?;
+            (resolved.data, resolved.state, resolved.cache)
+        }
     };
     let layout = Layout {
         config: agent_dir.clone(),
         data: data_dir.clone(),
-        state: resolved.state,
-        cache: resolved.cache,
+        state,
+        cache,
     };
     // The lock (the p4 bootstrap order: `server.sock` is taken FIRST —
     // it is the server's lock). A live holder → the refusal (exit 1).
@@ -833,8 +874,8 @@ mod tests {
             Layout {
                 config: agent.clone(),
                 data: dir.clone(),
-                state: dir.join("state"),
-                cache: dir.join("cache"),
+                state: Some(dir.join("state")),
+                cache: Some(dir.join("cache")),
             },
             vec![sessions.clone(), dir.join("custom")],
         );
@@ -1036,8 +1077,8 @@ mod tests {
                 Layout {
                     config: agent.clone(),
                     data: dir.clone(),
-                    state: dir.join("state"),
-                    cache: dir.join("cache"),
+                    state: Some(dir.join("state")),
+                    cache: Some(dir.join("cache")),
                 },
                 roots,
             );

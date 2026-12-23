@@ -706,7 +706,20 @@ mod tests {
         // The process env is SHARED across the suite's threads: the
         // fake HOME is restored afterwards (E7S6 — leaving it removed
         // broke any later reader of `$HOME`; the layout tests read it).
-        let original_home = std::env::var("HOME").ok();
+        // The restore is a DROP GUARD (bug-round-1 #8): a failing assert
+        // below must not leave HOME=fakehome for the rest of the
+        // lib-test process — the guard restores on EVERY exit path,
+        // panics included.
+        struct HomeGuard(Option<String>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(h) => std::env::set_var("HOME", h),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _home = HomeGuard(std::env::var("HOME").ok());
         std::env::set_var("HOME", "/tmp/fakehome-e5s21");
         assert_eq!(expand_tilde(Some("~")), Some("/tmp/fakehome-e5s21".into()));
         assert_eq!(
@@ -717,10 +730,6 @@ mod tests {
             normalized_session_dir(Some("~/sessions")).as_deref(),
             Some(std::path::Path::new("/tmp/fakehome-e5s21/sessions"))
         );
-        match original_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
     }
 
     #[test]

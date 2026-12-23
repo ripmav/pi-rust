@@ -19,9 +19,11 @@
 //!
 //! Harness notes (the e7s2/e7s5 patterns):
 //! - Every `pi-rust` invocation carries the TEST's env (HOME + the
-//!   private runtime dir move the layout under the test's dirs; the
-//!   runner's XDG data/state/cache + LOCALAPPDATA vars are REMOVED so
-//!   the reported defaults are the pinned ones) and captures stdout AND
+//!   private runtime dir move the layout under the test's dirs; on
+//!   Windows the child carries the test's USERPROFILE + LOCALAPPDATA —
+//!   the product's Windows env reads, bug-round-1 L-03/L-04; the
+//!   runner's XDG data/state/cache + LOCALAPPDATA vars would move the
+//!   reported defaults away) and captures stdout AND
 //!   stderr through TEMP FILES with a BOUNDED wait (the e7s5 bug-5 rule:
 //!   a stdout PIPE never reaches EOF when the CLI spawns the long-lived
 //!   chain — the handle-inheritance leak).
@@ -66,12 +68,17 @@ fn phase(what: &str) {
 /// The env every `pi-rust` invocation carries: HOME moves the layout's
 /// home under the test's dirs; `runtime` (POSIX) is the private
 /// `$XDG_RUNTIME_DIR` stand-in the short link lives under; the runner's
-/// XDG data/state/cache + LOCALAPPDATA vars are REMOVED (they would
-/// move the reported defaults) and the agent-dir env is removed (the
-/// flags decide).
+/// XDG data/state/cache vars are REMOVED (they would move the reported
+/// defaults) and the agent-dir env is removed (the flags decide).
+/// Windows (bug-round-1 L-03/L-04): the child carries the TEST's
+/// USERPROFILE (home_dir) + LOCALAPPDATA (the product honors it —
+/// absolute moves the kind, paths.md), else the runner's real values
+/// leak in. `home: None` strips HOME/USERPROFILE (the stripped-env
+/// case — bug-round-1 #4's regression).
 #[derive(Clone)]
 struct TestEnv {
-    home: PathBuf,
+    /// The fake home (None = the child env carries NO HOME/USERPROFILE).
+    home: Option<PathBuf>,
     runtime: Option<PathBuf>,
 }
 
@@ -79,13 +86,36 @@ impl TestEnv {
     /// The env on a child command (the test process's own env is never
     /// mutated — every decision travels on the child).
     fn apply(&self, cmd: &mut Command) {
-        cmd.env("HOME", &self.home)
-            .env_remove("XDG_DATA_HOME")
+        match &self.home {
+            Some(h) => {
+                cmd.env("HOME", h);
+            }
+            None => {
+                cmd.env_remove("HOME");
+            }
+        }
+        cmd.env_remove("XDG_DATA_HOME")
             .env_remove("XDG_STATE_HOME")
             .env_remove("XDG_CACHE_HOME")
-            .env_remove("LOCALAPPDATA")
             .env_remove("PI_CODING_AGENT_DIR")
             .env_remove("PI_CODING_AGENT_SESSION_DIR");
+        // Windows: the product's Windows branches read USERPROFILE
+        // (home_dir — src/server/layout.rs) and LOCALAPPDATA (the data
+        // base — absolute moves the kind, paths.md); the child carries
+        // the TEST's values (the fake home's), never the runner's.
+        if cfg!(windows) {
+            match &self.home {
+                Some(h) => {
+                    cmd.env("USERPROFILE", h)
+                        .env("LOCALAPPDATA", h.join("AppData").join("Local"));
+                }
+                None => {
+                    cmd.env_remove("USERPROFILE").env_remove("LOCALAPPDATA");
+                }
+            }
+        } else {
+            cmd.env_remove("LOCALAPPDATA");
+        }
         match &self.runtime {
             Some(r) => {
                 cmd.env("XDG_RUNTIME_DIR", r);
@@ -418,7 +448,7 @@ fn e2e_a_deep_data_dir_serves_and_answers_through_the_short_link() {
     let agent = root.join("ag");
     let data = deep_data_dir(&root, "dl");
     let env = TestEnv {
-        home: home.clone(),
+        home: Some(home.clone()),
         runtime: Some(runtime.clone()),
     };
     let mut cleanup = Cleanup::new(root.clone(), data.clone(), env.clone());
@@ -441,9 +471,29 @@ fn e2e_a_deep_data_dir_serves_and_answers_through_the_short_link() {
     cleanup.serve = Some(serve);
     assert!(status.get("pid").is_some(), "the status payload: {status}");
 
-    // The link: <runtime>/pi-rust/<sha256(data)[..16]> → the data dir;
-    // the folder is a user-owned 0700 dir.
+    // The link: <link folder>/pi-rust/<sha256(data)[..16]> → the data
+    // dir; the folder is a user-owned 0700 dir. The folder is the
+    // stand-in on Linux ($XDG_RUNTIME_DIR — the product's branch);
+    // macOS reads NO variable (p4's rule — the product's darwin branch
+    // precedes the XDG_RUNTIME_DIR branch) and uses the REAL per-user
+    // temporary folder (getconf DARWIN_USER_TEMP_DIR), so the test must
+    // assert where the product ACTUALLY placed the link (bug-round-1
+    // L-01: the fake stand-in is never consulted on macOS — the
+    // wait_ready pass-through proved the mechanism; only the assertion's
+    // location was wrong). The hash name is deterministic per data dir —
+    // safe to assert + clean up there.
     phase("assert: the short link");
+    #[cfg(target_os = "macos")]
+    let folder = {
+        let out = std::process::Command::new("/usr/bin/getconf")
+            .arg("DARWIN_USER_TEMP_DIR")
+            .output()
+            .expect("running getconf DARWIN_USER_TEMP_DIR");
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(said.starts_with('/'), "getconf said {said:?}");
+        PathBuf::from(said).join("pi-rust")
+    };
+    #[cfg(not(target_os = "macos"))]
     let folder = runtime.join("pi-rust");
     let link = folder.join(link_name(&data));
     assert!(link.is_symlink(), "the link exists: {}", link.display());
@@ -525,6 +575,12 @@ fn e2e_a_deep_data_dir_serves_and_answers_through_the_short_link() {
         serve.kill_and_reap();
     }
     cleanup.done();
+    // The macOS link lives in the REAL per-user temp folder (outside the
+    // test's root): remove it explicitly (a leftover would be remade on
+    // the next run anyway — deterministic hash name — but the test
+    // leaves no litter). Linux's link sits under `root` (removed with it).
+    #[cfg(target_os = "macos")]
+    let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -541,7 +597,7 @@ fn e2e_a_supervised_start_and_stop_round_trip_through_a_deep_data_dir() {
     let agent = root.join("ag");
     let data = deep_data_dir(&root, "sd");
     let env = TestEnv {
-        home: home.clone(),
+        home: Some(home.clone()),
         runtime: Some(runtime.clone()),
     };
     let mut cleanup = Cleanup::new(root.clone(), data.clone(), env.clone());
@@ -611,7 +667,7 @@ fn e2e_paths_and_status_report_the_canonical_layout() {
     let home = root.join("hm");
     std::fs::create_dir_all(&home).unwrap();
     let env = TestEnv {
-        home: home.clone(),
+        home: Some(home.clone()),
         runtime: None,
     };
     let serve = spawn_serve(&data, &agent, &env);
@@ -736,7 +792,7 @@ fn e2e_home_and_root_data_dirs_are_refused() {
     std::fs::create_dir_all(&home).unwrap();
     let agent = root.join("ag");
     let env = TestEnv {
-        home: home.clone(),
+        home: Some(home.clone()),
         runtime: None,
     };
 
@@ -781,6 +837,31 @@ fn e2e_home_and_root_data_dirs_are_refused() {
         );
     }
 
+    // The Windows root arm (bug-round-1 L-04's optional half — the
+    // reasoned-not-verified gap closed): `C:\` canonicalizes to itself
+    // and has no parent — the same `check_own_place` root refusal fires.
+    #[cfg(windows)]
+    {
+        phase("serve --data-dir C:\\");
+        let out = run_cli(
+            &[
+                "serve",
+                "--data-dir",
+                r"C:\",
+                "--agent-dir",
+                &agent.to_string_lossy(),
+            ],
+            &env,
+        );
+        assert!(!out.success, "the root data dir is refused");
+        assert_eq!(out.code, Some(1));
+        assert!(
+            out.stderr.contains("filesystem root"),
+            "the refusal names the case: {}",
+            out.stderr
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -805,7 +886,7 @@ fn e2e_a_deep_data_dir_works_on_windows_without_a_link() {
     }
     let data = data.join("data-final");
     let env = TestEnv {
-        home: home.clone(),
+        home: Some(home.clone()),
         runtime: None,
     };
     let serve = spawn_serve(&data, &agent, &env);
@@ -829,6 +910,218 @@ fn e2e_a_deep_data_dir_works_on_windows_without_a_link() {
     if let Some(mut serve) = cleanup.serve.take() {
         serve.kill_and_reap();
     }
+    cleanup.done();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Bug-round-1 #4 regression: a HOME-less env (the systemd/cron/stripped-
+/// env case) + explicit `--data-dir`/`--agent-dir` must SERVE — the
+/// layout resolution is LAZY (the flag wins; home is not hard-required),
+/// and the REPORTED state/cache kinds degrade (null — nothing creates or
+/// reads them, M-3). The child env strips HOME (Linux-testable: the
+/// finding's shape; Windows would strip USERPROFILE too, but the
+/// mechanism is the same `home_dir()` the pure resolver reads).
+#[cfg(unix)]
+#[test]
+fn e2e_serve_with_an_explicit_data_dir_needs_no_home() {
+    let root = root("nh");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let agent = root.join("ag");
+    let env = TestEnv {
+        home: None, // HOME/USERPROFILE stripped from the child env
+        runtime: None,
+    };
+    let serve = spawn_serve(&data, &agent, &env);
+    let status = wait_ready(&data, &env, Some(&serve));
+    let mut cleanup = Cleanup::new(root.clone(), data.clone(), env.clone()).with_serve(serve);
+
+    // The server serves on the explicit dir; the canonical resolution
+    // (home) is NOT required.
+    assert!(status.get("pid").is_some(), "the status payload: {status}");
+    assert_eq!(
+        Path::new(status["data_dir"].as_str().unwrap()),
+        data,
+        "the status data_dir: {status}"
+    );
+    // The degraded REPORTED kinds (bug-round-1 #4): home unset → the
+    // state/cache kinds have no default → null (the human form renders
+    // `-`); nothing was created for them (M-3 holds either way).
+    assert!(
+        status["state_dir"].is_null(),
+        "the degraded state kind: {status}"
+    );
+    assert!(
+        status["cache_dir"].is_null(),
+        "the degraded cache kind: {status}"
+    );
+
+    phase("teardown");
+    if let Some(mut serve) = cleanup.serve.take() {
+        serve.kill_and_reap();
+    }
+    cleanup.done();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Bug-round-1 #5 regression (the DISCRIMINATING shape): the wake must
+/// not depend on the short link still being there AND on an external
+/// connector happening to show up. A foreground (unsupervised) `serve` on
+/// a deep data dir → DELETE the link → SIGTERM the child DIRECTLY (no
+/// stop CLI, no supervisor, no ping probe to wake the loop): the serve
+/// child must still exit GRACEFULLY — [`ServerChannel::stop`]'s wake
+/// re-resolves (the link's hash name is deterministic — a remake is not
+/// stale), the accept loop ends, the socket file is RELEASED (exit 0).
+/// Pre-fix the wake failed silently (ENOENT ignored), the blocking
+/// accept loop never re-checked the stop flag, and the process ignored
+/// the signal — this test waits for an exit that never comes.
+/// Gated to Linux (the finding's linux-testable shape — the
+/// XDG_RUNTIME_DIR stand-in is the Linux link folder; macOS would need
+/// the real per-user temp folder's cleanup).
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_sigterm_exits_gracefully_when_the_link_was_deleted() {
+    let root = root("lw");
+    let runtime = private_dir(&root.join("rt"));
+    let home = root.join("hm");
+    std::fs::create_dir_all(&home).unwrap();
+    let agent = root.join("ag");
+    let data = deep_data_dir(&root, "lw");
+    let env = TestEnv {
+        home: Some(home.clone()),
+        runtime: Some(runtime.clone()),
+    };
+    let mut cleanup = Cleanup::new(root.clone(), data.clone(), env.clone());
+
+    let serve = spawn_serve(&data, &agent, &env);
+    let status = wait_ready(&data, &env, Some(&serve));
+    assert!(status.get("pid").is_some(), "the status payload: {status}");
+    cleanup.serve = Some(serve);
+
+    // The link exists (the setup); DELETE it mid-run (the macOS
+    // per-user-temp-cleanup shape — the link file's removal, not the
+    // data dir's).
+    phase("assert: delete the link mid-run");
+    let link = runtime.join("pi-rust").join(link_name(&data));
+    assert!(link.is_symlink(), "the link exists before the delete");
+    std::fs::remove_file(&link).unwrap();
+
+    // SIGTERM the child DIRECTLY — nothing else may connect (a `status`
+    // probe here would wake the loop through a recreated link and mask
+    // the wake's own failure).
+    phase("SIGTERM the serve child");
+    let pid = {
+        let ServeProc { child, .. } = cleanup.serve.as_mut().unwrap();
+        child.id()
+    };
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+
+    // The graceful exit: within a bounded wait, the child exits 0 (its
+    // own signal path) and RELEASES the socket file (the hard-kill
+    // signature is a stale file left behind + a process that never
+    // exits).
+    phase("assert: the graceful exit");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let outcome = loop {
+        let ServeProc { child, exited, .. } = cleanup.serve.as_mut().unwrap();
+        if let Some(status) = child.try_wait().expect("try_wait on the serve child") {
+            *exited = true;
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let status = outcome.unwrap_or_else(|| {
+        panic!(
+            "the serve child did not exit within 10 s of SIGTERM — the wake's \
+             re-resolve never reached the blocking accept loop"
+        )
+    });
+    assert!(status.success(), "the graceful exit is exit 0: {status:?}");
+    assert!(
+        !data.join("server.sock").exists(),
+        "the graceful exit RELEASED the socket file (the hard-kill signature \
+         is a stale file left behind)"
+    );
+
+    cleanup.done();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Bug-round-1 #5 regression (the reviewer's supervised shape): a
+/// supervised deep-dir run → DELETE the link mid-run → `stop` takes the
+/// server down GRACEFULLY (exit 0, "the server stopped", the socket
+/// file RELEASED — not the stale-file hard-kill signature). NOTE (the
+/// fix round's experiment): the stop CLI's own ping probe (every
+/// STOP_POLL = 100 ms) re-resolves through the link and wakes the
+/// accept loop on its own, so this outcome holds even WITHOUT the
+/// wake's re-resolve retry — the SUPERVISED path self-heals; the
+/// discriminating pin is
+/// `e2e_sigterm_exits_gracefully_when_the_link_was_deleted` (no
+/// external connector). This test pins the user-visible outcome the
+/// finding described (a future change to the stop-wait's probe or the
+/// grace would turn it red).
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_stop_wakes_the_server_even_when_the_link_was_deleted() {
+    let root = root("lw2");
+    let runtime = private_dir(&root.join("rt"));
+    let home = root.join("hm");
+    std::fs::create_dir_all(&home).unwrap();
+    let agent = root.join("ag");
+    let data = deep_data_dir(&root, "lw2");
+    let env = TestEnv {
+        home: Some(home.clone()),
+        runtime: Some(runtime.clone()),
+    };
+    let mut cleanup = Cleanup::new(root.clone(), data.clone(), env.clone());
+
+    phase("start");
+    let start = run_cli(
+        &[
+            "start",
+            "--data-dir",
+            &data.to_string_lossy(),
+            "--agent-dir",
+            &agent.to_string_lossy(),
+        ],
+        &env,
+    );
+    assert!(start.success, "start: {}{}", start.stdout, start.stderr);
+    let status = wait_ready(&data, &env, None);
+    assert!(status.get("pid").is_some(), "the status payload: {status}");
+
+    // The link exists (the setup); DELETE it mid-run (the Linux
+    // /run/user-removal-at-last-logout shape — the link folder's
+    // cleanup, not the data dir's).
+    phase("assert: delete the link mid-run");
+    let link = runtime.join("pi-rust").join(link_name(&data));
+    assert!(link.is_symlink(), "the link exists before the delete");
+    std::fs::remove_file(&link).unwrap();
+
+    // The stop: the server goes down GRACEFULLY — the socket file is
+    // RELEASED (removed by the exiting child), not left stale by a
+    // SIGKILL escalation.
+    phase("stop");
+    let stop = run_cli(&["stop", "--data-dir", &data.to_string_lossy()], &env);
+    assert!(stop.success, "stop: {}{}", stop.stdout, stop.stderr);
+    assert!(
+        stop.stdout.contains("the server stopped"),
+        "{}",
+        stop.stdout
+    );
+    assert!(
+        !data.join("server.sock").exists(),
+        "the graceful exit RELEASED the socket file (the hard-kill signature \
+         is a stale file left behind)"
+    );
+    let after = run_cli(&["status", "--data-dir", &data.to_string_lossy()], &env);
+    assert!(!after.success, "no server answers after the stop");
+
     cleanup.done();
     let _ = std::fs::remove_dir_all(&root);
 }

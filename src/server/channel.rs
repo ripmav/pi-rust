@@ -237,10 +237,30 @@ impl ServerChannel {
     /// Ends [`ServerChannel::serve`] (idempotent): sets the stop flag and
     /// wakes the accept loop with a self-connect (through the BIND
     /// ADDRESS — the real path may be too long to connect, E7S6). Errors
-    /// mean the loop already ended — fine.
+    /// mean the loop already ended — fine — with ONE retry on a failed
+    /// first connect (bug-round-1 #5): if the short link was DELETED
+    /// mid-run (Linux's `/run/user` removed at last logout; macOS's
+    /// per-user temp cleanup), the wake would never reach the blocking
+    /// accept loop and the process would ignore the shutdown signal
+    /// until some OTHER process happened to connect (the stop CLI's own
+    /// ping probe masks the supervised case — its probe re-resolves
+    /// through the link; an unsupervised `serve` has no such probe).
+    /// A link REMAKE is not stale (the hash name is deterministic per
+    /// data dir) — re-resolve (which remakes the link) and retry once,
+    /// so the wake is robust on its own.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.address);
+        if UnixStream::connect(&self.address).is_ok() {
+            return;
+        }
+        // The wake failed: the link may be gone — re-resolve (the
+        // deterministic hash name; [`bind_address`] remakes the link)
+        // and retry once. Still failing = the loop is already ended, or
+        // the data dir itself is gone — the caller's escalation owns
+        // that case (best effort, never a panic).
+        if let Ok(address) = bind_address(&self.path) {
+            let _ = UnixStream::connect(&address);
+        }
     }
 
     /// Removes the channel's socket file **only while it is still its

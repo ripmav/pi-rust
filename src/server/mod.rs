@@ -140,7 +140,8 @@ mod tests {
     #[test]
     fn ensure_data_dir_is_private_and_idempotent() {
         // The 0700 rule + the E7S6 refusals live in `layout` — pinned
-        // there (`layout::tests::ensure_data_dir_is_private_and_refuses_home_and_root`);
+        // there (`layout::tests::ensure_data_dir_is_private_and_idempotent`
+        // + `layout::tests::check_own_place_refuses_home_and_root`);
         // this keeps the re-export's idempotence for the channel callers.
         let dir =
             std::env::temp_dir().join(format!("pi-rust-e7s1-datadir-{}", uuid::Uuid::new_v4()));

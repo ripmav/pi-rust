@@ -79,9 +79,13 @@ pub struct Layout {
     /// the server state. Created privately (0700) on first use.
     pub data: PathBuf,
     /// The state kind (logs): mapped + reported, NOT created (M-3).
-    pub state: PathBuf,
+    /// `None` when home cannot be resolved (a HOME-less `--data-dir`
+    /// run — the kind has no default without a home; the reporters
+    /// render it null/`-`, nothing is created or read there).
+    pub state: Option<PathBuf>,
     /// The cache kind: mapped + reported, NOT created (M-3).
-    pub cache: PathBuf,
+    /// `None` under the same degradation as [`Layout::state`].
+    pub cache: Option<PathBuf>,
 }
 
 /// The process-env inputs the pure resolver reads (kept as RAW values —
@@ -124,8 +128,8 @@ pub fn layout_from(home: &Path, agent_dir: &Path, env: &PlatformEnv) -> Layout {
     Layout {
         config: agent_dir.to_path_buf(),
         data,
-        state,
-        cache,
+        state: Some(state),
+        cache: Some(cache),
     }
 }
 

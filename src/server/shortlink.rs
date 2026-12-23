@@ -110,7 +110,9 @@ fn socket_address_in(path: &Path, folder: Option<PathBuf>) -> Result<PathBuf> {
 
 /// The same name through the short link to the path's directory (the
 /// shared mechanics of the two resolvers): the link folder's absence
-/// and an over-long LINK are the two typed refusals (p4's wording).
+/// and a link folder too deep for the path or the take's temporary are
+/// the typed refusals (p4's wording shape — the early temporary price
+/// covers the linked socket path, always shorter).
 fn through_link(path: &Path, folder: Option<PathBuf>) -> Result<PathBuf> {
     let dir = path
         .parent()
@@ -127,17 +129,35 @@ fn through_link(path: &Path, folder: Option<PathBuf>) -> Result<PathBuf> {
             dir.display()
         );
     };
-    let linked = short_link_in(&folder, dir)?.join(file);
-    if linked.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
+    // Price the take's temporary through the link TOO (bug-round-1 #6 —
+    // p4's `checkSocketPaths` rule, linked shape): the linked socket is
+    // `<folder>/<16 hex>/<name>`, and the take's temporary
+    // (`.pi-tmp-<8 hex>-<name>`) sits in the SAME directory with a name
+    // 17 bytes longer than the socket's — so the temporary can overflow
+    // even when the linked socket fits, and the constraint is then the
+    // LINK FOLDER's depth, not the data dir's path (shortening the data
+    // dir would not help — the linked lengths depend on the folder).
+    // Refuse truthfully and EARLY (before any link is made); the
+    // temporary's length subsumes the socket's (always longer), so the
+    // price covers both.
+    let linked_temporary_len = folder.as_os_str().len() + 1 + 16 + 1 + 17 + file.len();
+    if linked_temporary_len > MAX_SOCKET_PATH_BYTES {
         bail!(
             "the socket path {} is {} bytes, longer than the {MAX_SOCKET_PATH_BYTES} this \
-             system allows, and so is its short link {}; use a data directory with a shorter \
-             path",
+             system allows, and the short link's folder {} is too deep for pi-rust's paths \
+             through it (the take's temporary name through the link would need \
+             {linked_temporary_len} bytes): the LINK FOLDER's depth is the constraint — a \
+             shorter data directory path does not shorten it; use a shallower link folder",
             path.display(),
             path.as_os_str().len(),
-            linked.display()
+            folder.display(),
         );
     }
+    let linked = short_link_in(&folder, dir)?.join(file);
+    debug_assert!(
+        linked.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
+        "the early price covers the linked path too"
+    );
     Ok(linked)
 }
 
@@ -495,6 +515,45 @@ mod tests {
         assert_eq!(std::fs::read_link(address.parent().unwrap()).unwrap(), data);
         assert_eq!(socket_address_in(&socket, Some(folder)).unwrap(), socket);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_linked_temporary_is_priced_too() {
+        // Bug-round-1 #6's window: the link folder deep enough that the
+        // linked SOCKET fits but the take's TEMPORARY (`.pi-tmp-<8
+        // hex>-`, 17 bytes longer than the socket's name) does not —
+        // `through_link` must refuse TRUTHFULLY (the link folder's depth
+        // is the constraint — a shorter data dir would not help) and
+        // EARLY (before any link is made). The folder below does NOT
+        // exist: the refusal is the depth one, not a filesystem error
+        // (and the folder is NOT created — the price runs first). The
+        // fits side of the boundary is the existing
+        // `bind_address_prices_the_temporary_budget_too` (a real private
+        // folder). The budget: folder_len = MAX - 29 → the linked
+        // socket would be exactly MAX (fits), the linked temporary
+        // folder + 35 + name (over — refused).
+        let folder = PathBuf::from(format!("/{}", "f".repeat(MAX_SOCKET_PATH_BYTES - 30)));
+        assert_eq!(folder.as_os_str().len(), MAX_SOCKET_PATH_BYTES - 29);
+        assert!(!folder.exists());
+        let socket = Path::new("/data")
+            .join("d".repeat(MAX_SOCKET_PATH_BYTES))
+            .join("server.sock");
+        assert!(socket.as_os_str().len() > MAX_SOCKET_PATH_BYTES);
+        for resolve in [
+            bind_address_in(&socket, Some(folder.clone())),
+            socket_address_in(&socket, Some(folder.clone())),
+        ] {
+            let text = format!("{:#}", resolve.unwrap_err());
+            assert!(
+                text.contains("too deep") && text.contains("LINK FOLDER"),
+                "the refusal names the link folder as the constraint: {text}"
+            );
+        }
+        // The early price made no filesystem trace.
+        assert!(
+            !folder.exists(),
+            "the refusal runs before any folder is made"
+        );
     }
 
     #[cfg(target_os = "macos")]
