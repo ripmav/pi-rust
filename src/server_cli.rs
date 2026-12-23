@@ -18,11 +18,11 @@
 //! detach, no supervisor (that is E7S3); the worker lifecycle is E7S4
 //! (D26a — see below), the control CLI (`start/stop/restart/list/paths`)
 //! is E7S5 ([`crate::server_control`] — it wraps `serve`/`supervise`;
-//! the channel gained `list`+`paths` for it), the file-layout rework
-//! stays E7S6 (the provisional data-dir
-//! from E7S1 stays, see below). Graceful shutdown on SIGINT/SIGTERM
-//! (Windows: the console ctrl-c event) stops the serve loop and releases
-//! the lock ([`ServerChannel::release`](crate::server::ServerChannel::release)
+//! the channel gained `list`+`paths` for it), the file layout landed with
+//! E7S6 (the canonical data dir — see below). Graceful shutdown on
+//! SIGINT/SIGTERM (Windows: the console ctrl-c event) stops the serve
+//! loop and releases the lock
+//! ([`ServerChannel::release`](crate::server::ServerChannel::release)
 //! — idempotent; the drop repeats it). A killed server's socket file is
 //! stale and the next take cleans it up (the E7S1 path).
 //!
@@ -52,10 +52,10 @@
 //! `event`/`stop`/`crash` — the IPC surface, not user-facing commands);
 //! E7S5 grew the user-facing set with `list` (the session listing — the
 //! existing [`crate::session::list_roots`] over the daemon's store roots,
-//! the `--list-sessions` field set) + `paths` (the resolved paths as the
-//! daemon resolves them TODAY — the provisional E7S1 dirs; the E7S6
-//! layout rework is not pre-implemented). The control CLI that drives
-//! them ([`crate::server_control`] `start/stop/restart/list/paths`;
+//! the `--list-sessions` field set) + `paths` (the resolved paths — the
+//! E7S6 canonical layout since E7S6: the four file kinds, the config-path
+//! components, the store roots, the socket and the pid-file location).
+//! The control CLI that drives them ([`crate::server_control`] `start/stop/restart/list/paths`;
 //! `status` stays E7S2) is E7S5 — `stop` is NOT a channel command (the
 //! supervisor's pid file is the stop handle — D-2/D-4).
 //!
@@ -67,12 +67,18 @@
 //!   (`file`, `id`, `cwd`, `name`, `parentSession`, `updated`,
 //!   `entries`; D-5 — the existing listing's shape, most recently
 //!   modified first).
-//! - `paths`: an object — `data_dir`, `agent_dir`, `settings_path`
-//!   (`<agent_dir>/settings.json`), `mcp_path` (`<agent_dir>/mcp.json`),
-//!   `auth_path` (`<agent_dir>/auth.json`), `store_path` (the primary
-//!   root), `store_roots` (every root scanned) and `socket`
-//!   (`<data_dir>/server.sock` — the channel's logical path; on Windows
-//!   the pipe name's hash input, the E7S1 posture).
+//! - `paths`: an object — `data_dir`, `agent_dir` (the CONFIG kind —
+//!   the agent dir, M-2), `state_dir` + `cache_dir` (the STATE/CACHE
+//!   kinds — mapped + reported, NOT created, M-3 — the E7S6 layout),
+//!   `settings_path` (`<agent_dir>/settings.json`), `mcp_path`
+//!   (`<agent_dir>/mcp.json`), `auth_path` (`<agent_dir>/auth.json`),
+//!   `store_path` (the primary root), `store_roots` (every root scanned),
+//!   `socket` (`<data_dir>/server.sock` — the channel's LOGICAL path; on
+//!   Windows the pipe name's hash input, the E7S1 posture — an over-long
+//!   POSIX socket binds through the E7S6 short link, the link is an
+//!   implementation detail the logical path outlives) and `pid_file`
+//!   (`<data_dir>/supervisor.pid` — the supervisor's stop-handle
+//!   LOCATION; the file exists only under supervision).
 //!
 //! **Status payload field set** (the `status` answer's `data`; open per
 //! D27, documented here as the contract):
@@ -84,19 +90,22 @@
 //! | `uptime_s`      | number     | seconds since the server started (ms precision)   |
 //! | `data_dir`      | string     | the private data dir holding `server.sock`        |
 //! | `agent_dir`     | string     | the managed agent dir                             |
+//! | `state_dir`     | string     | the STATE kind (E7S6 — mapped, not created)       |
+//! | `cache_dir`     | string     | the CACHE kind (E7S6 — mapped, not created)       |
 //! | `store_path`    | string     | the primary session-store root (`store_roots[0]`, the default `<agent_dir>/sessions`) |
 //! | `store_roots`   | string[]   | every session-store root scanned (default + a settings/flag `sessionDir`; overlapping roots deduped — see `dedup_store_roots`) |
 //! | `session_count` | number     | session files under the roots (JSONL v3, D26b)    |
 //! | `workers`       | object[]   | the live workers (E7S4): `{session, pid, incarnation, status[, reason]}` per tracked worker — the p4 `current-workers` view; terminal records are removed by the sweeper (D34 cleanup) |
 //! | `worker_count`  | number     | the live-worker count (the `workers` array's length) |
 //!
-//! **Data dir (PROVISIONAL until E7S6):** without `--data-dir`, the
-//! channel's provisional platform dir (`<platform config>/pi-rust`,
-//! [`provisional_data_dir`](crate::server::provisional_data_dir)) — the
-//! E7S1 caveat carries over verbatim (the short-path limit, the symlink
-//! short path: E7S6's, not this story's). `--data-dir` exists on both
-//! subcommands so a test/development run never touches the real home
-//! dir (the e2e drives it).
+//! **Data dir (E7S6 — canonical):** without `--data-dir`, the channel's
+//! data dir is the DATA kind of the canonical layout ([`layout`] — the
+//! family folder `pi-rust` under the platform's data root: the E7S6
+//! replacement of the provisional E7S1 resolution, which never shipped).
+//! The E7S1 short-path caveat is gone: an over-long socket binds through
+//! the E7S6 short link ([`crate::server::shortlink`]). `--data-dir`
+//! exists on both subcommands so a test/development run never touches
+//! the real home dir (the e2e drives it).
 //!
 //! **Out of this story (per the epic — E7S2's own scope note):**
 //! supervisor/detach/backoff (E7S3), the control CLI (E7S5 — landed;
@@ -115,7 +124,7 @@ use std::time::{Duration, Instant};
 
 use crate::server::framing::{Request, Response};
 use crate::server::worker::{WorkerKnobs, WorkerRegistry, SWEEP_CYCLE};
-use crate::server::{exchange, provisional_data_dir, socket_path, Exchange, ServerChannel, Take};
+use crate::server::{exchange, socket_path, Exchange, Layout, ServerChannel, Take};
 
 /// How long the `status` client waits for the server's answer (one
 /// deadline for write + answer — the E7S1 `exchange` rule; p4's one
@@ -136,7 +145,8 @@ graceful shutdown releases the lock. The control CLI
 
 Options:
   --data-dir <dir>     the private data dir holding server.sock (default: the
-                       provisional platform dir — <platform config>/pi-rust)
+                       canonical data dir — the platform data root/pi-rust,
+                       E7S6)
   --agent-dir <dir>    the agent dir (default: $PI_CODING_AGENT_DIR or ~/.pi/agent)
   --session-dir <dir>  session-store override (precedence: flag > env > settings)
   --help, -h           show this help
@@ -154,14 +164,16 @@ readable, or --json passthrough). Exit 1 when no server runs.
 
 Options:
   --data-dir <dir>  the data dir whose server.sock answers (default: the
-                    provisional platform dir)
+                    canonical data dir — the platform data root/pi-rust,
+                    E7S6)
   --json            print the status payload as JSON
   --help, -h        show this help";
 
 // ── the managed-object hold (D28) ───────────────────────────────────────
 
-/// The daemon's managed objects (D28 — lean hold): the agent dir and
-/// the session store's roots, plus the daemon's identity (pid, start
+/// The daemon's managed objects (D28 — lean hold): the canonical file
+/// layout (E7S6 — the four kinds; `config` is the managed agent dir)
+/// and the session store's roots, plus the daemon's identity (pid, start
 /// instant) for `status`. No session/worker lifecycle lives here (E7S4);
 /// the store is the on-disk JSONL v3 files (D26b) — the "handle" is the
 /// roots, counted on demand through the existing session listing (no new
@@ -172,23 +184,22 @@ pub struct DaemonHold {
     started: Instant,
     /// The server process's pid.
     pid: u32,
-    /// The private data dir holding `server.sock`.
-    data_dir: PathBuf,
-    /// The managed agent dir.
-    agent_dir: PathBuf,
+    /// The canonical layout (E7S6): `config` = the agent dir, `data` =
+    /// the private data dir holding `server.sock` (+ `supervisor.pid`),
+    /// `state`/`cache` mapped + reported, NOT created (M-3).
+    layout: Layout,
     /// The session-store roots scanned for `session_count` (the default
     /// `<agent_dir>/sessions` first, then a settings/flag `sessionDir`).
     store_roots: Vec<PathBuf>,
 }
 
 impl DaemonHold {
-    /// A hold over the given dirs/roots, started now.
-    pub fn new(data_dir: PathBuf, agent_dir: PathBuf, store_roots: Vec<PathBuf>) -> Self {
+    /// A hold over the given layout/roots, started now.
+    pub fn new(layout: Layout, store_roots: Vec<PathBuf>) -> Self {
         DaemonHold {
             started: Instant::now(),
             pid: std::process::id(),
-            data_dir,
-            agent_dir,
+            layout,
             store_roots,
         }
     }
@@ -202,8 +213,10 @@ impl DaemonHold {
             "version": env!("CARGO_PKG_VERSION"),
             "pid": self.pid,
             "uptime_s": round_ms(self.started.elapsed().as_secs_f64()),
-            "data_dir": self.data_dir.display().to_string(),
-            "agent_dir": self.agent_dir.display().to_string(),
+            "data_dir": self.layout.data.display().to_string(),
+            "agent_dir": self.layout.config.display().to_string(),
+            "state_dir": self.layout.state.display().to_string(),
+            "cache_dir": self.layout.cache.display().to_string(),
             "store_path": self.store_roots.first().map(|p| p.display().to_string()),
             "store_roots": self.store_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "session_count": crate::session::list_roots(&self.store_roots).len(),
@@ -232,23 +245,31 @@ impl DaemonHold {
             .collect::<Vec<_>>())
     }
 
-    /// The `paths` payload (E7S5): the resolved paths AS THE DAEMON
-    /// RESOLVES THEM TODAY — the provisional E7S1 dirs (the E7S6 layout
-    /// rework is not pre-implemented): the data dir, the agent dir, the
+    /// The `paths` payload (E7S5 + E7S6): the resolved paths AS THE
+    /// DAEMON RESOLVES THEM — the canonical layout (E7S6): the four file
+    /// kinds (the DATA dir, the CONFIG kind = the agent dir, the STATE
+    /// and CACHE kinds — mapped + reported, NOT created, M-3), the
     /// config-path components (`settings.json`/`mcp.json`/`auth.json`
     /// under the agent dir — the files the config/auth code reads), the
-    /// store roots and the socket path (the channel's logical path — on
-    /// Windows the pipe name's hash input, the E7S1 posture).
+    /// store roots, the socket path (the channel's LOGICAL path — on
+    /// Windows the pipe name's hash input, the E7S1 posture; an
+    /// over-long POSIX socket binds through the E7S6 short link — the
+    /// logical path is what the link outlives) and the pid-file LOCATION
+    /// (`<data_dir>/supervisor.pid` — the supervisor's stop handle; the
+    /// file exists only under supervision).
     pub fn paths_payload(&self) -> Value {
         json!({
-            "data_dir": self.data_dir.display().to_string(),
-            "agent_dir": self.agent_dir.display().to_string(),
-            "settings_path": self.agent_dir.join("settings.json").display().to_string(),
-            "mcp_path": self.agent_dir.join("mcp.json").display().to_string(),
-            "auth_path": self.agent_dir.join("auth.json").display().to_string(),
+            "data_dir": self.layout.data.display().to_string(),
+            "agent_dir": self.layout.config.display().to_string(),
+            "state_dir": self.layout.state.display().to_string(),
+            "cache_dir": self.layout.cache.display().to_string(),
+            "settings_path": self.layout.config.join("settings.json").display().to_string(),
+            "mcp_path": self.layout.config.join("mcp.json").display().to_string(),
+            "auth_path": self.layout.config.join("auth.json").display().to_string(),
             "store_path": self.store_roots.first().map(|p| p.display().to_string()),
             "store_roots": self.store_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-            "socket": crate::server::socket_path(&self.data_dir).display().to_string(),
+            "socket": crate::server::socket_path(&self.layout.data).display().to_string(),
+            "pid_file": crate::server_supervisor::supervisor_pid_path(&self.layout.data).display().to_string(),
         })
     }
 }
@@ -276,8 +297,7 @@ fn handle(daemon: &DaemonHold, workers: &WorkerRegistry, req: Request) -> Respon
         }
         // E7S5: the control CLI's queries — the session listing (the
         // existing listing over the daemon's store roots) + the resolved
-        // paths (as the daemon resolves them today; the E7S6 rework is
-        // not pre-implemented).
+        // paths (the canonical E7S6 layout — the daemon's own hold).
         "list" => Response::ok(req.id, "list", Some(daemon.sessions_payload())),
         "paths" => Response::ok(req.id, "paths", Some(daemon.paths_payload())),
         "worker.spawn" => match param_str(&req, "session") {
@@ -433,11 +453,22 @@ pub async fn serve(args: &[String]) -> Result<i32> {
         &agent_dir,
         session_dir.as_deref(),
     ));
-    // The data dir: --data-dir or the provisional platform dir (E7S1 —
-    // provisional until E7S6; the take creates it privately, 0700).
+    // The data dir (E7S6 — canonical): --data-dir WINS, else the
+    // layout's DATA kind (the platform data root/pi-rust; the take
+    // creates it privately, 0700 — the E7S6 home/root refusals apply).
+    // The daemon reports the FULL layout (the E7S5 `paths` contract):
+    // the override moves the DATA kind alone; state/cache stay canonical
+    // (nothing creates or reads them — M-3).
+    let resolved = crate::server::layout::resolve(&agent_dir)?;
     let data_dir = match parsed.data_dir {
         Some(d) => d,
-        None => provisional_data_dir()?,
+        None => resolved.data.clone(),
+    };
+    let layout = Layout {
+        config: agent_dir.clone(),
+        data: data_dir.clone(),
+        state: resolved.state,
+        cache: resolved.cache,
     };
     // The lock (the p4 bootstrap order: `server.sock` is taken FIRST —
     // it is the server's lock). A live holder → the refusal (exit 1).
@@ -450,11 +481,7 @@ pub async fn serve(args: &[String]) -> Result<i32> {
         Err(e) => return Err(e).context("taking the server channel"),
     };
     let channel = Arc::new(channel);
-    let daemon = Arc::new(DaemonHold::new(
-        data_dir.clone(),
-        agent_dir.clone(),
-        store_roots,
-    ));
+    let daemon = Arc::new(DaemonHold::new(layout, store_roots));
     // The worker lifecycle (E7S4 — D26a): the registry (spawn/track/
     // stop/cleanup) + the sweeper thread (reap exits, detect stalls,
     // arm idle stops — every SWEEP_CYCLE). The knobs come from the same
@@ -634,10 +661,7 @@ pub fn status(args: &[String]) -> Result<i32> {
         println!("{STATUS_HELP}");
         return Ok(0);
     };
-    let data_dir = match parsed.data_dir {
-        Some(d) => d,
-        None => provisional_data_dir()?,
-    };
+    let data_dir = crate::server::layout::data_dir_for(parsed.data_dir)?;
     let path = socket_path(&data_dir);
     match exchange(
         &path,
@@ -704,6 +728,10 @@ fn format_status_human(payload: &Value) -> String {
     out.push_str(&row("uptime", uptime));
     out.push_str(&row("data dir", text("data_dir")));
     out.push_str(&row("agent dir", text("agent_dir")));
+    // The E7S6 layout kinds (additive rows — state/cache are mapped +
+    // reported, not created; the `paths` command carries the same set).
+    out.push_str(&row("state", text("state_dir")));
+    out.push_str(&row("cache", text("cache_dir")));
     out.push_str(&row("store", text("store_path")));
     // The extra roots only when a custom session dir extends the store
     // (the default single-root store reads as `store` alone).
@@ -771,7 +799,10 @@ mod tests {
 
     /// A SHORT temp dir on purpose (the E7S1 rule — the data dir +
     /// `/server.sock` + the take's temporary name must fit the
-    /// socket-path limit; the symlink fix is E7S6's).
+    /// socket-path limit for a DIRECT bind; the E7S6 short link covers
+    /// deep dirs, but these unit tests keep the short shape — no
+    /// link-folder env to manage at this level; the e2e drives the
+    /// deep case).
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "pi-e7s2-{}-{}",
@@ -783,7 +814,10 @@ mod tests {
     }
 
     /// A daemon hold over fresh dirs with `n` real session files (the
-    /// store written through the real v3 writer — D26b).
+    /// store written through the real v3 writer — D26b). The layout is
+    /// the canonical shape over the temp dirs (E7S6 — `config` = the
+    /// agent dir, `data`/`state`/`cache` the kind roots; the state/cache
+    /// roots need not exist — mapped + reported, not created, M-3).
     fn hold_with_sessions(tag: &str, n: usize) -> (PathBuf, PathBuf, DaemonHold) {
         let dir = temp_dir(tag);
         let agent = dir.join("agent");
@@ -796,8 +830,12 @@ mod tests {
             .unwrap();
         }
         let hold = DaemonHold::new(
-            dir.clone(),
-            agent.clone(),
+            Layout {
+                config: agent.clone(),
+                data: dir.clone(),
+                state: dir.join("state"),
+                cache: dir.join("cache"),
+            },
             vec![sessions.clone(), dir.join("custom")],
         );
         (dir, agent, hold)
@@ -824,6 +862,8 @@ mod tests {
             "uptime_s",
             "data_dir",
             "agent_dir",
+            "state_dir",
+            "cache_dir",
             "store_path",
             "store_roots",
             "session_count",
@@ -840,6 +880,16 @@ mod tests {
         assert!(d["uptime_s"].as_f64().unwrap() >= 0.0);
         assert_eq!(PathBuf::from(d["data_dir"].as_str().unwrap()), dir);
         assert_eq!(PathBuf::from(d["agent_dir"].as_str().unwrap()), agent);
+        // The E7S6 layout kinds (the hold's own roots — mapped +
+        // reported, not created).
+        assert_eq!(
+            PathBuf::from(d["state_dir"].as_str().unwrap()),
+            dir.join("state")
+        );
+        assert_eq!(
+            PathBuf::from(d["cache_dir"].as_str().unwrap()),
+            dir.join("cache")
+        );
         // store_path = the primary root; store_roots = every root scanned;
         // session_count spans them (2 real files in the first root).
         assert_eq!(
@@ -906,28 +956,44 @@ mod tests {
         // the same `list_roots` call backs both).
         let st = handle(&hold, &workers, Request::new("status", json!({})));
         assert_eq!(st.data.unwrap()["session_count"], json!(arr.len()));
-        // paths: the resolved set (the provisional dirs as-is — E7S6 is
-        // not pre-implemented).
+        // paths: the resolved set — the canonical E7S6 layout (the four
+        // kinds + the config-path components + the store + the socket +
+        // the pid-file location).
         let paths = handle(&hold, &workers, Request::new("paths", json!({})));
         assert!(paths.success);
         let p = paths.data.unwrap();
         for key in [
             "data_dir",
             "agent_dir",
+            "state_dir",
+            "cache_dir",
             "settings_path",
             "mcp_path",
             "auth_path",
             "store_path",
             "store_roots",
             "socket",
+            "pid_file",
         ] {
             assert!(p.get(key).is_some(), "the payload lacks {key}: {p}");
         }
         assert_eq!(PathBuf::from(p["data_dir"].as_str().unwrap()), dir);
         assert_eq!(PathBuf::from(p["agent_dir"].as_str().unwrap()), agent);
         assert_eq!(
+            PathBuf::from(p["state_dir"].as_str().unwrap()),
+            dir.join("state")
+        );
+        assert_eq!(
+            PathBuf::from(p["cache_dir"].as_str().unwrap()),
+            dir.join("cache")
+        );
+        assert_eq!(
             PathBuf::from(p["socket"].as_str().unwrap()),
             dir.join("server.sock")
+        );
+        assert_eq!(
+            PathBuf::from(p["pid_file"].as_str().unwrap()),
+            dir.join("supervisor.pid")
         );
         assert_eq!(
             PathBuf::from(p["settings_path"].as_str().unwrap()),
@@ -966,7 +1032,15 @@ mod tests {
             Session::create(sessions.join(format!("s{i}.jsonl")), "/tmp").unwrap();
         }
         let count = |roots: Vec<PathBuf>| -> Value {
-            let hold = DaemonHold::new(dir.clone(), agent.clone(), roots);
+            let hold = DaemonHold::new(
+                Layout {
+                    config: agent.clone(),
+                    data: dir.clone(),
+                    state: dir.join("state"),
+                    cache: dir.join("cache"),
+                },
+                roots,
+            );
             hold.status_payload()["session_count"].clone()
         };
         // custom == default: one root survives (the default first),
@@ -1024,6 +1098,8 @@ mod tests {
             "uptime_s": 42.5,
             "data_dir": "/data/dir",
             "agent_dir": "/agent/dir",
+            "state_dir": "/state/dir",
+            "cache_dir": "/cache/dir",
             "store_path": "/agent/dir/sessions",
             "store_roots": ["/agent/dir/sessions"],
             "session_count": 3,
@@ -1036,6 +1112,8 @@ mod tests {
             "uptime",
             "data dir",
             "agent dir",
+            "state",
+            "cache",
             "store",
             "sessions",
         ] {
@@ -1047,6 +1125,8 @@ mod tests {
             out.contains("/agent/dir/sessions"),
             "the store value: {out}"
         );
+        assert!(out.contains("/state/dir"), "the state value: {out}");
+        assert!(out.contains("/cache/dir"), "the cache value: {out}");
         // The extra-roots row only with more than one root.
         assert!(!out.contains("store roots"), "single root: {out}");
         let mut two = payload.clone();

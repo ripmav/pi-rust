@@ -703,6 +703,10 @@ mod tests {
         assert_eq!(expand_tilde(None), None);
         assert_eq!(expand_tilde(Some("  ")), None);
         assert_eq!(expand_tilde(Some("rel/path")), Some("rel/path".into()));
+        // The process env is SHARED across the suite's threads: the
+        // fake HOME is restored afterwards (E7S6 — leaving it removed
+        // broke any later reader of `$HOME`; the layout tests read it).
+        let original_home = std::env::var("HOME").ok();
         std::env::set_var("HOME", "/tmp/fakehome-e5s21");
         assert_eq!(expand_tilde(Some("~")), Some("/tmp/fakehome-e5s21".into()));
         assert_eq!(
@@ -713,7 +717,10 @@ mod tests {
             normalized_session_dir(Some("~/sessions")).as_deref(),
             Some(std::path::Path::new("/tmp/fakehome-e5s21/sessions"))
         );
-        std::env::remove_var("HOME");
+        match original_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
     }
 
     #[test]

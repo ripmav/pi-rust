@@ -49,8 +49,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `pi-e7s2-e2e-<tag>-<6hex>` is ≤ 22 for every binding tag below (`e2e`,
 /// `hld`, `kl`, `sig` — temp ≤ 100, margin ≥ 3); `nobody` (25) never binds
 /// (`status` only — no socket path is constructed for it). The 6 hex
-/// digits keep the dirs unique per run; the code's typed guard stays (the
-/// symlink short path for real data dirs is E7S6's).
+/// digits keep the dirs unique per run; the E7S6 short link covers deep
+/// data dirs (tests/e7s6_file_layout.rs) — this suite keeps the short
+/// shape; the typed guard stays.
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "pi-e7s2-e2e-{}-{}",

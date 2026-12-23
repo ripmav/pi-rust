@@ -76,8 +76,9 @@ Notes:
   unaffected (the 108-byte budget; the capture changes test code only).
 - **`--data-dir` on both subcommands**: the test/dev knob the e2e drives
   (a managed run never touches the real home dir); without it, both use
-  the provisional platform data dir (E7S1 — provisional until E7S6 maps
-  the real layout; the short-path caveat carries over verbatim).
+  the canonical data dir (E7S6 — the provisional E7S1 platform dir never
+  shipped and was replaced outright; the short-path caveat is gone — the
+  E7S6 short link covers deep data dirs).
 - **The status payload is an open contract** (D27 — open, assumed until
   decided): the field set is documented in `src/server_cli.rs`'s module
   docs; `start/stop/restart/list/paths` stay E7S5, worker spawning stays

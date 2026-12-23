@@ -150,10 +150,11 @@ Notes:
   would panic every later lifecycle write; the user's terminal keeps the
   lines visible). The log-file layout + the start-failure state file
   stay follow-ups (E7S6).
-- **Data dir (PROVISIONAL until E7S6):** `--data-dir` or the E7S1
-  provisional platform dir; the start-check probes that dir's
-  `server.sock`; the SHORT temp dirs (the E7S1 socket-path rule) the e2e
-  drives.
+- **Data dir (E7S6 — canonical):** `--data-dir` or the layout's DATA kind
+  (E7S6 — the provisional E7S1 platform dir never shipped); the
+  start-check probes that dir's `server.sock` (an over-long path binds
+  through the E7S6 short link); the SHORT temp dirs (the E7S1
+  socket-path rule) the e2e drives.
 - **No new dependencies** (the repo rule): std + the existing tokio
   (`signal` feature — the E7S2 daemon already uses it) + the three raw
   ABI declarations above; the E7S1 channel + the E7S2 daemon are reused

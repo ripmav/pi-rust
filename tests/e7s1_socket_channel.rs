@@ -33,8 +33,9 @@ use std::time::Duration;
 /// runner's TMPDIR at 49 — the data dir must be ≤ 25 bytes (≲24 with
 /// margin); `pi-e7s1-e2e-<tag>-<6hex>` is ≤ 24 for every binding tag below
 /// (temp ≤ 102; `nobody` — 25 — never binds). The deep-TMPDIR caveat is
-/// `src/server/mod.rs`'s; the symlink short path for real data dirs is
-/// E7S6's — the code's typed guard stays.
+/// `src/server/mod.rs`'s; the E7S6 short link covers deep data dirs
+/// (tests/e7s6_file_layout.rs) — this suite keeps the short shape; the
+/// typed guard stays.
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "pi-e7s1-e2e-{}-{}",

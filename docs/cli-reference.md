@@ -107,6 +107,32 @@ env: PI_CODING_AGENT_DIR (agent dir, upstream name), PI_CODING_AGENT_SESSION_DIR
 exit codes: 0 clean · 1 fatal (startup/config) · 2 model-script or shutdown failure · 3 degraded (sidecar crashed mid-run; built-ins kept working)
 ```
 
+## Server file layout (E7S6)
+
+The server commands (`serve`/`status`/`supervise`/`start`/`stop`/`restart`/
+`list`/`paths`) keep their files in the canonical layout (E7S6 — the p4
+config/data/state/cache mapping for pi-rust; the full table + the p4
+divergences are in [`architecture.md`](./architecture.md) and
+[`tests/e7s6-file-layout.md`](./tests/e7s6-file-layout.md)):
+
+- **data** (`--data-dir` overrides it): the platform data root under the
+  `pi-rust` family folder — `$XDG_DATA_HOME`/`~/.local/share/pi-rust`
+  (Linux), `~/Library/Application Support/pi-rust` (macOS),
+  `%LOCALAPPDATA%\pi-rust` (Windows). Holds `server.sock`,
+  `supervisor.pid`, the server state. Created privately (0700); the home
+  dir and a filesystem root are refused. An over-long socket path binds
+  through a short-path symlink (POSIX; the Windows pipe name is a
+  fixed-length hash).
+- **config**: the agent dir (`--agent-dir` / `PI_CODING_AGENT_DIR` /
+  `~/.pi/agent` — unchanged); the session store `<agent-dir>/sessions`
+  stays under it.
+- **state** / **cache**: mapped and reported by `pi-rust paths`
+  (`state_dir`/`cache_dir`), NOT created — nothing writes there yet.
+
+`paths` reports all four kinds + the config-path components + the store
+roots + the socket + the pid-file location AS THE SERVER RESOLVES THEM
+(the daemon's hold — `--data-dir` moves the data kind alone).
+
 ## One-shot input
 
 A run without `--scenario`/`--prompt`/`--template` takes its input from the

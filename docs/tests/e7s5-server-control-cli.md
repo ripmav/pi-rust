@@ -7,6 +7,17 @@ Issue: E7S5 (`docs/epics.md` — Epic E7, Milestone M18; ADR 0008 D24;
 design decisions D-1…D-8 in the WP brief — made; the p4 reference:
 `/tmp/pi-upstream-e7/apps/p4`; branch `feat/e7s5-server-control-cli`, PR pending)
 
+**E7S6 update:** the `paths`/`status` reporters this story added now
+report the CANONICAL layout (E7S6 — the four file kinds + the pid-file
+location; the provisional E7S1 resolution they carried never shipped and
+was replaced outright). The matrix rows below record the E7S5-era field
+sets ("the provisional resolution as-is" in C-01/C-09 reads as "the
+resolved layout as of E7S5"); the current contract is
+`src/server_cli.rs`'s module docs + E7S6's
+[`e7s6-file-layout.md`](./e7s6-file-layout.md). The control-CLI surface
+(`start`/`stop`/`restart`/`list`/`paths` + the pid-file/stop-request
+contracts) is UNCHANGED — only what `paths`/`status` report moved.
+
 | ID   | Scenario                                              | Input / setup                                                                                          | Expected result                                                                                                                              | Test name                                          |
 | ---- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
 | C-01 | e2e the full control arc (A1–A4)                      | the built binary's `start` in fresh dirs with 3 session fixtures (DATA, the e7s2 pattern); every `pi-rust` call captures stdout AND stderr via temp files + a bounded wait (the `start`-spawns-`supervise` shape — see the notes: a stdout PIPE never reaches EOF on Windows — the handle-inheritance leak, the bug-5 fix) | cold `start` exits 0 (the confirmation names the serve pid; `<data-dir>/supervisor.pid` names the supervisor, alive); `status` answers (the payload's pid = the confirmation's, `session_count` 3); `list` answers (human table + `--json` — the `--list-sessions` field set, D-5); `paths` answers (human rows + `--json` — data/agent/settings/mcp/auth/store/socket, the provisional resolution as-is); the second `start` exits 1 ("already runs"); `restart` exits 0 with a NEW serve pid (the store survives, `list` still answers); `stop` exits 0 — the supervisor AND the serve child are gone (bounded pid-liveness), the pid file is gone, POSIX: the socket file is gone, the channel reads "nobody", the lock is re-takeable (the library take); `stop` again exits 1 ("not running"); `status`/`list`/`paths` with no server exit 1 each; `restart` from cold = start (a NEW pid, serving) | `e2e_control_lifecycle_start_status_list_paths_restart_stop` |
@@ -159,9 +170,10 @@ Notes:
   read on demand through the SAME source that backs `status`'s
   `session_count`); human = the count header + aligned rows (the
   `file` path stays in `--json` — a full path would bury the table).
-  `paths` = the resolved paths AS THE DAEMON RESOLVES THEM TODAY (the
-  PROVISIONAL E7S1 dirs — the E7S6 layout rework is NOT
-  pre-implemented): data dir, agent dir, `settings.json`/`mcp.json`/
+  `paths` = the resolved paths AS THE DAEMON RESOLVES THEM — the
+  canonical E7S6 layout (the four file kinds + the pid-file location;
+  the PROVISIONAL E7S1 dirs this story shipped were replaced by E7S6):
+  data dir, agent dir, `settings.json`/`mcp.json`/
   `auth.json` under the agent dir (the config-path components that
   exist), the store roots, the socket path (the channel's logical path
   — on Windows the pipe name's hash input, the E7S1 posture); human =
@@ -197,8 +209,8 @@ Notes:
   calls ride the channel's existing windows-sys dependency (features
   already declared). The `supervise` child is the current exe (no new
   binary — D-1; the branding note stays open per the WP).
-- **Out of this story (per the epic):** the E7S6 layout rework (`paths`
-  reports the CURRENT resolution as-is), the p4 log-file layout
+- **Out of this story (per the epic):** the E7S6 layout rework (landed
+  since — `paths` reports the canonical layout), the p4 log-file layout
   (`logs/server.log` + `start.json` — the inherited stderr stands), the
   process-identity check for the pid-reuse window, `supervisor.sock`
   (D-3), the Things-Layer/web/plugins (ADR 0008 out-of-scope list), and

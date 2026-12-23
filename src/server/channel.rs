@@ -44,10 +44,14 @@
 //! connect to a socket in it; every process of that user may ask, and no
 //! token travels (the p4 trust model, verbatim).
 //!
-//! **Short paths:** unix socket paths are length-limited
-//! ([`crate::server::MAX_SOCKET_PATH_BYTES`]); a too-long path fails with
-//! a typed error naming the limit. p4's symlink short path lands with
-//! E7S6, not here.
+//! **Short paths (E7S6):** unix socket paths are length-limited
+//! ([`crate::server::MAX_SOCKET_PATH_BYTES`]); a too-long path binds and
+//! connects through p4's symlink SHORT PATH — [`socket_address`]
+//! resolves the address (the path when it fits, else the same name
+//! through a hash-named link to the data dir in a user-private folder;
+//! [`crate::server::shortlink`]). The socket file stays in the real 0700
+//! data dir (the link holds no state); a too-long path with no link
+//! folder fails with the typed error (p4's wording shape).
 
 use anyhow::{bail, Context, Result};
 use std::fs::{File, OpenOptions};
@@ -60,6 +64,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::server::framing::{request_from_line, response_from_line, Request, Response};
+use crate::server::shortlink::{bind_address, socket_address};
 use crate::server::{
     ensure_data_dir, socket_path, MAX_LINE_BYTES, MAX_SOCKET_PATH_BYTES, SOCKET_NAME,
 };
@@ -108,12 +113,17 @@ impl Default for LockPolicy {
     }
 }
 
-/// The held channel: the listener, its path, the file's identity (the
-/// release guard) and the stop flag.
+/// The held channel: the listener, its path, the BIND ADDRESS (the
+/// link-resolved path — [`socket_address`]; equals the path when it
+/// fits), the file's identity (the release guard) and the stop flag.
 #[derive(Debug)]
 pub struct ServerChannel {
     listener: UnixListener,
     path: PathBuf,
+    /// The address the socket is bound + connected by (E7S6 — the
+    /// short link's path when the real one is too long; the wake-up
+    /// connect and every client go through it).
+    address: PathBuf,
     /// `(dev, ino)` of the socket file this channel placed — the release
     /// removes the file only while it is still its own (the p4 guard).
     identity: (u64, u64),
@@ -146,9 +156,17 @@ impl ServerChannel {
         }
         ensure_data_dir(data_dir).context("creating the server data dir")?;
         let path = socket_path(data_dir);
-        check_socket_path_length(&path)?;
-        let guard = TakeGuard::acquire(&path, policy).context("taking the socket take guard")?;
-        match placed(&path, policy)? {
+        // E7S6: the BIND ADDRESS — `path` when it AND the take's
+        // temporary name fit this system's socket paths, else the same
+        // name through the short link to the data dir (a too-long path
+        // with no link folder fails here with the typed error — p4's
+        // `checkSocketPaths` budget rule, [`bind_address`]). Everything
+        // below works on the address: the link resolves at the
+        // filesystem level, so the temporary bind, the guard and the
+        // placed file all land in the real 0700 data dir.
+        let address = bind_address(&path).context("resolving the socket address")?;
+        let guard = TakeGuard::acquire(&address, policy).context("taking the socket take guard")?;
+        match placed(&address, policy)? {
             Placed::Held => {
                 drop(guard);
                 Ok(Take::Held)
@@ -158,6 +176,7 @@ impl ServerChannel {
                 Ok(Take::Taken(ServerChannel {
                     listener,
                     path,
+                    address,
                     identity,
                     stop: Arc::new(AtomicBool::new(false)),
                 }))
@@ -165,7 +184,9 @@ impl ServerChannel {
         }
     }
 
-    /// The channel's socket path (`<data-dir>/server.sock`).
+    /// The channel's socket path (`<data-dir>/server.sock` — the
+    /// channel's LOGICAL path; the bind address may be a short link's
+    /// path when the real one is too long, E7S6).
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -214,11 +235,12 @@ impl ServerChannel {
     }
 
     /// Ends [`ServerChannel::serve`] (idempotent): sets the stop flag and
-    /// wakes the accept loop with a self-connect.
+    /// wakes the accept loop with a self-connect (through the BIND
+    /// ADDRESS — the real path may be too long to connect, E7S6). Errors
+    /// mean the loop already ended — fine.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        // The wake-up connect: errors mean the loop already ended — fine.
-        let _ = UnixStream::connect(&self.path);
+        let _ = UnixStream::connect(&self.address);
     }
 
     /// Removes the channel's socket file **only while it is still its
@@ -546,16 +568,17 @@ fn remove_own_file(path: &Path, identity: (u64, u64)) {
     }
 }
 
-/// The short-path check: a unix socket path longer than this system
-/// binds fails here with a typed error naming the limit — p4's
-/// symlink short path is E7S6's, not this story's.
+/// The short-path check for the take's TEMPORARY name (the temporary is
+/// longer than `server.sock`, so it can exceed the limit even when the
+/// socket path itself fits — the budget the e7s1 tests pin). The
+/// user-facing too-long error is [`socket_address`]'s (E7S6 — the
+/// fits-or-link resolution); this one guards the bind itself.
 fn check_socket_path_length(path: &Path) -> Result<()> {
     let bytes = path.as_os_str().len(); // bytes (OsStr is the encoded path)
     if bytes > MAX_SOCKET_PATH_BYTES {
         bail!(
             "the socket path {} is {bytes} bytes, longer than the {MAX_SOCKET_PATH_BYTES} this \
-             system allows; the symlink short path lands with E7S6 — use a data directory with a \
-             shorter path",
+             system allows; use a data directory with a shorter path",
             path.display()
         );
     }
@@ -675,13 +698,16 @@ pub struct ChannelClient {
 }
 
 impl ChannelClient {
-    /// Connects to the channel at `path`. The connect is a local-socket
+    /// Connects to the channel at `path` (resolving through the short
+    /// link when `path` is too long to connect directly — E7S6,
+    /// [`socket_address`]). The connect is a local-socket
     /// syscall (it does not block in practice — the deadline of
     /// [`ChannelClient::request`] covers the answer, p4's one-deadline
     /// shape); [`Exchange::NobodyHeld`]-class failures surface here as
     /// plain io errors (`ConnectionRefused` / `NotFound`).
     pub fn connect(path: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(path)
+        let address = socket_address(path).context("resolving the socket address")?;
+        let stream = UnixStream::connect(&address)
             .with_context(|| format!("connecting to the channel at {}", path.display()))?;
         Ok(ChannelClient {
             stream,
@@ -789,9 +815,12 @@ pub enum Exchange {
 /// Connects to `path`, asks `req`, reads the answer within `timeout`
 /// (p4's `exchange`): a channel with no holder gives
 /// [`Exchange::NobodyHeld`], a holder that stays silent gives
-/// [`Exchange::TimedOut`].
+/// [`Exchange::TimedOut`]. The connect resolves through the short link
+/// when `path` is too long to bind directly (E7S6 — [`socket_address`];
+/// a too-long path with no link folder fails with the typed error).
 pub fn exchange(path: &Path, req: &Request, timeout: Duration) -> Result<Exchange> {
-    let mut stream = match UnixStream::connect(path) {
+    let address = socket_address(path).context("resolving the socket address")?;
+    let mut stream = match UnixStream::connect(&address) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::ConnectionRefused || e.kind() == ErrorKind::NotFound => {
             return Ok(Exchange::NobodyHeld)
@@ -878,8 +907,10 @@ mod tests {
     /// CI runner's TMPDIR measures 49 — so the data dir must be ≤ 25 bytes
     /// (≲24 with margin): `pi-e7s1-<tag>-<6hex>` is ≤ 22 for the short
     /// tags below (temp ≤ 100, margin ≥ 3). The 6 hex digits keep the dirs
-    /// unique per run (each tag is one test); the symlink short path for
-    /// deep data dirs is E7S6's — the code's typed guard stays.
+    /// unique per run (each tag is one test); the E7S6 short link covers
+    /// deep data dirs (tests/e7s6_file_layout.rs) — these tests keep the
+    /// short shape (no link-folder env at this level); the temporary's
+    /// typed guard stays.
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "pi-e7s1-{}-{}",
