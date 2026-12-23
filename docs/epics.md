@@ -18,6 +18,9 @@ From M12 on, the plan lives in this file; M1–M11 history stays in
 - **M14 — core-native model providers** → E3
 - **M15 — Provider Plugin Platform (core-native API libraries)** → E4
 - **M16 — Upstream parity (backlog)** → E5
+- **M17 — Port upstream pi improvements into pi-rust** → E6
+- **M18 — p4 server architecture** → E7
+
 - **M19 — TUI menu/picker parity (backlog)** → E8
 
 ---
@@ -141,6 +144,48 @@ Implementation tasks: [odd/tasks/m16-upstream-parity.md](odd/tasks/m16-upstream-
 | **E5S19** `ext new` from an installed release (usability audit 2026-12-03 §P2-2; proposal 2.D) | Rust extension authoring works without cloning the pi-rust repo | `pi-rust ext new <name>` from an installed release binary scaffolds a crate whose `pi-ext` dependency resolves without a checkout — the release tarball ships the `pi-ext/` sources (+ lock) next to the binary and the scaffold points at them; the scaffolded `cargo test` harness passes from the install prefix; `docs/ext-authoring.md` documents the release path (publishing `pi-ext` to crates.io is a distribution decision, not scope of this story) | done |
 | **E5S20** Status bar: token stats + context usage (usability audit 2026-12-03 §P2-3; proposal 2.E) | The daily "how full is my context?" signal in the TUI | The status bar (or an adjacent line) shows prompt/completion token totals and context-window usage (e.g. `ctx 38k/200k · 19%`) computed from the session (compaction-aware, upstream `footer.ts` semantics), updated per turn; fake-model runs show zeros; no new dependency | done — PR #224 (upstream footer stats parts: `↑/↓/R/W` nonzero-only + `CH%` + `$cost` + `ctx tokens/window · pct%`; compaction-aware projection + `estimateContextTokens` anchor; fake shows `ctx 0/0`; divergences: no git branch / color coding / post-compaction-unknown percent) |
 | **E5S21** Settings parity beyond the effective fields (usability audit 2026-12-03 §P2-4; proposal 2.F) | `settings.json` fields that users already set in pi actually work (or are loudly rejected, not silently ignored) | `sessionDir` is consumed (session files land under it, CLI `--session-dir` parity); unknown keys produce a one-time diagnostic naming the key (instead of silent ignore); the next fields are chosen from upstream's most-used (compaction knobs, `retry`, shell) and wired; `docs/cli-reference.md`/README settings section updated (`defaultTools` stays with E5S4); **env-var checkbox (audit §P2-7):** the `PI_*` process markers (`AI_AGENT`, `PI_CODING_AGENT`) + bash-tool session env injection (`PI_SESSION_ID/FILE/PROVIDER/MODEL/REASONING_LEVEL`) | done (the E5S21 slice) — PR #225: `sessionDir` consumed (flat layout; `/resume` + `--list-sessions` aware; `--session-dir` flag = E5S12), unknown keys → one-time stderr diagnostic naming the key, `compaction` knobs wired (incl. `enabled: false`), `shellPath` wired to the bash tool, `hideThinkingBlock` wired to the TUI start state, `PI_CODING_AGENT`/`AI_AGENT` markers + bash-tool `PI_SESSION_*`/`PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` injection (parent values stripped, upstream bash.ts semantics); `retry.*` stays with E5S13, the remaining upstream fields stay out |
+
+---
+
+## Milestone 17 — Port upstream pi improvements into pi-rust
+
+### Epic E6 — Port the most valuable upstream pi improvements into pi-rust
+
+**Why:** `pi-rust` is a Rust reimplementation of the upstream TypeScript project `earendil-works/pi`, kept in sync by periodically porting its changes over. The last sync point (the "pin") is upstream commit `64a15f4` (2026-11-16); upstream has since moved on (1.10.0 + unreleased). The 2026-12-14 comparison ([parity/2026-12-14-upstream-earendil-pi.md](parity/2026-12-14-upstream-earendil-pi.md)) and a pi-rust cross-check identified which post-pin changes reach pi-rust. Several are **N/A by architecture** and stay unscheduled: no async OAuth refresh ⇒ no #11692 exit race and no `ModelRuntime.dispose()` target; frozen catalog ⇒ no dynamic-runtime surface; no mermaid renderer; no update check until E5S8; no MCP-OAuth callback server until E3S6. This epic ports the genuinely missing/partial, user-impacting ones — ranked by value, not audit area.
+
+| Story | I want | Acceptance | Status |
+|---|---|---|---|
+| **E6S1** git/npm non-interactive hardening in bash/powershell (upstream #11264) | An agent run never hangs on a git/npm/ssh credential prompt | `bash()`/`powershell()` set `GIT_TERMINAL_PROMPT=0` + `GIT_SSH_COMMAND="ssh -oBatchMode=yes"` + the npm non-interactive env; a clone/pull/login that needs credentials fails with a typed hint instead of prompting via `/dev/tty`; regression test | open |
+| **E6S2** OSC 7577 program-resume — privilege-escalation prevention | A resumed terminal can't be handed more privilege than the original run | **Decision needed first: does pi-rust adopt program-resume at all?** If yes: `OSC7577_TOKEN` is stripped from every child env (sidecar, bash, ext peers); a resume command repeats the restriction flags (`--tools`/`--no-extensions`/`-e`/`--skill`/`--system-prompt`); reports are `SHA-256(body‖token)`-signed; e2e | open |
+| **E6S3** Catalog re-pin — GPT-6.3 Astra + post-pin catalog additions | The frozen catalog carries the current upstream models | Re-pin per [catalog/README.md](catalog/README.md) §Re-pin + bump the pin; `gpt-6.3-astra` present on `openai` + `openai-codex`; the reachable-provider count + docs updated; suite green | open |
+| **E6S4** File tools stop stripping a leading `@` (upstream Unicode-path fix) | A file literally named `@x` can be read/written/edited | `resolve_read_path` no longer strips a leading `@`; the golden test `write_at_prefix_stripped_input_path_echoed` is updated; a `@`-named file round-trips. (The U+3000 half is already effectively fine — pi-rust does no space-trimming.) | open |
+| **E6S5** project-trust prompt reports `kind=permission` (OSC 7501) | The trust prompt is a terminal-integrated permission event | `run_trust_prompt` emits OSC 7501 `kind=permission` around the pre-TUI picker; test | open |
+| **E6S6** llama.cpp thinking levels from the chat template | Local llama models honor their chat-template thinking levels | `src/provider/llama.rs` parses the chat-template thinking map (e.g. Qwen3.8 low/medium/xhigh); a llama model at level L sends the mapped wire params; test. (Optionally the `model-kind.ts` classifier/decision routing.) | open |
+| **E6S7** Windows: `powershell` sets `POWERSHELL_TELEMETRY_OPTOUT=1` | Faster + telemetry-free pwsh spawns on Windows | the `#[cfg(windows)]` powershell spawn sets `POWERSHELL_TELEMETRY_OPTOUT=1`; test | open |
+
+**Lower priority / noted, not scheduled:** `markdown.showLinkUrls` (L-M — config key + markdown.rs gate + /settings entry), editor `@`-file completion (L-M — doesn't exist at all yet), transcript-render bench (only if a problem is measured), Windows shell-lookup caching (issue absent by design — pi-rust never spawns `where.exe`), the radius easter egg (cosmetic).
+
+**Sequencing:** E6S1/E6S4/E6S7 are small, self-contained (good first slices). E6S3 is mechanical but touches the catalog + docs. E6S2/E6S5/E6S6 are independent. E6S2 needs the adoption decision before work starts.
+
+---
+
+## Milestone 18 — p4 server architecture
+
+### Epic E7 — p4: port the server-based Pi architecture into pi-rust
+
+**Why:** `p4` is the new upstream app — it arrived after the pin `64a15f4` and replaces `p3`. It is a server-based architecture instead of pi-rust's current single-process CLI: a per-user **background server**, a **supervisor** that auto-restarts it, **one worker per session**, command↔server talk over a **private Unix socket** (trust boundary = the OS user; no HTTP, no token), and the **`p4` command**. The 2026-12-15 scoping pass (p4 vs pi-rust) found that pi-rust already has the **agent runtime** that p4 embeds as its session worker — the whole server architecture is new. Two constraints shape this epic: pi-rust's direction is **Rust-native / Node-free** (D15/D22, ADR 0007), but p4 is 100 % TypeScript on **Chord + Durable** (no Rust equivalent). So E7 ports the **server scaffolding rust-natively** — socket, daemon, supervisor, worker-per-session, control CLI, file layout — and does **not** rebuild Chord/Durable, the Things-Layer (multi-user ACL), the web page, or the multi-host plugin API (those stay out of scope; recorded in ADR 0008).
+
+| Story | I want | Acceptance | Status |
+|---|---|---|---|
+| **E7S1** Socket channel | The command and the server talk over a private socket, not HTTP | a rust unix-socket (POSIX) + named pipe (Windows) in the data dir; trust = OS user (0700 dir), no token; `server.sock`/`supervisor.sock` double as locks; e2e connect/ask/answer | open |
+| **E7S2** Server daemon | A background server process pi-rust can manage | a rust-native daemon (D25) on a lean rust-native equivalent, not a Chord/Durable rebuild (D24); takes the socket lock, holds the store, exposes status/command over the channel; the pi-rust core becomes the managed work object; e2e `serve` in background, `status` answers | open |
+| **E7S3** Supervisor | The server restarts itself after a crash | detached, leads a process group, exponential backoff (1/2/4/8/16 s), `RESTART_EXIT`, a start-check that refuses a build which will not start; e2e crash → restart | open |
+| **E7S4** Worker per session | One isolated worker per session | the pi-rust agent runtime runs as a forked worker process (D26a), IPC to the server, idle-stop, a crash boundary; e2e two sessions = two workers, one crashes, the other keeps running | open |
+| **E7S5** Server-control CLI | Commands to drive the server | `start`/`stop`/`restart`/`status`/`list`/`paths` subcommands talking the socket; diff-tested CLI doc | open |
+| **E7S6** File layout / `paths` | A private, predictable place for each Pi's files | config/data/state/cache layout (macOS + XDG) mapped to pi-rust paths; private dirs (0700); socket short-path symlink | open |
+| **E7S7** Session-store bridge *(optional)* | Sessions survive the server/worker split | JSONL v3 stays the session store (D26b); compat/migration only if a later story adopts a Durable-like store | open |
+
+**Sequencing:** E7S1 (socket) is the foundation; E7S2 (daemon) + E7S3 (supervisor) make it operable; E7S4 (worker) is the biggest lever because the agent runtime already exists; E7S5/E7S6 are the user-facing surface. E7S7 only if a Durable-like store is adopted. The plugin API, Things-Layer, web page and a Chord/Durable rebuild are explicitly **out of E7** (later epics / separate decisions).
 
 ---
 
