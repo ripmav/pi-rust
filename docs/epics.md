@@ -167,21 +167,6 @@ Implementation tasks: [odd/tasks/m16-upstream-parity.md](odd/tasks/m16-upstream-
 
 **Sequencing:** E6S1/E6S4/E6S7 are small, self-contained (good first slices). E6S3 is mechanical but touches the catalog + docs. E6S2/E6S5/E6S6 are independent. E6S2 needs the adoption decision before work starts.
 
-## Milestone 19 — TUI menu/picker parity (backlog)
-
-> **Numbering note:** M17/M18 and E6/E7 are introduced by the open PR #261 — this milestone and epic skip those numbers to avoid collision.
-
-### Epic E8 — TUI menu/picker parity gaps
-
-**Why:** the slash-menu scroll/wrap fix (Issue #263, branch `fix/tui-slash-menu-scroll`) ported the upstream `SelectList` viewport semantics (centred + clamped visible window, pageUp/pageDown) into the slash menu and the shared `Picker`. The audit behind that fix found further user-impacting gaps in the same components — deliberately NOT fixed there, tracked here.
-
-| Story | I want | Acceptance | Status |
-|---|---|---|---|
-| **E8S1** Position indicator when the window is clipped | I see where I am in a longer list while the menu/picker window follows my selection | The slash menu + `Picker` render the upstream position line `  (n/total)` whenever the visible window does not cover the whole list (upstream `select-list.ts:100-106`); it stays hidden when the list fits the window; render + unit test per component | open |
-| **E8S2** Best-match preselect on prefix filter | Typing a prefix lands on the best-matching command instead of always the first row | Prefix filtering preselects the upstream best match (`editor.ts` `getBestAutocompleteMatchIndex` ~`:2200-2244`, applied in `applyAutocompleteSuggestions`); pi-rust currently resets `sel=0` on every input change (`src/tui/mod.rs` `refresh_slash` — kept deliberate in #263 as the filter-reset parity); the filter reset stays for non-matching input | open |
-
-Mouse-wheel parity for the slash menu is an unverified candidate (upstream `SelectList.handleMouse` moves the selection on wheel — `select-list.ts:112-119`; pi-rust's wheel scrolls the transcript) — a story is added here if confirmed.
-
 ---
 
 ## Milestone 18 — p4 server architecture
@@ -201,6 +186,23 @@ Mouse-wheel parity for the slash menu is an unverified candidate (upstream `Sele
 | **E7S7** Session-store bridge *(optional)* | Sessions survive the server/worker split | JSONL v3 stays the session store (D26b); compat/migration only if a later story adopts a Durable-like store | open |
 
 **Sequencing:** E7S1 (socket) is the foundation; E7S2 (daemon) + E7S3 (supervisor) make it operable; E7S4 (worker) is the biggest lever because the agent runtime already exists; E7S5/E7S6 are the user-facing surface. E7S7 only if a Durable-like store is adopted. The plugin API, Things-Layer, web page and a Chord/Durable rebuild are explicitly **out of E7** (later epics / separate decisions).
+
+---
+
+## Milestone 19 — TUI menu/picker parity (backlog)
+
+> **Numbering note:** M17/M18 and E6/E7 are introduced by the open PR #261 — this milestone and epic skip those numbers to avoid collision.
+
+### Epic E8 — TUI menu/picker parity gaps
+
+**Why:** the slash-menu scroll/wrap fix (Issue #263, branch `fix/tui-slash-menu-scroll`) ported the upstream `SelectList` viewport semantics (centred + clamped visible window, pageUp/pageDown) into the slash menu and the shared `Picker`. The audit behind that fix found further user-impacting gaps in the same components — deliberately NOT fixed there, tracked here.
+
+| Story | I want | Acceptance | Status |
+|---|---|---|---|
+| **E8S1** Position indicator when the window is clipped | I see where I am in a longer list while the menu/picker window follows my selection | The slash menu + `Picker` render the upstream position line `  (n/total)` whenever the visible window does not cover the whole list (upstream `select-list.ts:100-106`); it stays hidden when the list fits the window; render + unit test per component | open |
+| **E8S2** Best-match preselect on prefix filter | Typing a prefix lands on the best-matching command instead of always the first row | Prefix filtering preselects the upstream best match (`editor.ts` `getBestAutocompleteMatchIndex` ~`:2200-2244`, applied in `applyAutocompleteSuggestions`); pi-rust currently resets `sel=0` on every input change (`src/tui/mod.rs` `refresh_slash` — kept deliberate in #263 as the filter-reset parity); the filter reset stays for non-matching input | open |
+
+Mouse-wheel parity for the slash menu is an unverified candidate (upstream `SelectList.handleMouse` moves the selection on wheel — `select-list.ts:112-119`; pi-rust's wheel scrolls the transcript) — a story is added here if confirmed.
 
 ---
 
