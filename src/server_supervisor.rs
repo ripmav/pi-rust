@@ -53,13 +53,14 @@
 //! `start` (a closed pipe would fail every later lifecycle write —
 //! `eprintln!` panics on a write error — and take the server down);
 //! the inherited stderr is the user's terminal or a file (the p4
-//! log-file layout stays an E7S6 follow-up). The inherited stderr still
+//! log-file layout is a follow-up — the server log is out of E7, per
+//! `layout`'s module docs). The inherited stderr still
 //! dies with its TERMINAL (bug-review r1 finding 3): POSIX `setsid`
 //! shields the chain from SIGHUP, but once the spawning tty is gone the
 //! inherited fd fails writes with EIO — an idle server survives
 //! (nothing writes), the next lifecycle/log write panics and takes the
 //! chain down (a graceful `stop` still succeeds — its file ops never
-//! touch stderr). Redirect stderr to a file until E7S6's log layout.
+//! touch stderr). Redirect stderr to a file until the log layout lands.
 //!
 //! **Detachment + process group (POSIX):** on startup the supervisor
 //! calls `setsid(2)` — it becomes its own session leader and thus leads
@@ -1357,7 +1358,6 @@ mod tests {
     #[test]
     fn the_pid_file_claim_replaces_a_stale_pid_and_refuses_a_live_one() {
         let dir = temp_dir("pid");
-        // Absent → claimed, our pid recorded.
         assert_eq!(claim_supervisor_pid_file(&dir).unwrap(), PidClaim::Claimed);
         assert_eq!(read_supervisor_pid(&dir), Some(std::process::id()));
         // A live recorded pid (ours — the guard is the liveness, not the

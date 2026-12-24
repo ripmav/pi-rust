@@ -369,7 +369,6 @@ mod tests {
         let agent = Path::new("/home/u/.pi/agent");
         let layout = layout_from(Path::new("/home/u"), agent, &PlatformEnv::default());
         assert_eq!(layout.config, agent);
-        // The data kind is the platform data root + the family folder.
         if cfg!(target_os = "macos") {
             assert_eq!(
                 layout.data,

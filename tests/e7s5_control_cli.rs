@@ -93,10 +93,11 @@ fn phase(what: &str) {
 
 /// A SHORT temp dir on purpose (the E7S1 rule — the data dir + the
 /// server's temporary socket name must fit the socket-path limit; the
-/// symlink fix is E7S6's): `pi-e7s5-e2e-<tag>-<6hex>` is ≤ 25 for every
-/// BINDING tag below (`lc`/`pid`/`stf`/`uns`/`srq` — temp ≤ 100, margin
-/// ≥ 3); the agent dirs never bind (the socket lives in the data dir).
-/// The 6 hex digits keep the dirs unique per run.
+/// E7S6 short link covers deep data dirs — this suite keeps the short
+/// shape): `pi-e7s5-e2e-<tag>-<6hex>` is ≤ 25 for every BINDING tag
+/// below (`lc`/`pid`/`stf`/`uns`/`srq` — temp ≤ 100, margin ≥ 3); the
+/// agent dirs never bind (the socket lives in the data dir). The 6 hex
+/// digits keep the dirs unique per run.
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "pi-e7s5-e2e-{}-{}",

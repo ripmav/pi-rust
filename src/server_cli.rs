@@ -893,7 +893,6 @@ mod tests {
             ping.data,
             Some(json!({"pong": true, "pid": std::process::id()}))
         );
-        // status: every documented field, right shape, right values.
         let st = handle(&hold, &workers, Request::new("status", json!({})));
         assert!(st.success);
         let d = st.data.unwrap();

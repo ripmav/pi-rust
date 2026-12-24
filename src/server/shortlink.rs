@@ -437,7 +437,6 @@ mod tests {
         assert!(socket.as_os_str().len() > MAX_SOCKET_PATH_BYTES);
         let folder = root.join(FAMILY);
         let address = socket_address_in(&socket, Some(folder.clone())).unwrap();
-        // The address lives in the link folder and carries the socket's name.
         assert_eq!(address.file_name().unwrap(), "server.sock");
         assert!(address.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
         // The link (the address's parent) is the hash-named symlink to
@@ -545,7 +544,7 @@ mod tests {
         let root = private_root_in(Path::new("/tmp"), "bud");
         let folder = root.join(FAMILY);
         // Land the data dir in the window: the socket path fits, the
-        // temporary (18 bytes longer) does not — on every platform.
+        // temporary (17 bytes longer) does not — on every platform.
         let pad = "d".repeat(MAX_SOCKET_PATH_BYTES.saturating_sub(21 + root.as_os_str().len()));
         let data = root.join(pad);
         let socket = data.join("server.sock");
