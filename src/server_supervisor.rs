@@ -158,11 +158,13 @@
 //! (E7S5/E7S6) — the refusal still names its reason (stderr + the exit
 //! code).
 //!
-//! **Data dir (PROVISIONAL until E7S6):** `--data-dir` or the E7S1
-//! provisional platform dir ([`provisional_data_dir`]) — the same
-//! resolution + the same short-path caveat as `serve`/`status` (the
-//! start-check probes that dir's `server.sock`). The e2e drives
-//! `--data-dir` (a managed run never touches the real home dir).
+//! **Data dir (E7S6 — canonical):** `--data-dir` or the layout's DATA
+//! kind ([`crate::server::layout`] — the platform data root/pi-rust; the
+//! E7S1 provisional resolution it replaced never shipped) — the same
+//! resolution as `serve`/`status` (the start-check probes that dir's
+//! `server.sock`; an over-long socket path binds through the E7S6 short
+//! link). The e2e drives `--data-dir` (a managed run never touches the
+//! real home dir).
 //!
 //! **Out of this story (per the epic):** the control CLI
 //! `start/stop/restart/list/paths` (E7S5 — landed in
@@ -476,8 +478,8 @@ data dir (the poller consumes it).
 
 Options:
   --data-dir <dir>     the private data dir holding server.sock (default:
-                       the provisional platform dir — the start-check
-                       probes its channel)
+                       the canonical data dir — the platform data root/pi-rust,
+                       E7S6; the start-check probes its channel)
   --agent-dir <dir>    the agent dir passed to the serve child
   --session-dir <dir>  session-store override passed to the serve child
   --help, -h           show this help";
@@ -931,7 +933,7 @@ pub async fn supervise(args: &[String]) -> Result<i32> {
     };
     let data_dir = match parsed.data_dir {
         Some(d) => d,
-        None => crate::server::provisional_data_dir()?,
+        None => crate::server::layout::data_dir()?,
     };
     // The E7S5 pid phase BEFORE the detach (the detach's constraint is
     // "before the child spawn" — the refusals must land before any
@@ -1009,7 +1011,7 @@ fn run_supervision(parsed: SuperviseArgs, state: Arc<SupervisorState>) -> Result
     // gets the same dir the start-check probes).
     let data_dir = match &parsed.data_dir {
         Some(d) => d.clone(),
-        None => crate::server::provisional_data_dir()?,
+        None => crate::server::layout::data_dir()?,
     };
     let mut starts = Starts::new();
     loop {
@@ -1644,7 +1646,7 @@ mod tests {
             ]
         );
         // Nothing given: the bare `serve` (the child resolves the same
-        // provisional defaults).
+        // canonical defaults — E7S6).
         assert_eq!(serve_child_args(&SuperviseArgs::default()), vec!["serve"]);
     }
 

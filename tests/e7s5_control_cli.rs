@@ -13,8 +13,8 @@
 //! `restart`/`status`/`list`/`paths` subcommands talking the socket;
 //! diff-tested CLI doc". The channel commands' server side is the
 //! E7S2 daemon's own hold (`list` = the existing session listing over
-//! the store roots, `paths` = the provisional resolution as-is — E7S6
-//! is not pre-implemented); the unit tests (arg parsing, the human
+//! the store roots, `paths` = the resolved layout — the canonical E7S6
+//! kinds since E7S6); the unit tests (arg parsing, the human
 //! formatters, the pid-file claim/removal, the stop outcome) live in
 //! `src/server_control.rs` + `src/server_supervisor.rs` `mod tests`; the
 //! matrix is `docs/tests/e7s5-server-control-cli.md`.
@@ -570,8 +570,9 @@ fn e2e_control_lifecycle_start_status_list_paths_restart_stop() {
         "the named session: {sessions:?}"
     );
 
-    // A4: `paths` — the resolved set (the provisional dirs as-is; the
-    // E7S6 rework is not pre-implemented), human + `--json`.
+    // A4: `paths` — the resolved set (the canonical E7S6 layout — the
+    // four kinds + the config-path components + the store + the socket +
+    // the pid-file location), human + `--json`.
     let paths = run_cli(&["paths", "--data-dir", &dir]);
     assert!(paths.success, "paths answers: {}", paths.stderr);
     for expect in [

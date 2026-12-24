@@ -20,9 +20,10 @@
 //! E7S1 trust model is the OS user via the private dir / the pipe's
 //! default ACL; a name squat blocks the start (a DoS, as p4's UI port
 //! allows on every system) but the proof — which would let the client
-//! *reject* a squatter's answers — is a hardening follow-up (E7S2/E7S6),
-//! recorded here and in the implementer report. Until then a squatted
-//! name is reported as [`Take::Held`] (p4 reports the same).
+//! *reject* a squatter's answers — is a hardening follow-up (recorded
+//! here and in the implementer report; not an E7S6 scope item). Until
+//! then a squatted name is reported as [`Take::Held`] (p4 reports the
+//! same).
 //!
 //! **Serving:** a **handle pool** — [`PIPE_POOL_INSTANCES`] pipe instances
 //! on one name (the libuv/p4 shape; the B2 experiment verified it on
@@ -51,8 +52,12 @@
 //!
 //! **Trust:** the data dir is private to the user's profile; the pipe's
 //! default ACL lets the owner's processes connect — no token travels
-//! (the p4 trust model). The short-path caveat does NOT apply: a pipe's
-//! name is a fixed-length hash of the socket path.
+//! (the p4 trust model). The short-path caveat does NOT apply — and the
+//! E7S6 socket short-path symlink is a DOCUMENTED NO-OP here: a pipe's
+//! name is a fixed-length hash of the socket path, so no `sun_path`
+//! limit exists and no link is needed (`src/server/shortlink.rs` is
+//! POSIX-only; the Windows e2e asserts the deep-dir case works
+//! directly).
 
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;

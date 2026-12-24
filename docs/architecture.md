@@ -135,10 +135,37 @@ while `status`/`list`/`paths` are CHANNEL queries (the `list` + `paths`
 commands join `ping`/`status` + the worker-control set; `stop` is NOT a
 channel command — it must work while the serve child crash-loops, the socket
 silent). `list` enumerates the session store through the existing listing;
-`paths` reports the CURRENT (provisional E7S1) resolved paths as-is — the
-E7S6 layout rework is not pre-implemented. Details: ADR 0008, the E7 epic
-rows in [`epics.md`](./epics.md), the test matrices in [`tests/`](./tests/)
-(`e7s5-server-control-cli.md` and siblings).
+`paths` reports the resolved canonical file layout (below — E7S6). Details:
+ADR 0008, the E7 epic rows in [`epics.md`](./epics.md), the test matrices in
+[`tests/`](./tests/) (`e7s5-server-control-cli.md`, `e7s6-file-layout.md`
+and siblings).
+
+### File layout (E7S6)
+
+Pi's files live in the p4 config/data/state/cache layout mapped to pi-rust
+paths (the p4 `paths.md` — "the one statement of the layout" — mapped, not
+copied): the family folder is **`pi-rust`** under each platform's roots —
+CONFIG is the unchanged upstream-compat agent dir (`~/.pi/agent`, where the
+session store `<agent-dir>/sessions` stays — the documented divergence from
+p4, which puts stores in data), DATA is the platform data root
+(`$XDG_DATA_HOME`/`~/.local/share` on Linux, `~/Library/Application
+Support` on macOS, `%LOCALAPPDATA%` on Windows — `server.sock`,
+`supervisor.pid`, the server state), and STATE/CACHE (`~/Library/Logs` /
+`~/Library/Caches`, `$XDG_STATE_HOME`/`$XDG_CACHE_HOME` with the `~/.local/state`
+/ `~/.cache` defaults, `%LOCALAPPDATA%\pi-rust\logs|cache`) are mapped and
+reported by `pi-rust paths` but NOT created (nothing writes there yet). The
+XDG variables move their kind when absolute (unset/empty/relative → the
+default); macOS reads no variable; `--data-dir` overrides the data kind.
+Every dir pi-rust creates is **0700** (an existing dir keeps its mode); the
+data dir refuses the home dir / a filesystem root. A unix socket path over
+the system's limit (~108/103 bytes) binds and connects through p4's
+**short-path symlink** — a hash-named link to the data dir in a
+user-private folder (`$XDG_RUNTIME_DIR`/`pi-rust`, macOS's per-user temp
+folder); the socket file stays in the real 0700 data dir, and the
+Windows pipe name (a fixed-length hash) makes the link a documented no-op.
+The provisional E7S1 data dir (the platform config folder) never shipped and
+is orphaned — no migration. Details: `src/server/layout.rs` +
+`src/server/shortlink.rs`, the matrix [`tests/e7s6-file-layout.md`](./tests/e7s6-file-layout.md).
 
 ## Extension path — current (TS via sidecar, Rust as peers)
 

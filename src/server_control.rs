@@ -82,15 +82,16 @@
 //! store through the existing [`crate::session::list_roots`] (the
 //! E5S5 surface — the payload's field set mirrors the `--list-sessions`
 //! CLI's NDJSON rows: file/id/cwd/name/parentSession/updated/entries,
-//! D-5); `paths` answers the resolved paths as it resolves them TODAY
-//! (the PROVISIONAL E7S1 data dir — the E7S6 layout rework is NOT
-//! pre-implemented): data dir, agent dir, the config-path components
-//! (`settings.json`/`mcp.json`/`auth.json` under the agent dir), the
-//! store roots and the socket path). Human output: `list` = a table
-//! (the count header + aligned rows), `paths` = aligned rows like
-//! `format_status_human` (D-5). `--json` = the payload as one JSON line
-//! (the `status` pattern). Exit 1 when no server runs (the
-//! `status` client's shapes: nobody / silent / an error answer).
+//! D-5); `paths` answers the resolved paths — the CANONICAL E7S6 layout
+//! (the four file kinds: the data dir, the agent dir as the CONFIG kind,
+//! the state/cache kinds mapped + reported but NOT created; the
+//! config-path components (`settings.json`/`mcp.json`/`auth.json` under
+//! the agent dir), the store roots, the socket path and the pid-file
+//! location). Human output: `list` = a table (the count header + aligned
+//! rows), `paths` = aligned rows like `format_status_human` (D-5).
+//! `--json` = the payload as one JSON line (the `status` pattern). Exit
+//! 1 when no server runs (the `status` client's shapes: nobody / silent /
+//! an error answer).
 //!
 //! **Exit codes (D-7):** 0 clean · 1 fatal/not-running/refused (the
 //! repo convention — `server_cli.rs`).
@@ -109,7 +110,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::server::{exchange, provisional_data_dir, socket_path, Exchange, Request};
+use crate::server::{exchange, socket_path, Exchange, Request};
 use crate::server_supervisor::{process_alive, read_supervisor_pid, request_stop};
 
 /// The serving poll ceiling for `start` (the scope's ~90 s: the
@@ -159,7 +160,8 @@ the server serves (the confirmation names the pid). Exit 0 when serving,
 
 Options:
   --data-dir <dir>     the private data dir holding server.sock (default:
-                       the provisional platform dir)
+                       the canonical data dir — the platform data root/pi-rust,
+                       E7S6)
   --agent-dir <dir>    the agent dir passed to the supervise child
   --session-dir <dir>  session-store override passed to the supervise child
   --help, -h           show this help";
@@ -177,7 +179,8 @@ supervision).
 
 Options:
   --data-dir <dir>  the data dir whose server.sock + supervisor.pid it drives
-                   (default: the provisional platform dir)
+                   (default: the canonical data dir — the platform data
+                   root/pi-rust, E7S6)
   --help, -h        show this help";
 
 const RESTART_HELP: &str = "\
@@ -191,7 +194,8 @@ race to solve).
 
 Options:
   --data-dir <dir>     the private data dir holding server.sock (default:
-                       the provisional platform dir)
+                       the canonical data dir — the platform data root/pi-rust,
+                       E7S6)
   --agent-dir <dir>    the agent dir passed to the supervise child
   --session-dir <dir>  session-store override passed to the supervise child
   --help, -h           show this help";
@@ -206,23 +210,25 @@ default, --json passthrough. Exit 1 when no server runs.
 
 Options:
   --data-dir <dir>  the data dir whose server.sock answers (default: the
-                    provisional platform dir)
+                    canonical data dir — the platform data root/pi-rust,
+                    E7S6)
   --json            print the session list as JSON
   --help, -h        show this help";
 
 const PATHS_HELP: &str = "\
 Usage: pi-rust paths [options]
 
-Ask the running pi-rust server for its resolved paths (E7S5): the `paths`
-channel command — the server answers the data dir, the agent dir, the
-config-path components, the store roots and the socket path AS IT
-RESOLVES THEM TODAY (the provisional E7S1 dirs — the E7S6 layout rework
-is not pre-implemented). Human aligned rows, --json passthrough. Exit 1
-when no server runs.
+Ask the running pi-rust server for its resolved paths (E7S5 + E7S6): the
+`paths` channel command — the server answers the canonical layout's four
+file kinds (the data dir, the agent dir, the state + cache kinds —
+mapped + reported, not created), the config-path components, the store
+roots, the socket path and the pid-file location AS IT RESOLVES THEM.
+Human aligned rows, --json passthrough. Exit 1 when no server runs.
 
 Options:
   --data-dir <dir>  the data dir whose server.sock answers (default: the
-                    provisional platform dir)
+                    canonical data dir — the platform data root/pi-rust,
+                    E7S6)
   --json            print the paths payload as JSON
   --help, -h        show this help";
 
@@ -297,13 +303,11 @@ fn val(args: &[String], i: &mut usize, flag: &str) -> Result<String> {
         .with_context(|| format!("missing value for {flag}"))
 }
 
-/// The data dir: `--data-dir` or the provisional platform dir (the
-/// `server_cli` resolution — provisional until E7S6).
+/// The data dir: `--data-dir` or the canonical resolution (E7S6 — the
+/// `layout` module's flag-vs-resolution precedence; the provisional E7S1
+/// resolution it replaced never shipped).
 fn resolve_data_dir(data_dir: Option<PathBuf>) -> Result<PathBuf> {
-    match data_dir {
-        Some(d) => Ok(d),
-        None => provisional_data_dir(),
-    }
+    crate::server::layout::data_dir_for(data_dir)
 }
 
 // ── start ───────────────────────────────────────────────────────────────
@@ -611,9 +615,9 @@ pub fn list(args: &[String]) -> Result<i32> {
     ask(&data_dir, "list", parsed.json, format_list_human)
 }
 
-/// `pi-rust paths` — the server's resolved paths (A4 — the CURRENT
-/// provisional resolution as-is; E7S6's layout rework is NOT
-/// pre-implemented).
+/// `pi-rust paths` — the server's resolved paths (A4 — the canonical
+/// E7S6 layout: the four file kinds + the config-path components + the
+/// store + the socket + the pid-file location).
 pub fn paths(args: &[String]) -> Result<i32> {
     let Some(parsed) = parse_query_args(args)? else {
         println!("{PATHS_HELP}");
@@ -735,6 +739,10 @@ fn format_paths_human(payload: &Value) -> String {
     let mut out = String::new();
     out.push_str(&row("data dir", text("data_dir")));
     out.push_str(&row("agent dir", text("agent_dir")));
+    // The E7S6 layout kinds (state/cache — mapped + reported, not
+    // created; the `status` human format carries the same rows).
+    out.push_str(&row("state", text("state_dir")));
+    out.push_str(&row("cache", text("cache_dir")));
     out.push_str(&row("settings", text("settings_path")));
     out.push_str(&row("mcp", text("mcp_path")));
     out.push_str(&row("auth", text("auth_path")));
@@ -752,6 +760,7 @@ fn format_paths_human(payload: &Value) -> String {
         }
     }
     out.push_str(&row("socket", text("socket")));
+    out.push_str(&row("pid file", text("pid_file")));
     out
 }
 
@@ -890,26 +899,36 @@ mod tests {
         let payload = json!({
             "data_dir": "/data/dir",
             "agent_dir": "/agent/dir",
+            "state_dir": "/state/dir",
+            "cache_dir": "/cache/dir",
             "settings_path": "/agent/dir/settings.json",
             "mcp_path": "/agent/dir/mcp.json",
             "auth_path": "/agent/dir/auth.json",
             "store_path": "/agent/dir/sessions",
             "store_roots": ["/agent/dir/sessions"],
-            "socket": "/data/dir/server.sock"
+            "socket": "/data/dir/server.sock",
+            "pid_file": "/data/dir/supervisor.pid"
         });
         let out = format_paths_human(&payload);
         for label in [
             "data dir",
             "agent dir",
+            "state",
+            "cache",
             "settings",
             "mcp",
             "auth",
             "store",
             "socket",
+            "pid file",
         ] {
             assert!(out.contains(label), "the row lacks {label}: {out}");
         }
         assert!(out.contains("/data/dir/server.sock"), "the socket: {out}");
+        assert!(
+            out.contains("/data/dir/supervisor.pid"),
+            "the pid file: {out}"
+        );
         // The extra-roots row only with more than one root.
         assert!(!out.contains("store roots"), "single root: {out}");
         let mut two = payload.clone();

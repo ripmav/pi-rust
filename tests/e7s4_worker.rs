@@ -52,8 +52,9 @@ const STATE_TIMEOUT: Duration = Duration::from_secs(15);
 /// macOS budget is 103 bytes and the CI runner's TMPDIR measures 49 — so
 /// the data dir must be ≤ 25 (≲22 with margin): `pi-e7s4-<tag>-<6hex>`
 /// is ≤ 22 for every tag below. The 6 hex digits keep the dirs unique
-/// per run; the code's typed guard stays (the symlink short path for
-/// real data dirs is E7S6's).
+/// per run; the E7S6 short link covers deep data dirs
+/// (tests/e7s6_file_layout.rs) — this suite keeps the short shape; the
+/// typed guard stays.
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "pi-e7s4-{}-{}",
