@@ -4,14 +4,16 @@
 //! HARD-KILLED serve child is restarted by the supervisor (the first
 //! backoff is 1 s — deterministic on loaded CI runners; the full
 //! 1/2/4/8/16 schedule is unit-tested in `src/server_supervisor.rs`),
-//! the start-check REFUSES a build that will not start (a data dir that
-//! cannot work — an existing FILE — the E7S1 take fails, the child
-//! exits: the supervisor ends with the child's code, no loop), a SECOND
-//! `supervise` on the SAME data dir is REFUSED, not looped (the
-//! start-check's pid-match — a neighbour's ping answer is nobody's
-//! served; bug-review finding 1), and the graceful supervisor shutdown
-//! (SIGTERM, POSIX) kills the child's process group and releases the
-//! channel lock.
+//! a build that will not start is REFUSED (a data dir that cannot work —
+//! an existing FILE — is refused by the supervisor's OWN E7S5 pid phase
+//! before any spawn — the start-check wording + the child's exit code +
+//! the bound are unchanged; pre-E7S5 the serve child's take failed and
+//! the supervisor ended with its code), a SECOND `supervise` on the SAME
+//! data dir is REFUSED, not looped (since E7S5 the pid-file claim
+//! refuses at startup — a live supervisor never coexists; the
+//! start-check pid-match stays unit-tested; bug-review finding 1), and
+//! the graceful supervisor shutdown (SIGTERM, POSIX) kills the child's
+//! process group and releases the channel lock.
 //!
 //! The story's acceptance (docs/epics.md — Epic E7): "detached, leads a
 //! process group, exponential backoff (1/2/4/8/16 s), `RESTART_EXIT`, a
@@ -493,15 +495,20 @@ fn e2e_supervise_starts_serve_and_restarts_after_crash() {
 }
 
 /// The start-check refusal: a build that will NOT start (the data dir
-/// is an existing FILE — the E7S1 take fails, the serve child exits
-/// before serving) is REFUSED — the supervisor ends with the child's
-/// code (p4: "the supervisor ends with its exit code"), names the
-/// refusal, and does NOT loop (the refusal bound fails the test if it
-/// ever retried — a retry loop would take ~31 s, p4's TRIES schedule).
+/// is an existing FILE — the E7S1 take cannot work on it) is REFUSED —
+/// since E7S5 the supervisor's OWN pid phase refuses it (the data dir
+/// cannot be created → the start-check wording, exit 1) BEFORE any
+/// spawn; pre-E7S5 the serve child's take failed and the supervisor
+/// ended with the child's code (the exit code, the wording and the
+/// bound are unchanged — p4: "the supervisor ends with its exit code").
+/// It does NOT loop (the refusal bound fails the test if it ever
+/// retried — a retry loop would take ~31 s, p4's TRIES schedule).
 #[test]
 fn e2e_start_check_refuses_a_build_that_will_not_start() {
     // The data dir is a FILE (the E7S1 take cannot work on it: the dir
-    // creation / socket bind fails — the child exits 1 before serving).
+    // creation / socket bind fails — since E7S5 the supervisor's pid
+    // phase refuses it before spawning; the child would exit 1 either
+    // way).
     let data_dir = std::env::temp_dir().join(format!(
         "pi-e7s3-e2e-broken-{}-file",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -552,21 +559,98 @@ fn e2e_start_check_refuses_a_build_that_will_not_start() {
     // re-kill).
 }
 
+/// The start-check Died path RESTORED (the bug-review Q3): a serve
+/// child that DIES BEFORE SERVING ends the supervision with the
+/// child's exit code — a REGULAR FILE at `<data-dir>/server.sock` (the
+/// data dir is fine — the supervisor's E7S5 pid phase passes; the
+/// serve child's E7S1 probe bails "is not a socket"). Since E7S5 the
+/// S-02 refusal lands at the supervisor's OWN pid phase (the broken
+/// dir refused BEFORE any spawn), so the start_check → Died →
+/// Action::End(code) → exit wiring lost its e2e — this restores it.
+/// POSIX-only: the Windows channel is a named pipe whose name is a
+/// hash of the socket path — a file at the path is inert there (the
+/// child would serve over the pipe; the `ensure_agent_dir` test's own
+/// comment records the divergence).
+#[test]
+#[cfg(unix)]
+fn e2e_a_child_that_dies_before_serving_ends_with_the_child_code() {
+    let data_dir = temp_dir("died");
+    // The regular file at the socket path (the E7S1 probe: "is not a
+    // socket; remove it if no pi-rust server runs there").
+    std::fs::write(socket_path(&data_dir), b"not a socket").unwrap();
+    let agent_dir = temp_dir("died-agent");
+    let mut cmd = Command::new(BIN);
+    cmd.args(["supervise", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let started = Instant::now();
+    let mut sup = supervise_child(cmd, data_dir.clone(), agent_dir.clone(), true);
+    // The supervisor must END (refuse) — within the bound (the first
+    // start dies in milliseconds; the p4 shape ends with the child's
+    // code — a retry loop would take ~31 s and fails the bound).
+    let status = sup.wait_exit_bounded(REFUSAL_TIMEOUT);
+    assert!(
+        !status.success(),
+        "the refusal exits non-zero (the start-check): {status}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the supervisor ends with the child's exit code (p4 parity)"
+    );
+    // The refusal names it: the supervisor's OWN line (the "refusing"
+    // wording — the first-start death) AND the child's reason on the
+    // inherited stderr ("is not a socket" — the probe's bail: the child
+    // died at the take for exactly this reason).
+    let stderr_text = sup.stderr_text();
+    assert!(
+        stderr_text.contains("refusing"),
+        "the refusal names it: {stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("is not a socket"),
+        "the child's own reason is on the inherited stderr: {stderr_text}"
+    );
+    // The bound: the refusal was immediate (the child died in
+    // milliseconds — no TRIES loop: a FIRST start that dies before
+    // serving is the refusal, not a retry).
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the refusal was immediate (elapsed {:?})",
+        started.elapsed()
+    );
+    // The Drop guard removes the dirs (the supervisor is reaped — no
+    // re-kill; the "not a socket" file goes with the data dir).
+}
+
 /// The duplicate-supervisor regression (bug-review finding 1): a SECOND
-/// `supervise` on the SAME data dir must be REFUSED, not looped. Child
-/// #2 exits 1 (the channel is held — the serve path's "another pi-rust
-/// server already runs … refusing" line), but the start-check probes the
-/// SAME `server.sock` — child #1's server answers it. Pre-fix, that
-/// answer (child #1's OWN pid) read as child #2's served state → a
-/// misread served crash → the crash path's endless respawn loop (the
-/// bound below fails the test at ~15 s). With the pid-match hardening
-/// the answer's pid is not the child's → the polling continues → child
-/// #2's death reads as the FIRST-START refusal → a bounded, clean exit
-/// with the child's code. The discriminators: supervisor #2's stderr
-/// must NOT contain a served line ("the server serves" — the misread's
-/// signature) and MUST contain the supervisor's OWN refusal wording
-/// ("did not come up" — NOT bare "refusing", which child #2's inherited
-/// line would also satisfy).
+/// `supervise` on the SAME data dir must be REFUSED, not looped. Since
+/// E7S5 the refusal is STRONGER and lands EARLIER: the supervisor
+/// claims `<data-dir>/supervisor.pid` at startup (the E7S5 contract) —
+/// a LIVE recorded pid refuses before any spawn (exit 1, "another
+/// supervisor already runs … refusing to start a second one"), so two
+/// supervisors never coexist and the loop path is unreachable through
+/// this scenario. The original bug (pre-E7S5): child #2 exited 1 (the
+/// channel held — the serve path's "another pi-rust server already runs
+/// … refusing" line), but the start-check probed the SAME `server.sock`
+/// — child #1's server answered it; that answer (child #1's OWN pid)
+/// read as child #2's served state → a misread served crash → the
+/// crash path's endless respawn loop (the bound below fails the test at
+/// ~15 s). The pid-match hardening fixed that reading; the E7S5 pid
+/// file refuses the second supervisor at the door. The pid-match logic
+/// itself stays pinned by the unit test
+/// (`a_ping_answer_counts_as_served_only_when_it_echoes_the_child_pid`).
+/// The discriminators here: supervisor #2's stderr must NOT contain a
+/// served line ("the server serves" — the misread's signature) and MUST
+/// contain the pid-file refusal wording ("already runs" — NOT bare
+/// "refusing", which child #2's inherited "already runs … refusing"
+/// serve line would also satisfy).
 #[test]
 fn e2e_a_second_supervisor_on_the_same_data_dir_is_refused_not_looping() {
     // Supervisor #1: served + ready — its serve child holds the channel.
@@ -605,11 +689,12 @@ fn e2e_a_second_supervisor_on_the_same_data_dir_is_refused_not_looping() {
         !stderr_text.contains("the server serves"),
         "the misread served line must not appear: {stderr_text}"
     );
-    // The supervisor's OWN refusal wording (NOT bare "refusing" — child
-    // #2's inherited "already runs … refusing" line would satisfy a
-    // bare check).
+    // The supervisor's OWN refusal wording (the E7S5 pid-file claim —
+    // NOT bare "refusing": child #2's inherited "already runs …
+    // refusing" serve line would satisfy a bare check, and the refusal
+    // now lands before any spawn — no served line is possible).
     assert!(
-        stderr_text.contains("did not come up"),
+        stderr_text.contains("already runs"),
         "the second supervisor names its own refusal: {stderr_text}"
     );
     // Supervisor #1 still serves — the SAME pid (the hardening never

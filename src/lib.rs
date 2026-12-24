@@ -36,6 +36,7 @@ pub(crate) mod prompt;
 pub(crate) mod provider;
 pub(crate) mod registry;
 pub(crate) mod server_cli;
+pub(crate) mod server_control;
 pub(crate) mod server_supervisor;
 pub(crate) mod session;
 pub(crate) mod session_io;
