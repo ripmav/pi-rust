@@ -5,6 +5,24 @@ since the first staging release is listed. Dates are tag dates.
 Entries from the first release-please release onward are generated from
 conventional commits (see `README.md` → Releases).
 
+## [1.7.0](https://github.com/ripmav/pi-rust/compare/v1.6.0...v1.7.0) (2026-12-26)
+
+
+### Features
+
+* **server:** E7S1 — private socket channel (p4 server foundation) ([#269](https://github.com/ripmav/pi-rust/issues/269)) ([2359ee0](https://github.com/ripmav/pi-rust/commit/2359ee0bd5376d67dc17cb32fbf966a67b3809fb))
+* **server:** E7S2 — server daemon: serve + status on the E7S1 channel ([#270](https://github.com/ripmav/pi-rust/issues/270)) ([9d3a5ca](https://github.com/ripmav/pi-rust/commit/9d3a5cae83141193a06d4ec2a8ae99a25ff96d7b))
+* **server:** E7S3 — supervisor: detached, process group, crash-restart with p4 parity ([#275](https://github.com/ripmav/pi-rust/issues/275)) ([da86f73](https://github.com/ripmav/pi-rust/commit/da86f7362810754fd16a3fc36c7af57d03bd79b3))
+* **server:** E7S4 — worker-per-session: hidden __worker mode, worker↔server IPC, server-side lifecycle + crash boundary ([#276](https://github.com/ripmav/pi-rust/issues/276)) ([e70a424](https://github.com/ripmav/pi-rust/commit/e70a42422650a19e3fc9f8ee74372eb871f5dd93))
+* **server:** E7S5 — server-control CLI: start/stop/restart/list/paths ([#284](https://github.com/ripmav/pi-rust/issues/284)) ([5f12c65](https://github.com/ripmav/pi-rust/commit/5f12c65309fbc9f34657324ffc11d77ad77ccaf2))
+* **server:** E7S6 — file layout: canonical config/data/state/cache mapping + socket short-path symlink ([#285](https://github.com/ripmav/pi-rust/issues/285)) ([18d9811](https://github.com/ripmav/pi-rust/commit/18d9811c5bd3a7f3d95460704d541e18619b97eb))
+
+
+### Bug Fixes
+
+* **deps:** update rust crate windows-sys to 0.101 ([#283](https://github.com/ripmav/pi-rust/issues/283)) ([c924a5c](https://github.com/ripmav/pi-rust/commit/c924a5c870738c0c64debb0d5524b8803d9e2e83))
+* **server:** Windows named-pipe channel — overlapped IO deadlines ([#277](https://github.com/ripmav/pi-rust/issues/277)) ([#279](https://github.com/ripmav/pi-rust/issues/279)) ([5e6e95c](https://github.com/ripmav/pi-rust/commit/5e6e95c6a234b4dc7ad46a05948d9d979302701e))
+
 ## [1.6.0](https://github.com/ripmav/pi-rust/compare/v1.5.0...v1.6.0) (2026-12-17)
 
 
