@@ -20,9 +20,9 @@
 //! crash-looping child: pid live, socket silent → still refuses) OR the
 //! channel answers `ping` — exit 1 with the "already runs" message.
 //! Otherwise it spawns `pi-rust supervise` (the current exe, the same
-//! dir flags — the supervisor self-detaches; `start` stays foreground
-//! and does NOT wait for the supervise process beyond the serving
-//! confirmation) with stdin/stdout null and stderr INHERITED (the
+//! dir flags — the supervisor self-detaches; `start` stays foreground,
+//! not waiting beyond the serving confirmation) with stdin/stdout null
+//! and stderr INHERITED (the
 //! supervised chain must outlive its spawner — a pipe owned by `start`
 //! would fail every later lifecycle write; see the supervisor's module
 //! docs). It then polls the channel (`ping`, 150 ms cycle, one probe's
@@ -30,8 +30,8 @@
 //! serves — the confirmation names the serve child's pid (the ping
 //! answer's) — and exits 0. If the supervise process exits before
 //! serving (the start-check refusal / a spawn failure), the exit code +
-//! the reason are surfaced (the supervisor's own refusal lines went to
-//! the inherited stderr) → exit 1. The poll ceiling ([`START_DEADLINE`],
+//! reason are surfaced (its own refusal lines went to the inherited
+//! stderr) → exit 1. The poll ceiling ([`START_DEADLINE`],
 //! 90 s) covers the 1/2/4/8/16 s backoff + the start-check; in practice
 //! the supervisor resolves within ~35 s on the COMMON paths (it refuses,
 //! serves, or gives up — the review Q5: the exotic child that stays
